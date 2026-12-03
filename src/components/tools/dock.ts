@@ -62,7 +62,7 @@
 // because this module is the only thing that can see every tab at once. A caller
 // that needs to know which tab holds an app-wide tool asks
 // `tabHoldingAppWideTool` instead of walking the list itself.
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import type { WorkspaceInfo } from "@/contracts/types";
 import type { MessageKey } from "@/lib/i18n";
 import {
@@ -107,11 +107,28 @@ export interface DockTab {
   layout: Pane | null;
 }
 
-/** Every open tab, left to right. Empty until the drawer is first opened, or after
- * the human closes its last tab. */
+/** Per-workspace drawer state kept alive across workspace switches. */
+export interface WorkspaceDock {
+  /** Normalized workspace key (`workspace.path` or `""` for no workspace). */
+  key: string;
+  /** The workspace snapshot bound to this dock's mounted panes. */
+  workspace: WorkspaceInfo | null;
+  tabs: DockTab[];
+  activeTabId: string | null;
+  focusedId: string | null;
+}
+
+/**
+ * Every workspace's dock state, kept alive in memory so switching workspaces
+ * and returning preserves all open tabs, terminals, files, documents, and
+ * browser views instead of destroying them.
+ */
+export const workspaceDocks = ref<WorkspaceDock[]>([]);
+
+/** Every open tab of the active workspace, left to right. */
 export const tabs = ref<DockTab[]>([]);
 
-/** The tab whose body is drawn. `null` only when there is no tab at all. */
+/** The tab whose body is drawn in the active workspace. `null` only when there is no tab at all. */
 export const activeTabId = ref<string | null>(null);
 
 /**
@@ -121,12 +138,50 @@ export const activeTabId = ref<string | null>(null);
  */
 export const focusedId = ref<string | null>(null);
 
-/** The workspace the current tabs were built for (see `applyDock`). */
+/** The workspace the active refs currently mirror (see `applyDock`). */
 const layoutWorkspace = ref<string | null>(null);
+
+/** Normalized key of the currently active workspace (`""` when none). */
+export const activeWorkspaceKey = computed<string>(
+  () => layoutWorkspace.value ?? "",
+);
 
 /** The key `applyDock` stores for a workspace: the folder, or `null` for none. */
 function workspaceKey(workspace: WorkspaceInfo | null): string | null {
   return workspace?.path ?? null;
+}
+
+function normalizedKey(key: string | null): string {
+  return key ?? "";
+}
+
+/** Mirrors the current active refs back into the active `WorkspaceDock` entry. */
+function syncActiveDockSnapshot(): void {
+  const key = normalizedKey(layoutWorkspace.value);
+  const existing = workspaceDocks.value.find((entry) => entry.key === key);
+  if (existing !== undefined) {
+    existing.tabs = tabs.value;
+    existing.activeTabId = activeTabId.value;
+    existing.focusedId = focusedId.value;
+  }
+}
+
+function ensureWorkspaceDock(workspace: WorkspaceInfo | null): WorkspaceDock {
+  const key = normalizedKey(workspaceKey(workspace));
+  const existing = workspaceDocks.value.find((entry) => entry.key === key);
+  if (existing !== undefined) {
+    if (workspace !== null) existing.workspace = workspace;
+    return existing;
+  }
+  const created: WorkspaceDock = {
+    key,
+    workspace,
+    tabs: [],
+    activeTabId: null,
+    focusedId: null,
+  };
+  workspaceDocks.value = [...workspaceDocks.value, created];
+  return created;
 }
 
 /** Instance ids are local and monotonic: stable keys for Vue, nothing durable. */
@@ -159,10 +214,16 @@ function makeInstance(
   return { id: nextInstanceId(), toolId, context } as ToolInstance;
 }
 
-/** One tab by id, or `undefined` when it is not open. */
+/** One tab by id, searching the active workspace first and then background workspaces. */
 export function tabById(id: string | null): DockTab | undefined {
   if (id === null) return undefined;
-  return tabs.value.find((tab) => tab.id === id);
+  const activeHit = tabs.value.find((tab) => tab.id === id);
+  if (activeHit !== undefined) return activeHit;
+  for (const dock of workspaceDocks.value) {
+    const hit = dock.tabs.find((tab) => tab.id === id);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
 }
 
 /** The tab being drawn, or `undefined` when the drawer has no tab at all. */
@@ -210,6 +271,7 @@ export function tabTitleKey(tab: DockTab): MessageKey {
  */
 function replaceTab(id: string, next: DockTab): void {
   tabs.value = tabs.value.map((tab) => (tab.id === id ? next : tab));
+  syncActiveDockSnapshot();
 }
 
 /**
@@ -285,18 +347,20 @@ export function addTab(): string {
   activeTabId.value = tab.id;
   // An empty tab has no pane to focus.
   focusedId.value = null;
+  syncActiveDockSnapshot();
   return tab.id;
 }
 
 /** Switches the drawn tab, and puts the focus on a pane of it. */
 export function activateTab(id: string): void {
-  const tab = tabById(id);
+  const tab = tabs.value.find((candidate) => candidate.id === id);
   if (tab === undefined) return;
   activeTabId.value = tab.id;
   const panes = tabPanes(tab);
   if (!panes.some((instance) => instance.id === focusedId.value)) {
     focusedId.value = panes[0]?.id ?? null;
   }
+  syncActiveDockSnapshot();
 }
 
 /**
@@ -316,6 +380,7 @@ export function closeTab(id: string): void {
   if (!panes.some((instance) => instance.id === focusedId.value)) {
     focusedId.value = panes[0]?.id ?? null;
   }
+  syncActiveDockSnapshot();
 }
 
 /**
@@ -374,6 +439,7 @@ export function setTabTool(
   replaceTab(tab.id, { ...tab, layout: { kind: "leaf", instance } });
   activeTabId.value = tab.id;
   focusedId.value = instance.id;
+  syncActiveDockSnapshot();
   return true;
 }
 
@@ -480,6 +546,7 @@ export function openDocumentInDrawer(
       if (slot.instance.context.path === trimmed) {
         activeTabId.value = tab.id;
         focusedId.value = slot.instance.id;
+        syncActiveDockSnapshot();
         return tab.id;
       }
       if (emptyTarget === null && slot.instance.context.path === "") {
@@ -506,6 +573,7 @@ export function openDocumentInDrawer(
       replaceTab(tab.id, { ...tab, layout });
       activeTabId.value = tab.id;
       focusedId.value = targetPaneId;
+      syncActiveDockSnapshot();
       return tab.id;
     }
   }
@@ -561,6 +629,7 @@ export function splitPane(
   if (layout === null) return;
   replaceTab(tab.id, { ...tab, layout });
   focusedId.value = twin.id;
+  syncActiveDockSnapshot();
 }
 
 /**
@@ -578,6 +647,7 @@ export function closePane(tabId: string, instanceId: string): void {
   replaceTab(tab.id, { ...tab, layout });
   if (focusedId.value === instanceId) {
     focusedId.value = leafSlots(layout)[0]?.instance.id ?? null;
+    syncActiveDockSnapshot();
   }
 }
 
@@ -634,54 +704,75 @@ export function setContextPath(
 /** Marks one pane as the one a split starts from, and as the drawn-focused one. */
 export function focusPane(instanceId: string): void {
   focusedId.value = instanceId;
+  syncActiveDockSnapshot();
 }
 
-/**
- * Reconciles the tabs with the things they depend on. Called by the host on mount
- * and whenever either input changes (the drawer being collapsed is not a change:
- * the model lives at module scope and is still here when it reopens).
- *
- *  1. A new active workspace clears the drawer: every pane was pointed at a folder
- *     of the old one, and a shell belongs to the session it was opened in. The
- *     drawer then shows its own empty state — a workspace switch is not the moment
- *     to open a tool nobody asked for.
- *  2. A tool the human disabled closes its panes, and each tab's tree collapses
- *     around them (S5: an off tool is never mounted, which is also what keeps the
- *     terminal from opening a shell nobody asked for). A tab left without panes
- *     becomes an empty tab again, showing the chooser.
- *
- * It deliberately does NOT open anything: the drawer starts empty and stays as
- * empty as the human left it (the request: "mi idea es que el drawer esté vacío").
- *
- * A creation path that must not be erased by this call runs it FIRST — see
- * `openTool` — so that "reconcile" and "write" can never race.
- */
-export function applyDock(
-  workspace: WorkspaceInfo | null,
-  enabled: readonly string[],
-): void {
-  const key = workspaceKey(workspace);
-  if (layoutWorkspace.value !== key) {
-    layoutWorkspace.value = key;
-    tabs.value = [];
-    activeTabId.value = null;
-    focusedId.value = null;
-    return;
-  }
-  const available = new Set(enabled);
-  tabs.value = tabs.value.map((tab) => {
+/** Reconciles one workspace dock against the set of enabled tools. */
+function reconcileDockEntry(dock: WorkspaceDock, available: Set<string>): void {
+  dock.tabs = dock.tabs.map((tab) => {
     if (tab.layout === null) return tab;
     const layout = mapLeaves(tab.layout, (leaf) =>
       available.has(leaf.instance.toolId) ? leaf : null,
     );
     return layout === tab.layout ? tab : { ...tab, layout };
   });
-  if (!tabs.value.some((tab) => tab.id === activeTabId.value)) {
-    activeTabId.value = tabs.value[0]?.id ?? null;
+  if (!dock.tabs.some((tab) => tab.id === dock.activeTabId)) {
+    dock.activeTabId = dock.tabs[0]?.id ?? null;
   }
-  // The focus must be a pane of the drawn tab: a closed pane took it away.
-  const panes = tabPanes(activeTab());
-  if (!panes.some((instance) => instance.id === focusedId.value)) {
-    focusedId.value = panes[0]?.id ?? null;
+  const active = dock.tabs.find((tab) => tab.id === dock.activeTabId);
+  const panes = tabPanes(active);
+  if (!panes.some((instance) => instance.id === dock.focusedId)) {
+    dock.focusedId = panes[0]?.id ?? null;
+  }
+}
+
+/**
+ * Reconciles every workspace dock with the active workspace and enabled tools.
+ *
+ *  1. Switching workspaces swaps the active tab strip to that workspace's
+ *     persisted `WorkspaceDock` entry WITHOUT wiping the previous workspace's
+ *     tabs, so users can work across multiple workspaces simultaneously and
+ *     return to every workspace's tabs intact.
+ *  2. Disabling a tool in Settings closes its panes across every workspace dock
+ *     (S5: an off tool is never kept mounted in the background).
+ */
+export function applyDock(
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+): void {
+  const key = workspaceKey(workspace);
+  const available = new Set(enabled);
+
+  // Persist any edits made to the previous workspace before switching.
+  if (layoutWorkspace.value !== key) {
+    syncActiveDockSnapshot();
+    layoutWorkspace.value = key;
+  }
+
+  const target = ensureWorkspaceDock(workspace);
+
+  // Reconcile disabled tools across all workspaces so no hidden workspace keeps
+  // a disabled tool (such as Terminal or Browser) running in the background.
+  for (const entry of workspaceDocks.value) {
+    reconcileDockEntry(entry, available);
+  }
+
+  tabs.value = target.tabs;
+  activeTabId.value = target.activeTabId;
+  focusedId.value = target.focusedId;
+}
+
+/**
+ * Drops a removed workspace's persisted dock entry so its hidden mounted panes
+ * (Terminals, Browser webviews, Files) unmount cleanly.
+ */
+export function forgetWorkspaceDock(path: string): void {
+  const key = normalizedKey(path);
+  if (!workspaceDocks.value.some((entry) => entry.key === key)) return;
+  workspaceDocks.value = workspaceDocks.value.filter((entry) => entry.key !== key);
+  if (normalizedKey(layoutWorkspace.value) === key) {
+    tabs.value = [];
+    activeTabId.value = null;
+    focusedId.value = null;
   }
 }

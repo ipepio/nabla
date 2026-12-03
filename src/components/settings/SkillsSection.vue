@@ -82,10 +82,11 @@ async function handleSaveSkill(): Promise<void> {
 }
 
 async function handleDeleteSkill(skill: SkillEntry): Promise<void> {
+  if (skill.source === "builtin") return;
   error.value = null;
   try {
     await deleteSkill(skill.name);
-    skills.value = skills.value.filter((s) => s.id !== skill.id);
+    await loadSkills();
   } catch (cause) {
     error.value = commandErrorMessage(cause);
   }
@@ -206,6 +207,11 @@ onMounted(() => {
             <span class="rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-xs font-semibold text-primary">
               /{{ skill.name }}
             </span>
+            <span
+              class="rounded-full border border-border bg-background/70 px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+            >
+              {{ t(`settings.skills.source.${skill.source}`) }}
+            </span>
             <span class="text-xs text-muted-foreground">
               {{ skill.description }}
             </span>
@@ -220,6 +226,7 @@ onMounted(() => {
               <PencilIcon class="size-3.5" />
             </Button>
             <Button
+              v-if="skill.source === 'global'"
               variant="ghost"
               size="icon-xs"
               class="text-muted-foreground hover:text-destructive"

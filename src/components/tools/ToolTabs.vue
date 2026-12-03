@@ -58,6 +58,7 @@ import DockNode from "./DockNode.vue";
 import {
   activateTab,
   activeTabId,
+  activeWorkspaceKey,
   addTab,
   applyDock,
   closeTab,
@@ -66,6 +67,7 @@ import {
   tabPanes,
   tabTitleKey,
   tabs,
+  workspaceDocks,
   type DockTab,
 } from "./dock";
 import { toolById, visibleTools, type ToolDefinition } from "./registry";
@@ -194,13 +196,14 @@ function start(tabId: string, toolId: ToolDefinition["id"]): void {
       </Button>
     </div>
 
-    <!-- One body per tab, all mounted, only the active one shown: that is what
-         keeps a Terminal's pty alive across switches (`v-show`, see the note). -->
-    <template v-if="tabs.length > 0">
+    <!-- Every workspace's tabs stay mounted (`v-show`), so switching workspaces
+         and switching back preserves live Terminals, Browser tabs, Files, and
+         Documents without teardown. -->
+    <template v-for="dock in workspaceDocks" :key="dock.key">
       <div
-        v-for="tab in tabs"
-        v-show="tab.id === activeTabId"
-        :key="tab.id"
+        v-for="tab in dock.tabs"
+        v-show="dock.key === activeWorkspaceKey && tab.id === activeTabId"
+        :key="`${dock.key}:${tab.id}`"
         class="flex min-h-0 flex-1 flex-col"
       >
         <DockNode
@@ -208,9 +211,9 @@ function start(tabId: string, toolId: ToolDefinition["id"]): void {
           :node="tab.layout"
           :tab-id="tab.id"
           :depth="0"
-          :active="tab.id === activeTabId"
+          :active="dock.key === activeWorkspaceKey && tab.id === activeTabId"
           :visible="props.visible"
-          :workspace="workspace"
+          :workspace="dock.workspace"
         />
 
         <!-- An empty tab: the chooser. Only enabled tools are offered (S5), and
@@ -284,11 +287,11 @@ function start(tabId: string, toolId: ToolDefinition["id"]): void {
       </div>
     </template>
 
-    <!-- No tab at all: what closing the last tab returns to. The drawer's first
-         open seeds one empty tab instead (`openDrawer`), so this is a state the
-         human reached, not where the drawer starts. -->
+    <!-- No tab at all in the active workspace: what closing the last tab returns
+         to. Rendered alongside the mounted workspace docks so background
+         workspaces never unmount while the active workspace is empty. -->
     <div
-      v-else
+      v-if="tabs.length === 0"
       class="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
     >
       <div

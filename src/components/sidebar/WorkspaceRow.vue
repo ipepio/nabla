@@ -9,6 +9,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   FolderIcon,
+  GitBranchIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PinIcon,
@@ -40,6 +41,7 @@ const emit = defineEmits<{
   /** Row click: select the workspace and toggle its session list (S5). */
   (e: "activate"): void;
   (e: "togglePin"): void;
+  (e: "worktrees"): void;
   (e: "edit"): void;
   (e: "remove"): void;
 }>();
@@ -125,6 +127,10 @@ const emit = defineEmits<{
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" class="w-44">
+          <DropdownMenuItem @select="emit('worktrees')">
+            <GitBranchIcon />
+            {{ t("workspace.worktrees") }}
+          </DropdownMenuItem>
           <DropdownMenuItem @select="emit('edit')">
             <PencilIcon />
             {{ t("workspace.edit") }}

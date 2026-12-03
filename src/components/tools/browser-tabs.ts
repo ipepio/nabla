@@ -40,9 +40,14 @@ export function emptyTabs(): BrowserTabState {
   return { tabs: [], activeId: null };
 }
 
-/** Whether a tab is a popup, i.e. something the human closes by hand. */
+/** Whether a tab is a popup, i.e. opened by another tab via `window.open` / `target=_blank`. */
 export function isPopupTab(tab: BrowserTab): boolean {
   return tab.openerId !== null;
+}
+
+/** All top-level page tabs (excluding popups), in strip order. */
+export function pageTabs(state: BrowserTabState): BrowserTab[] {
+  return state.tabs.filter((tab) => !isPopupTab(tab));
 }
 
 /** One tab by id, or `null`. */
@@ -116,21 +121,25 @@ export interface CloseTabResult {
 }
 
 /**
- * Closes one popup tab, and every popup it opened.
+ * Closes one tab, and every popup it opened.
  *
- * The page tab is refused (`closed: []`): it is the pane, so it has no close
- * button and no model path that removes it. A closed tab that was in front hands
- * the focus to its opener — L3's "manual close returns to the opener tab" — which
- * always survives, because a close only ever removes popups.
+ * A popup is always closable and returns focus to its opener when it was active.
+ * A regular page tab is closable as long as at least one other page tab remains;
+ * closing the sole remaining page tab is refused (`closed: []`) so the Browser
+ * pane always holds at least one tab.
  */
 export function closeTab(state: BrowserTabState, id: string): CloseTabResult {
   const tab = tabById(state, id);
-  if (tab === null || tab.openerId === null) {
+  if (tab === null) {
     return { state, closed: [] };
   }
   const closed = [id, ...descendants(state, id)];
   const gone = new Set(closed);
   const tabs = state.tabs.filter((candidate) => !gone.has(candidate.id));
+  // Never close the last remaining page tab: the pane always keeps at least one.
+  if (tab.openerId === null && tabs.every(isPopupTab)) {
+    return { state, closed: [] };
+  }
   const activeId =
     state.activeId === null || !gone.has(state.activeId)
       ? state.activeId
@@ -216,16 +225,20 @@ export interface BrowserTabStripItem {
 /**
  * What the strip draws, in order. `labelOf` is the pane's own decision — the
  * model never invents a name for a page it cannot see.
+ *
+ * A popup is always closable; a regular page tab is closable whenever more than
+ * one page tab is open (so the pane always retains at least one page tab).
  */
 export function stripItems(
   state: BrowserTabState,
   labelOf: (tab: BrowserTab) => string,
 ): BrowserTabStripItem[] {
+  const pages = pageTabs(state).length;
   return state.tabs.map((tab) => ({
     id: tab.id,
     label: labelOf(tab),
     popup: isPopupTab(tab),
     active: tab.id === state.activeId,
-    closable: isPopupTab(tab),
+    closable: isPopupTab(tab) || pages > 1,
   }));
 }

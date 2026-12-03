@@ -104,9 +104,10 @@ macro_rules! debug_line {
     };
 }
 
-/// How many embedded browsers may exist at once, popups included. Eight leaves
-/// room for several pages plus chained OAuth/2FA popups without leaking webviews.
-pub const MAX_VIEWS: usize = 8;
+/// How many embedded browsers may exist at once, popups included. Sixteen leaves
+/// room for several user browser tabs plus chained OAuth/2FA popups without
+/// leaking webviews.
+pub const MAX_VIEWS: usize = 16;
 
 /// Standard desktop User-Agent applied to the embedded browser (and its popups)
 /// so OAuth providers (Google, Microsoft, GitHub) do not reject it as an

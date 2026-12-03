@@ -1,8 +1,9 @@
 //! Local prompt skills (`.md` templates) discoverable from `/` in the composer.
 //!
-//! Scans two directories when present:
-//! - `<config_dir>/skills/*.md` (global user skills)
-//! - `<workspace>/.nabla/skills/*.md` (workspace-local skills)
+//! Layers (later layers override earlier ones with the same slug):
+//! 1. Built-in skills bundled with Nabla (`source: "builtin"`)
+//! 2. `<config_dir>/skills/*.md` (`source: "global"`)
+//! 3. `<workspace>/.nabla/skills/*.md` (`source: "workspace"`)
 //!
 //! Each file may begin with minimal YAML frontmatter (`name:` and `description:`);
 //! the remaining Markdown body is the prompt template inserted when chosen.
@@ -17,16 +18,31 @@ pub struct SkillEntry {
     pub name: String,
     pub description: String,
     pub prompt: String,
-    /// `"global"` or `"workspace"`.
+    /// `"builtin"`, `"global"`, or `"workspace"`.
     pub source: String,
 }
 
 const MAX_SKILL_BYTES: u64 = 128 * 1024;
 
-/// List all readable `.md` skills from global config and (optionally) a workspace.
-/// Workspace skills override global skills with the same `name`.
+const BUILTIN_SKILLS: &[(&str, &str)] = &[(
+    "worktree-docker",
+    include_str!("../assets/skills/worktree-docker.md"),
+)];
+
+/// List all readable `.md` skills: built-in defaults, global config, and
+/// (optionally) workspace-local skills. Global overrides built-in; workspace
+/// overrides both with the same `name`.
 pub fn list_skills(config_dir: &Path, workspace_path: Option<&Path>) -> Vec<SkillEntry> {
-    let mut entries = scan_dir(&config_dir.join("skills"), "global");
+    let mut entries: Vec<SkillEntry> = BUILTIN_SKILLS
+        .iter()
+        .filter_map(|(fallback, raw)| parse_skill(fallback, raw, "builtin"))
+        .collect();
+
+    for skill in scan_dir(&config_dir.join("skills"), "global") {
+        entries.retain(|existing| existing.name != skill.name);
+        entries.push(skill);
+    }
+
     if let Some(ws) = workspace_path {
         let local = scan_dir(&ws.join(".nabla").join("skills"), "workspace");
         for skill in local {
@@ -227,12 +243,14 @@ mod tests {
         fs::write(ws_dir.join("summary.md"), "Summarize the current thread.").unwrap();
 
         let skills = list_skills(&base.join("config"), Some(&base.join("ws")));
-        assert_eq!(skills.len(), 2);
+        assert_eq!(skills.len(), 3);
         assert_eq!(skills[0].name, "review");
         assert_eq!(skills[0].source, "workspace");
         assert_eq!(skills[0].description, "Workspace override");
         assert_eq!(skills[1].name, "summary");
         assert_eq!(skills[1].prompt, "Summarize the current thread.");
+        assert_eq!(skills[2].name, "worktree-docker");
+        assert_eq!(skills[2].source, "builtin");
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -254,13 +272,55 @@ mod tests {
         assert_eq!(saved.prompt, "Inspect every change.");
 
         let listed = list_skills(&base, None);
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "code-review");
+        assert!(listed.iter().any(|s| s.name == "code-review" && s.source == "global"));
+        assert!(listed.iter().any(|s| s.name == "worktree-docker" && s.source == "builtin"));
 
         assert!(delete_skill(&base, "code-review").expect("delete"));
         assert!(!delete_skill(&base, "code-review").expect("delete missing"));
         let remaining = list_skills(&base, None);
-        assert!(remaining.is_empty());
+        assert!(!remaining.iter().any(|s| s.name == "code-review"));
+        assert!(remaining.iter().any(|s| s.name == "worktree-docker" && s.source == "builtin"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn global_skill_overrides_builtin_and_delete_restores_builtin() {
+        let base = std::env::temp_dir().join(format!(
+            "nabla-skills-builtin-override-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        let initial = list_skills(&base, None);
+        let wt = initial
+            .iter()
+            .find(|s| s.name == "worktree-docker")
+            .expect("built-in worktree-docker skill");
+        assert_eq!(wt.source, "builtin");
+
+        save_skill(
+            &base,
+            "worktree-docker",
+            "Custom override",
+            "Run custom compose.",
+        )
+        .unwrap();
+        let overridden = list_skills(&base, None);
+        let wt2 = overridden
+            .iter()
+            .find(|s| s.name == "worktree-docker")
+            .expect("overridden skill");
+        assert_eq!(wt2.source, "global");
+        assert_eq!(wt2.prompt, "Run custom compose.");
+
+        assert!(delete_skill(&base, "worktree-docker").unwrap());
+        let restored = list_skills(&base, None);
+        let wt3 = restored
+            .iter()
+            .find(|s| s.name == "worktree-docker")
+            .expect("restored built-in");
+        assert_eq!(wt3.source, "builtin");
 
         let _ = fs::remove_dir_all(&base);
     }

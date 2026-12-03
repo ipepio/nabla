@@ -35,6 +35,7 @@ mod voice;
 // configures or, failing that, by any public one (`web-search.md`).
 mod websearch;
 mod workspace;
+mod worktrees;
 // `zoom`: the range of the UI's own zoom and the command that applies it to the
 // main webview (the chords and the step live in `src/lib/zoom.ts`).
 mod zoom;
@@ -483,6 +484,9 @@ pub fn run() {
             commands::list_skills,
             commands::save_skill,
             commands::delete_skill,
+            commands::worktree_list,
+            commands::worktree_create,
+            commands::worktree_remove,
             commands::notify_desktop,
             commands::doc_read,
             commands::doc_write,

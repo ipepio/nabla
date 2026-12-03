@@ -174,6 +174,64 @@ test("the browser is still revealed, never duplicated, across tabs", () => {
   assert.equal(browsers.length, 1);
 });
 
+test("switching workspaces preserves each workspace's drawer tabs and active tab", () => {
+  const wsA = workspace("/drawer/startup/multi-ws-a");
+  const wsB = workspace("/drawer/startup/multi-ws-b");
+
+  // Open Files + Browser in Workspace A (Browser active).
+  dock.openDrawer(wsA, ALL_TOOLS);
+  dock.startToolInTab(dock.tabs.value[0].id, "files", wsA);
+  const aFilesTab = dock.tabs.value[0].id;
+  const aBrowserTab = dock.openTool("browser", wsA, ALL_TOOLS);
+  assert.ok(aBrowserTab !== null);
+  const aPaneIdsBefore = dock.tabs.value.flatMap((tab) =>
+    dock.tabPanes(tab).map((p) => p.id),
+  );
+
+  // Switch to Workspace B: starts clean until opened, then open Changes.
+  dock.applyDock(wsB, ALL_TOOLS);
+  assert.equal(dock.tabs.value.length, 0);
+  dock.openDrawer(wsB, ALL_TOOLS);
+  dock.startToolInTab(dock.tabs.value[0].id, "changes", wsB);
+  const bChangesTab = dock.tabs.value[0].id;
+
+  // Return to Workspace A: exact same tabs, active tab, and pane instance ids.
+  dock.applyDock(wsA, ALL_TOOLS);
+  assert.deepEqual(
+    dock.tabs.value.map((tab) => tab.id),
+    [aFilesTab, aBrowserTab],
+  );
+  assert.equal(dock.activeTabId.value, aBrowserTab);
+  assert.deepEqual(
+    dock.tabs.value.flatMap((tab) => dock.tabPanes(tab).map((p) => p.id)),
+    aPaneIdsBefore,
+  );
+
+  // Return to Workspace B: Changes tab is still intact.
+  dock.applyDock(wsB, ALL_TOOLS);
+  assert.deepEqual(
+    dock.tabs.value.map((tab) => tab.id),
+    [bChangesTab],
+  );
+  assert.equal(dock.activeTabId.value, bChangesTab);
+
+  // Disabling a tool removes its panes in background workspaces too.
+  dock.applyDock(wsB, DEFAULT_TOOLS);
+  dock.applyDock(wsA, DEFAULT_TOOLS);
+  const remainingToolsA = dock.tabs.value.flatMap((tab) => toolIds(tab));
+  assert.equal(remainingToolsA.includes("browser"), false);
+  assert.equal(remainingToolsA.includes("files"), true);
+
+  // Removing a workspace drops its persisted dock without touching the others.
+  dock.forgetWorkspaceDock(wsA.path);
+  assert.equal(dock.tabs.value.length, 0);
+  dock.applyDock(wsB, DEFAULT_TOOLS);
+  assert.deepEqual(
+    dock.tabs.value.map((tab) => tab.id),
+    [bChangesTab],
+  );
+});
+
 test("the Terminal bundle is not loaded until a terminal pane exists", () => {
   // The hook above sees every `.vue` the registry pulls in, so an eager import
   // would have been recorded by now; Files proves the observation is not empty.

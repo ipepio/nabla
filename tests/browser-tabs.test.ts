@@ -162,3 +162,47 @@ test("the strip marks the drawn tab and offers close only on popups", () => {
     "the strip order is the model order",
   );
 });
+
+// ── multiple page tabs ─────────────────────────────────────────────────────
+
+test("multiple regular page tabs open in order, take focus, and are all closable", () => {
+  const PAGE2: BrowserTab = { id: "embed-4", openerId: null };
+  const PAGE3: BrowserTab = { id: "embed-5", openerId: null };
+  const state = opened(PAGE, PAGE2, PAGE3);
+
+  assert.deepEqual(ids(state), ["embed-1", "embed-4", "embed-5"]);
+  assert.equal(state.activeId, "embed-5");
+
+  const items = stripItems(state, (tab) => tab.id);
+  assert.deepEqual(
+    items.map((item) => item.closable),
+    [true, true, true],
+  );
+});
+
+test("closing a page tab when another page tab survives focuses its neighbour and cascades popups", () => {
+  const PAGE2: BrowserTab = { id: "embed-4", openerId: null };
+  const state = opened(PAGE, POPUP, PAGE2);
+  // Switch back to PAGE and close it — POPUP goes with PAGE, and PAGE2 takes focus.
+  const onFirst = activateTab(state, "embed-1");
+  const result = closeTab(onFirst, "embed-1");
+
+  assert.deepEqual(result.closed, ["embed-1", "embed-2"]);
+  assert.deepEqual(ids(result.state), ["embed-4"]);
+  assert.equal(result.state.activeId, "embed-4");
+
+  // Now PAGE2 is the sole remaining page tab, so closing it is refused.
+  const refused = closeTab(result.state, "embed-4");
+  assert.deepEqual(refused.closed, []);
+  assert.equal(refused.state, result.state);
+});
+
+test("closing a trailing active page tab focuses the previous tab", () => {
+  const PAGE2: BrowserTab = { id: "embed-4", openerId: null };
+  const state = opened(PAGE, PAGE2);
+  const result = closeTab(state, "embed-4");
+
+  assert.deepEqual(result.closed, ["embed-4"]);
+  assert.deepEqual(ids(result.state), ["embed-1"]);
+  assert.equal(result.state.activeId, "embed-1");
+});

@@ -66,12 +66,14 @@ import {
   activeSession,
   activeSessionTitle,
   busyIds,
+  enqueuePrompt,
   liveIds,
   newSession,
   recordSessionStatus,
   refreshLiveSessions,
   removeSession,
   selectSession,
+  sendUserTurn,
   sessionGeneration,
 } from "@/lib/session-store";
 import {
@@ -79,18 +81,21 @@ import {
   openSubagentView,
   syncWorkspaceSubagents,
 } from "@/lib/subagent-store";
+import { forgetWorkspaceDock } from "@/components/tools/dock";
 import {
   addWorkspace,
   checkForUpdate,
   commandErrorMessage,
   deleteSession,
   listSessions,
+  listSkills,
   listWorkspaces,
   removeWorkspace,
   renameSession,
   renameWorkspace,
   setWorkspacePinned,
   stopSession,
+  subscribeWorkspacesChanged,
   touchWorkspace,
 } from "../contracts/commands";
 import type {
@@ -659,6 +664,7 @@ async function handleRemoveWorkspace(workspace: WorkspaceInfo) {
   workspaceError.value = null;
   try {
     await removeWorkspace(workspace.id);
+    forgetWorkspaceDock(workspace.path);
     // The row is gone: drop its cached sessions and its expansion as well.
     expandedIds.value = expandedIds.value.filter((id) => id !== workspace.id);
     delete sessionsByWorkspace.value[workspace.id];
@@ -681,6 +687,61 @@ async function handleRemoveWorkspace(workspace: WorkspaceInfo) {
  * next unit's work; until then this opens a read-only dialog that shows exactly
  * what the store holds, so nothing is silently pretended.
  */
+const WorktreesDialog = defineAsyncComponent(
+  () => import("./sidebar/WorktreesDialog.vue"),
+);
+const worktreesOpen = ref(false);
+const worktreesWorkspace = ref<WorkspaceInfo | null>(null);
+let unsubscribeWorkspacesChanged: (() => void) | null = null;
+
+function openWorktreesDialog(workspace: WorkspaceInfo) {
+  worktreesWorkspace.value = workspace;
+  worktreesOpen.value = true;
+}
+
+async function handleOpenWorktreeWorkspace(payload: {
+  workspace: WorkspaceInfo;
+  startDockerSkill?: boolean;
+}) {
+  await refreshWorkspaces();
+  const found =
+    workspaces.value.find((w) => w.id === payload.workspace.id) ??
+    payload.workspace;
+  emit("select", found);
+  if (!expandedIds.value.includes(found.id)) {
+    expandedIds.value = [...expandedIds.value, found.id];
+  }
+  if (!payload.startDockerSkill) return;
+
+  try {
+    const skills = await listSkills(found.id);
+    const dockerSkill = skills.find((s) => s.name === "worktree-docker");
+    const prompt =
+      dockerSkill?.prompt ??
+      "Use `skill_get` to load `worktree-docker` and follow it to start an isolated Docker Compose preview for this worktree and open it in Nabla's Browser.";
+    const started = await newSession(found.id);
+    if (started.status === "spawning") {
+      enqueuePrompt(started.sessionId, prompt, found.id, [], "/worktree-docker");
+    } else {
+      await sendUserTurn(started.sessionId, found.id, prompt, [], "/worktree-docker");
+    }
+  } catch (cause) {
+    workspaceError.value = commandErrorMessage(cause);
+  }
+}
+
+function handleWorktreeRemoved(payload: { path: string; workspaceId: number | null }) {
+  forgetWorkspaceDock(payload.path);
+  if (payload.workspaceId !== null) {
+    expandedIds.value = expandedIds.value.filter((id) => id !== payload.workspaceId);
+    delete sessionsByWorkspace.value[payload.workspaceId];
+    delete sessionsErrors.value[payload.workspaceId];
+    sessionRefresh.forget(payload.workspaceId);
+    void syncWorkspaceSubagents(payload.workspaceId, []);
+  }
+  void refreshWorkspaces();
+}
+
 function openEditDialog(workspace: WorkspaceInfo) {
   editingWorkspace.value = workspace;
   editWorkspaceName.value = workspace.name;
@@ -777,9 +838,21 @@ onMounted(() => {
   updatePollTimer = window.setInterval(() => {
     void runUpdateCheck(false);
   }, 6 * 60 * 60 * 1000);
+  void subscribeWorkspacesChanged((payload) => {
+    if (payload.removedPath) {
+      forgetWorkspaceDock(payload.removedPath);
+    }
+    void refreshWorkspaces();
+  }).then((unlisten) => {
+    unsubscribeWorkspacesChanged = unlisten;
+  });
 });
 
 onUnmounted(() => {
+  if (unsubscribeWorkspacesChanged !== null) {
+    unsubscribeWorkspacesChanged();
+    unsubscribeWorkspacesChanged = null;
+  }
   if (livePollHandle !== null) {
     window.clearInterval(livePollHandle);
     livePollHandle = null;
@@ -994,6 +1067,7 @@ onUnmounted(() => {
               :pin-pending="pinPendingId === workspace.id"
               @activate="handleActivateWorkspace(workspace)"
               @toggle-pin="handleTogglePin(workspace)"
+              @worktrees="openWorktreesDialog(workspace)"
               @edit="openEditDialog(workspace)"
               @remove="handleRemoveWorkspace(workspace)"
             />
@@ -1083,6 +1157,14 @@ onUnmounted(() => {
       </div>
       <SettingsDialog v-if="settingsLoaded" v-model:open="settingsOpen" />
       <UpdateDialog v-model:open="updateDialogOpen" :info="updateInfo" />
+      <WorktreesDialog
+        v-model:open="worktreesOpen"
+        :workspace="worktreesWorkspace"
+        :registered-workspaces="workspaces"
+        @open-workspace="handleOpenWorktreeWorkspace"
+        @worktree-removed="handleWorktreeRemoved"
+        @refresh="void refreshWorkspaces()"
+      />
 
       <!-- S6: read-only placeholder behind the row menu's "Edit workspace".
            Alias editing and the delete confirmation are the next unit. -->

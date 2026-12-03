@@ -934,13 +934,49 @@ export interface SessionSearchHit {
   snippet: string;
 }
 
-/** One local `.md` prompt skill discovered from global or workspace `skills/`. */
+/** One `.md` prompt skill discovered from built-in, global, or workspace `skills/`. */
 export interface SkillEntry {
   id: string;
   name: string;
   description: string;
   prompt: string;
-  source: "global" | "workspace";
+  source: "builtin" | "global" | "workspace";
+}
+
+/** One entry from `git worktree list --porcelain` (mirrors `worktrees::GitWorktreeInfo`). */
+export interface GitWorktreeInfo {
+  path: string;
+  branch: string | null;
+  head: string;
+  isMain: boolean;
+  isDetached: boolean;
+  bare: boolean;
+  composeProject: string | null;
+  hasNablaDockerOverride: boolean;
+}
+
+/** Mirrors `worktrees::WorktreeListResult`. */
+export interface WorktreeListResult {
+  isGitRepo: boolean;
+  repoName: string | null;
+  mainPath: string | null;
+  worktreesDir: string | null;
+  hasDockerCompose: boolean;
+  worktrees: GitWorktreeInfo[];
+}
+
+/** Mirrors `commands::WorktreeCreateResult`. */
+export interface WorktreeCreateResult {
+  worktree: GitWorktreeInfo;
+  workspace: WorkspaceInfo;
+}
+
+/** Mirrors `commands::WorktreeRemoveResult`. */
+export interface WorktreeRemoveResult {
+  removedPath: string;
+  dockerStopped: boolean;
+  dockerNote: string | null;
+  removedWorkspaceId: number | null;
 }
 
 /** One persistent agent memory record stored in `<data_dir>/memory.db`. */

@@ -123,11 +123,12 @@ import type {
 import { t } from "@/lib/i18n";
 import {
   activateTab,
-  closeAllPopups,
   closeTab,
   emptyTabs,
+  isPopupTab,
   openTab,
   stripItems,
+  tabById,
   type BrowserTab,
   type BrowserTabState,
 } from "./browser-tabs";
@@ -168,6 +169,17 @@ function refreshOverlayState(): void {
 
 /** Whether the drawer is on screen and not covered by a modal dialog. */
 const shown = computed(() => props.visible !== false && !overlayActive.value);
+
+/**
+ * Whether this pane's native child webviews should be visible right now:
+ * true only when the Browser drawer tab is active, the drawer is open, and no
+ * modal dialog is above it. Switching to Files/Changes/Document/Terminal hides
+ * the webviews natively instead of closing them, preserving all open tabs.
+ */
+const surfaceVisible = computed(() => drawn.value && shown.value);
+
+/** Maximum tabs + popups matching `MAX_VIEWS` in `src-tauri/src/embed.rs`. */
+const MAX_BROWSER_TABS = 16;
 
 /** What a fresh page view shows. The pane offers no generated start page: only
  *  the http(s) addresses Rust accepts, and a blank document until the human types. */
@@ -253,13 +265,10 @@ function openCurrentExternally(): void {
 const rootEl = ref<HTMLElement | null>(null);
 const bodyEl = ref<HTMLElement | null>(null);
 
-/**
- * The PAGE view: the one this pane created, the one the agent may drive. `null`
- * while it is being built (or after a failure).
- */
-const pageViewId = ref<string | null>(null);
-/** The strip (see `browser-tabs.ts`): the page tab and one tab per popup. */
+/** The strip (see `browser-tabs.ts`): one or more page tabs plus any popups. */
 const tabs = ref<BrowserTabState>(emptyTabs());
+/** True once at least one tab exists in the pane. */
+const hasTabs = computed(() => tabs.value.tabs.length > 0);
 /** The last url of every view, from `embed-nav` and `embed_url`. */
 const urls = ref<Record<string, string>>({});
 /** The view the pane last asked the platform to SHOW. */
@@ -327,25 +336,22 @@ function hostOf(raw: string): string | null {
 }
 
 /**
- * The text of one tab. The page tab is named by the tool (it is this pane); a
- * popup is named by the host it is showing, and by its place in the strip while
- * nothing has loaded yet — the pane never invents a name for a page it cannot see,
- * and the url never travels further than this label.
+ * The text of one tab: the host of the loaded page when available, otherwise
+ * "New tab" for a blank page tab or `#<n>` for a blank popup.
  */
 function tabLabel(tab: BrowserTab): string {
-  if (tab.openerId === null) return t("tools.browser.label");
   const host = hostOf(urls.value[tab.id] ?? "");
   if (host !== null) return host;
+  if (tab.openerId === null) return t("tools.browser.newTab");
   const popups = tabs.value.tabs.filter((candidate) => candidate.openerId !== null);
   return `#${popups.findIndex((candidate) => candidate.id === tab.id) + 1}`;
 }
 
-/**
- * What the strip draws, or nothing: a strip with one tab is noise, so it appears
- * with the first popup.
- */
-const strip = computed(() =>
-  tabs.value.tabs.length > 1 ? stripItems(tabs.value, tabLabel) : [],
+/** Always render the strip once mounted so the `+` new-tab button is always reachable. */
+const strip = computed(() => stripItems(tabs.value, tabLabel));
+
+const canAddTab = computed(
+  () => !creating.value && tabs.value.tabs.length < MAX_BROWSER_TABS,
 );
 
 /** Set on unmount: a late answer must never touch a torn-down pane. */
@@ -514,28 +520,27 @@ function urlForget(viewId: string): void {
  * close it — the opaque rectangle over the chat. `embed_close` closes by LABEL for
  * exactly that case, and it takes the page's popups with it.
  */
-function healDeadView(): void {
-  if (pageViewId.value === null) return;
-  // Nothing known survives: the page and its popup tabs go together.
+function healDeadPane(): void {
+  if (!hasTabs.value) return;
   status.value = null;
   void closeAllViews();
-  debugLog("browser pane: dropping a dead page view (closed by label)");
-  if (disposed || !drawn.value || !shown.value) return;
-  void createView();
+  debugLog("browser pane: dropping dead pane views (closed by label)");
+  if (disposed || !surfaceVisible.value) return;
+  void createTab();
 }
 
 /**
- * Handles a view the platform reports as gone. The page is rebuilt; a popup just
- * closes — it has no page of its own to rebuild, and the tab it was opened from is
- * still there.
+ * Handles a view the platform reports as gone. If other page tabs survive, only
+ * that tab (and its popups) is removed; if it was the sole remaining page tab,
+ * the pane rebuilds a fresh tab when visible.
  */
 function forgetView(viewId: string): void {
-  if (viewId === pageViewId.value) {
-    healDeadView();
+  if (tabById(tabs.value, viewId) === null) return;
+  const result = closeTab(tabs.value, viewId);
+  if (result.closed.length === 0) {
+    healDeadPane();
     return;
   }
-  const result = closeTab(tabs.value, viewId);
-  if (result.closed.length === 0) return;
   tabs.value = result.state;
   if (shownView === viewId) shownView = null;
   for (const gone of result.closed) urlForget(gone);
@@ -555,7 +560,7 @@ function sentFor(viewId: string): PaneRect | null {
  */
 async function syncBounds(): Promise<void> {
   const id = activeViewId.value;
-  if (id === null || disposed || !drawn.value || !shown.value) return;
+  if (id === null || disposed || creating.value || !surfaceVisible.value) return;
   if (boundsInFlight) {
     boundsAgain = true;
     return;
@@ -697,7 +702,9 @@ function scheduleSettle(): void {
  */
 function onLayoutSignal(): void {
   if (disposed) return;
-  if (pageViewId.value === null && !creating.value) void createView();
+  if (!hasTabs.value && !creating.value && surfaceVisible.value) {
+    void createTab();
+  }
   scheduleBounds();
 }
 
@@ -750,7 +757,12 @@ function watchLayout(): void {
   // `bodyEl` without resizing it (e.g. toggling the left sidebar, dock splits,
   // or responsive CSS breakpoints). Zero IPC cost when nothing moved.
   reconcileTimer = window.setInterval(() => {
-    if (disposed || !drawn.value || !shown.value || activeViewId.value === null) {
+    if (
+      disposed ||
+      creating.value ||
+      !surfaceVisible.value ||
+      activeViewId.value === null
+    ) {
       return;
     }
     void syncBounds();
@@ -813,15 +825,15 @@ function handleNav(event: EmbedNavEvent): void {
  */
 function handlePopup(popup: EmbedPopupTab): void {
   if (disposed) return;
+  // Multiple workspaces may keep their own BrowserTool mounted simultaneously:
+  // ignore popups whose opener does not belong to THIS pane instead of closing
+  // another workspace's popup.
+  if (tabById(tabs.value, popup.openerId) === null) return;
   const result = openTab(tabs.value, {
     id: popup.viewId,
     openerId: popup.openerId,
   });
   if (!result.opened) {
-    void embedClose(popup.viewId).catch(() => {});
-    debugLog(
-      `browser pane: popup ${popup.viewId} is not a tab of ${popup.openerId}`,
-    );
     return;
   }
   tabs.value = result.state;
@@ -838,7 +850,7 @@ function handlePopup(popup: EmbedPopupTab): void {
  * pane rebuilt from its tab). The event is the live signal; this is the catch-up.
  */
 async function adoptPendingPopups(): Promise<void> {
-  if (pageViewId.value === null) return;
+  if (!hasTabs.value) return;
   const pending = await embedPopups().catch(() => [] as EmbedPopupTab[]);
   for (const popup of pending) {
     if (disposed) return;
@@ -867,14 +879,13 @@ async function hideView(viewId: string): Promise<void> {
  * the same document.
  */
 async function placeAndShow(viewId: string): Promise<void> {
-  if (disposed || !drawn.value || !shown.value) return;
+  if (disposed || !surfaceVisible.value) return;
   const seq = ++visibilitySeq;
   const stale = () =>
     disposed ||
     seq !== visibilitySeq ||
     activeViewId.value !== viewId ||
-    !drawn.value ||
-    !shown.value;
+    !surfaceVisible.value;
   await nextTick();
   await nextFrame();
   if (stale()) return;
@@ -951,70 +962,80 @@ async function hideAllViews(): Promise<void> {
 }
 
 /**
- * Builds the PAGE view over the measured body rect. The registry entry is created
- * before the platform webview, so a create that fails leaves nothing behind; a
- * create that answers after teardown closes what it built.
+ * Creates a new top-level browser tab over the measured body rect and focuses
+ * it. Used both for the pane's initial tab and when the user clicks `+`.
  */
-async function createView(): Promise<void> {
+async function createTab(initialTarget: string = START_URL): Promise<void> {
   if (
-    pageViewId.value !== null ||
     creating.value ||
     disposed ||
-    !drawn.value ||
-    !shown.value
+    !surfaceVisible.value ||
+    tabs.value.tabs.length >= MAX_BROWSER_TABS
   ) {
     return;
   }
   creating.value = true;
   status.value = null;
+  const previousActive = shownView;
   try {
     await nextTick();
     // One frame past `nextTick`: the drawer animates open and the dock settles
     // its split, and the rect read on the first tick is the pre-animation one.
     await nextFrame();
-    if (disposed) return;
+    if (disposed || !surfaceVisible.value) return;
     const rect = bodyRect();
-    // The pane is collapsed to nothing: there is no area to cover, so no view is
-    // created. The next resize calls `createView` again.
     if (rect === null) return;
+
+    // Hide the previously visible tab before creating the new sibling webview
+    // so two native webviews never stack on screen.
+    if (previousActive !== null) {
+      visibilitySeq += 1;
+      shownView = null;
+      await hideView(previousActive);
+    }
+
     const id = await embedCreate(
       rect.x,
       rect.y,
       rect.width,
       rect.height,
-      START_URL,
+      initialTarget,
     );
-    // Torn down, or its tab was hidden while the platform was building it: close
-    // it, because a hidden pane must not leave a webview painting over the app.
-    // The drawer going away is the other case: creating is gated on `shown`, so a
-    // view is never built behind a closed drawer; the resize observer that fires
-    // when it reopens builds it then.
-    if (disposed || !drawn.value || !shown.value) {
+    if (disposed) {
       void embedClose(id).catch(() => {});
       return;
     }
-    const initialUrl = await embedUrl(id).catch(() => START_URL);
-    if (disposed || !drawn.value || !shown.value) {
+    const initialUrl = await embedUrl(id).catch(() => initialTarget);
+    if (disposed) {
       void embedClose(id).catch(() => {});
       return;
     }
-    pageViewId.value = id;
-    // The strip starts over: the page tab, and nothing else. A popup cannot have
-    // outlived the page view it was opened from (Rust closes them with it).
-    tabs.value = openTab(emptyTabs(), { id, openerId: null }).state;
+    const opened = openTab(tabs.value, { id, openerId: null });
+    if (!opened.opened) {
+      void embedClose(id).catch(() => {});
+      return;
+    }
+    tabs.value = opened.state;
     urlTo(id, initialUrl);
     sentRect = rect;
     sentRectView = id;
-    // The tab is the drawn one, so the watcher on the drawn tab places and shows
-    // it — one path for `create` and for switching tabs.
+
+    // If the user switched drawer tabs or opened a modal while `embedCreate`
+    // was in flight, keep the new tab alive but immediately hide it natively.
+    if (!surfaceVisible.value) {
+      shownView = null;
+      void hideView(id);
+    }
     debugLog(
-      `browser pane: created ${id} at ${rect.width}x${rect.height} @${rect.x},${rect.y}`,
+      `browser pane: created tab ${id} at ${rect.width}x${rect.height} @${rect.x},${rect.y}`,
     );
-    // A popup that landed while no listener was up is still a tab waiting for its
-    // page (S3).
     void adoptPendingPopups();
   } catch (cause) {
     if (disposed) return;
+    // Restore previous tab if creating a new one failed.
+    if (previousActive !== null && surfaceVisible.value) {
+      void placeAndShow(previousActive);
+    }
     status.value = t("tools.browser.createError", {
       message: commandErrorMessage(cause),
     });
@@ -1023,28 +1044,27 @@ async function createView(): Promise<void> {
   }
 }
 
+/** Opens a new blank browser tab when the user clicks `+` in the strip. */
+function openNewTab(): void {
+  void createTab(START_URL);
+}
+
 /**
  * Closes every view this pane holds and forgets the whole strip.
  *
- * The PAGE goes first: Rust closes a page's popups with it, because the page and the
- * tabs it opened are one thing to the human. The popup labels are closed as well, by
- * label, as the second sweep — a popup the registry already dropped (the MCP driver
- * evicts entries it believes are dead) is still a child webview floating above the
- * app, and `embed_close` is by label for exactly that case. Both sweeps are
- * idempotent, so the double close costs nothing.
+ * Page tabs go first so Rust cascades their popups, followed by any remaining
+ * popup labels for idempotent cleanup.
  */
 async function closeAllViews(): Promise<void> {
   visibilitySeq += 1;
-  const page = pageViewId.value;
-  const popups = closeAllPopups(tabs.value).closed;
-  pageViewId.value = null;
+  const pages = tabs.value.tabs.filter((tab) => !isPopupTab(tab)).map((t) => t.id);
+  const popups = tabs.value.tabs.filter(isPopupTab).map((t) => t.id);
   tabs.value = emptyTabs();
   urls.value = {};
   shownView = null;
-  // The next view is created over a fresh rect, so nothing is known about it.
   sentRect = null;
   sentRectView = null;
-  if (page !== null) {
+  for (const page of pages) {
     debugLog(`browser pane: closing ${page}`);
     try {
       await embedClose(page);
@@ -1066,11 +1086,11 @@ function drawTab(id: string): void {
 }
 
 /**
- * Closes a popup tab by hand — the documented end of an OAuth popup
- * (`docs/ai/browser-popups.md`: macOS reports no `window.close()`), so the tab is
- * closed here, its view with it, and the focus returns to the tab that opened it.
+ * Closes a tab by hand (any popup, or any page tab while another page tab
+ * remains). Its native webview and any popups it opened are closed, and focus
+ * moves to the opener or adjacent tab.
  */
-async function closePopupTab(id: string): Promise<void> {
+async function closeBrowserTab(id: string): Promise<void> {
   const result = closeTab(tabs.value, id);
   if (result.closed.length === 0) return;
   tabs.value = result.state;
@@ -1161,7 +1181,7 @@ async function start(): Promise<void> {
       });
     }
   }
-  await createView();
+  await createTab();
 }
 
 /**
@@ -1174,7 +1194,7 @@ async function reset(): Promise<void> {
   await closeAllViews();
   draft.value = "";
   status.value = null;
-  await createView();
+  await createTab();
 }
 
 // The address bar follows the drawn page, unless the human is typing in it.
@@ -1215,46 +1235,33 @@ watch(
 );
 
 /**
- * A hidden tab closes its views and a drawn one builds a fresh page. `post` so the
- * parent has already applied `v-show` and the body has a measurable rect.
+ * Unified visibility watcher covering drawer tab switches (Browser -> Files ->
+ * Browser), drawer collapse/reopen, and modal overlays.
+ *
+ * Views are ALWAYS hidden natively rather than closed so switching to Files,
+ * Terminal, Changes, or Document and returning to Browser preserves every open
+ * tab, page, scroll position, and sign-in session.
  */
 watch(
-  drawn,
-  (isDrawn) => {
+  surfaceVisible,
+  (visible) => {
     if (disposed) return;
-    if (!isDrawn) {
-      void closeAllViews();
+    if (!visible) {
+      cancelFrame();
+      if (hasTabs.value) {
+        debugLog(`browser pane: hiding ${tabs.value.tabs.length} view(s)`);
+        void hideAllViews();
+      }
       return;
     }
-    // Nothing queued from the hidden period would measure anything useful.
     sentRect = null;
     sentRectView = null;
     cancelFrame();
-    void createView();
-  },
-  { flush: "post" },
-);
-
-/**
- * The drawer collapsed or reopened. This is NOT a close: every view is hidden with
- * the platform's own switch and the drawn one is shown again over a re-measured
- * rect, so the page the human was reading is still there (the reported bug: closing
- * and reopening the drawer restarted every tool). `pageViewId === null` means
- * nothing is built yet and creation is already gated on `shown`, so there is
- * nothing to do.
- */
-watch(
-  shown,
-  (visible) => {
-    if (disposed) return;
-    if (pageViewId.value === null) return;
-    debugLog(
-      `browser pane: ${visible ? "revealing" : "hiding"} ${tabs.value.tabs.length} view(s)`,
-    );
-    if (!visible) {
-      void hideAllViews();
+    if (!hasTabs.value) {
+      void createTab();
       return;
     }
+    debugLog(`browser pane: revealing ${tabs.value.tabs.length} view(s)`);
     const id = activeViewId.value;
     if (id !== null) void placeAndShow(id);
   },
@@ -1285,13 +1292,14 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="rootEl" class="flex min-h-0 flex-1 flex-col">
-    <!-- The strip (S3/L3): the page, plus one tab per popup it opened. It appears
-         with the first popup, because a strip with one tab is noise. -->
+    <!-- Internal browser tab strip: supports multiple page tabs (`+` button)
+         plus any popups opened by a page. -->
     <BrowserTabs
-      v-if="strip.length > 0"
       :items="strip"
+      :can-add="canAddTab"
       @select="drawTab"
-      @close="closePopupTab"
+      @close="closeBrowserTab"
+      @new-tab="openNewTab"
     />
 
     <!-- Toolbar: real HTML, and the only part of this pane the webview never
@@ -1391,7 +1399,7 @@ onBeforeUnmount(() => {
          where there is no webview at all. -->
     <div ref="bodyEl" class="relative min-h-0 flex-1 overflow-hidden">
       <p
-        v-if="pageViewId === null && !creating"
+        v-if="!hasTabs && !creating"
         class="flex h-full items-center justify-center p-4 text-center text-xs text-muted-foreground"
       >
         {{ status ?? t("tools.browser.hint") }}

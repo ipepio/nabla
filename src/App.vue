@@ -4,7 +4,7 @@
 //
 // The drawer owns the workspace and settings data; this component owns only the
 // active selection, so ChatPanel receives one workspace instead of the list.
-import { defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { PanelRightCloseIcon, RotateCcwIcon } from "@lucide/vue";
 import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
@@ -87,6 +87,17 @@ function toggleDrawer(): void {
     openDrawer(activeWorkspace.value, enabledTools.value);
   }
 }
+
+// When the drawer is already open and the user switches to another workspace,
+// restore that workspace's tabs (or seed a fresh chooser tab if it has none yet).
+watch(
+  () => activeWorkspace.value?.path ?? null,
+  () => {
+    if (toolsOpen.value) {
+      openDrawer(activeWorkspace.value, enabledTools.value);
+    }
+  },
+);
 
 /**
  * `auto-open-pane.md` (S1, S2, S5): a browser tool needs a view and there is

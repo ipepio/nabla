@@ -131,6 +131,11 @@ pub trait WebviewDriver: Send + Sync + 'static {
         None
     }
 
+    /// Access to Nabla's config directory (for global `skills/*.md`).
+    fn config_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Path to the active Nabla session's JSONL transcript (for `session_context`).
     fn active_session_path(&self) -> Option<std::path::PathBuf> {
         None
@@ -140,6 +145,14 @@ pub trait WebviewDriver: Send + Sync + 'static {
     fn active_document_path(&self) -> Option<String> {
         None
     }
+
+    /// Registers a newly created git worktree as a Nabla workspace and notifies
+    /// the sidebar to refresh.
+    fn register_workspace(&self, _path: &str, _name: Option<&str>) {}
+
+    /// Unregisters a removed git worktree workspace from Nabla and notifies
+    /// the sidebar to refresh.
+    fn unregister_workspace_by_path(&self, _path: &str) {}
 }
 
 /// A driver failure, typed so the dispatcher can tell an accident from an answer.
@@ -338,6 +351,21 @@ fn call_tool(
     }
     if name == SUBAGENT_RUN {
         return subagent_run_result(driver, id, &arguments);
+    }
+    if name == WORKTREE_LIST {
+        return worktree_list_result(id, &arguments);
+    }
+    if name == WORKTREE_CREATE {
+        return worktree_create_result(driver, id, &arguments);
+    }
+    if name == WORKTREE_REMOVE {
+        return worktree_remove_result(driver, id, &arguments);
+    }
+    if name == SKILL_LIST {
+        return skill_list_result(driver, id, &arguments);
+    }
+    if name == SKILL_GET {
+        return skill_get_result(driver, id, &arguments);
     }
     let asked_view = arguments.get("viewId").and_then(Value::as_str);
 
@@ -680,7 +708,7 @@ fn targets_text(views: &[LiveView]) -> String {
 /// Every tool this server offers, in catalog order. Kept as data so a name that
 /// is listed but not dispatched (or the reverse) fails a test instead of the
 /// model's next call.
-const TOOL_NAMES: [&str; 25] = [
+const TOOL_NAMES: [&str; 30] = [
     "navigate",
     "eval",
     "get_url",
@@ -705,6 +733,11 @@ const TOOL_NAMES: [&str; 25] = [
     "session_context",
     "subagent_list",
     "subagent_run",
+    "worktree_list",
+    "worktree_create",
+    "worktree_remove",
+    "skill_list",
+    "skill_get",
     "list_targets",
 ];
 
@@ -713,6 +746,11 @@ const GET_OPEN_DOCUMENT: &str = "get_open_document";
 const SESSION_CONTEXT: &str = "session_context";
 const SUBAGENT_LIST: &str = "subagent_list";
 const SUBAGENT_RUN: &str = "subagent_run";
+const WORKTREE_LIST: &str = "worktree_list";
+const WORKTREE_CREATE: &str = "worktree_create";
+const WORKTREE_REMOVE: &str = "worktree_remove";
+const SKILL_LIST: &str = "skill_list";
+const SKILL_GET: &str = "skill_get";
 
 /// S3 of `web-search.md`: the tool name. A constant because the catalog, the
 /// dispatch and the tests must all spell it the same way.
@@ -1121,6 +1159,67 @@ fn tool_catalog() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "worktree_list",
+            "description": "List all git worktrees for a repository path, including any detected `.env.nabla-worktree` Compose project names.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to the git repository or any of its worktrees." }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "worktree_create",
+            "description": "Create an isolated git worktree under `../<repo>-worktrees/<branch-slug>` and register it as a workspace in Nabla's sidebar.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to the git repository or any of its worktrees." },
+                    "branch": { "type": "string", "description": "Branch name to create or check out in the new worktree (e.g. `feat/checkout`)." },
+                    "baseRef": { "type": "string", "description": "Optional base branch/commit when creating a new branch." }
+                },
+                "required": ["path", "branch"]
+            }
+        }),
+        json!({
+            "name": "worktree_remove",
+            "description": "Remove a linked git worktree (never the main worktree), optionally stopping its isolated Docker Compose stack first and removing it from Nabla's sidebar.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to the git repository or main worktree." },
+                    "worktreePath": { "type": "string", "description": "Absolute path to the linked worktree to remove." },
+                    "stopDocker": { "type": "boolean", "description": "Stop the Docker Compose project from `.env.nabla-worktree` before deleting (default true)." },
+                    "force": { "type": "boolean", "description": "Force removal even if the worktree has uncommitted changes (default false)." }
+                },
+                "required": ["path", "worktreePath"]
+            }
+        }),
+        json!({
+            "name": "skill_list",
+            "description": "List available Nabla skills (workspace overrides, global user skills, and built-in skills like `worktree-docker`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspacePath": { "type": "string", "description": "Optional workspace path to include `<workspace>/.nabla/skills/*.md` overrides." }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "skill_get",
+            "description": "Read the full Markdown instructions of a Nabla skill by name (e.g. `worktree-docker`), respecting workspace and user overrides.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Skill slug name (with or without leading `/`, e.g. `worktree-docker`)." },
+                    "workspacePath": { "type": "string", "description": "Optional workspace path to resolve workspace-local overrides." }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
             "name": "list_targets",
             "description": "List the open browser views, one `id (url)` per line. Use it when a call \
                             needs a `viewId`. An empty list is a normal answer: it means no view is \
@@ -1132,6 +1231,127 @@ fn tool_catalog() -> Vec<Value> {
             }
         }),
     ]
+}
+
+fn worktree_list_result(id: &Value, arguments: &Value) -> Value {
+    let Some(path) = argument(arguments, "path") else {
+        return error(id, -32602, "worktree_list needs a `path` argument");
+    };
+    match crate::worktrees::list_worktrees(std::path::Path::new(path)) {
+        Ok(res) => {
+            let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string());
+            tool_result(id, &text, false)
+        }
+        Err(err) => tool_result(id, &err, true),
+    }
+}
+
+fn worktree_create_result(driver: &dyn WebviewDriver, id: &Value, arguments: &Value) -> Value {
+    let Some(path) = argument(arguments, "path") else {
+        return error(id, -32602, "worktree_create needs a `path` argument");
+    };
+    let Some(branch) = argument(arguments, "branch") else {
+        return error(id, -32602, "worktree_create needs a `branch` argument");
+    };
+    let base_ref = argument(arguments, "baseRef");
+    let repo = std::path::Path::new(path);
+    match crate::worktrees::create_worktree(repo, branch, base_ref) {
+        Ok(wt) => {
+            let repo_name = crate::worktrees::list_worktrees(repo)
+                .ok()
+                .and_then(|l| l.repo_name)
+                .unwrap_or_else(|| "repo".to_string());
+            let branch_label = wt.branch.as_deref().unwrap_or(branch);
+            let display = format!("{repo_name} · {branch_label}");
+            driver.register_workspace(&wt.path, Some(&display));
+            let text = serde_json::to_string_pretty(&wt).unwrap_or_else(|_| "{}".to_string());
+            tool_result(id, &text, false)
+        }
+        Err(err) => tool_result(id, &err, true),
+    }
+}
+
+fn worktree_remove_result(driver: &dyn WebviewDriver, id: &Value, arguments: &Value) -> Value {
+    let Some(path) = argument(arguments, "path") else {
+        return error(id, -32602, "worktree_remove needs a `path` argument");
+    };
+    let Some(wt_path) = argument(arguments, "worktreePath") else {
+        return error(
+            id,
+            -32602,
+            "worktree_remove needs a `worktreePath` argument",
+        );
+    };
+    let stop_docker = arguments
+        .get("stopDocker")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let force = arguments
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match crate::worktrees::remove_worktree(
+        std::path::Path::new(path),
+        std::path::Path::new(wt_path),
+        stop_docker,
+        force,
+    ) {
+        Ok(outcome) => {
+            driver.unregister_workspace_by_path(&outcome.removed_path);
+            let text = serde_json::to_string_pretty(&outcome).unwrap_or_else(|_| "{}".to_string());
+            tool_result(id, &text, false)
+        }
+        Err(err) => tool_result(id, &err, true),
+    }
+}
+
+fn skill_list_result(driver: &dyn WebviewDriver, id: &Value, arguments: &Value) -> Value {
+    let config_dir = driver
+        .config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let ws_path = argument(arguments, "workspacePath").map(std::path::PathBuf::from);
+    let skills = crate::skills::list_skills(&config_dir, ws_path.as_deref());
+    let rows: Vec<Value> = skills
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "source": s.source,
+            })
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string());
+    tool_result(id, &text, false)
+}
+
+fn skill_get_result(driver: &dyn WebviewDriver, id: &Value, arguments: &Value) -> Value {
+    let Some(raw_name) = argument(arguments, "name") else {
+        return error(id, -32602, "skill_get needs a `name` argument");
+    };
+    let needle = raw_name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if needle.is_empty() {
+        return error(id, -32602, "skill_get needs a non-empty `name`");
+    }
+    let config_dir = driver
+        .config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let ws_path = argument(arguments, "workspacePath").map(std::path::PathBuf::from);
+    let skills = crate::skills::list_skills(&config_dir, ws_path.as_deref());
+    let Some(skill) = skills
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(&needle))
+    else {
+        return tool_result(id, &format!("unknown skill `{needle}`"), true);
+    };
+    let payload = json!({
+        "name": skill.name,
+        "description": skill.description,
+        "source": skill.source,
+        "prompt": skill.prompt,
+    });
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    tool_result(id, &text, false)
 }
 
 // ── `export_docx` & `open_document` ────────────────────────────────────────
@@ -2355,6 +2575,31 @@ mod tests {
         assert!(names_on.contains(&"subagent_run"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_list_and_skill_get_expose_builtin_worktree_docker_skill() {
+        let driver = FakeDriver::one();
+        let list_ans = dispatch(
+            &driver,
+            &request("tools/call", json!({ "name": "skill_list", "arguments": {} })),
+        )
+        .expect("list answer");
+        let list_text = list_ans["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(list_text.contains("worktree-docker"));
+
+        let get_ans = dispatch(
+            &driver,
+            &request(
+                "tools/call",
+                json!({ "name": "skill_get", "arguments": { "name": "/worktree-docker" } }),
+            ),
+        )
+        .expect("get answer");
+        assert_eq!(get_ans["result"]["isError"], json!(false));
+        let get_text = get_ans["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(get_text.contains("COMPOSE_PROJECT_NAME"));
+        assert!(get_text.contains("docker-compose.nabla.override.yml"));
     }
 
     // ── `web_search` (S3/S4 of `web-search.md`) ───────────────────────────────
@@ -3997,12 +4242,33 @@ impl WebviewDriver for EmbedDriver {
         Some(self.data_dir.clone())
     }
 
+    fn config_dir(&self) -> Option<std::path::PathBuf> {
+        let state = tauri::Manager::state::<crate::commands::AppState>(&self.app);
+        Some(state.config_dir.clone())
+    }
+
     fn active_session_path(&self) -> Option<std::path::PathBuf> {
         self.active_session_path.lock().ok().and_then(|g| g.clone())
     }
 
     fn active_document_path(&self) -> Option<String> {
         self.active_document_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn register_workspace(&self, path: &str, name: Option<&str>) {
+        let state = tauri::Manager::state::<crate::commands::AppState>(&self.app);
+        let _ = state.store.add_workspace(path, name);
+        let _ = self.app.emit("workspaces-changed", json!({ "path": path }));
+    }
+
+    fn unregister_workspace_by_path(&self, path: &str) {
+        let state = tauri::Manager::state::<crate::commands::AppState>(&self.app);
+        if let Ok(list) = state.store.list_workspaces()
+            && let Some(ws) = list.into_iter().find(|w| w.path == path)
+        {
+            let _ = state.store.remove_workspace(ws.id);
+        }
+        let _ = self.app.emit("workspaces-changed", json!({ "removedPath": path }));
     }
 }
 

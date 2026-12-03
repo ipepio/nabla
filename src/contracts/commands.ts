@@ -63,6 +63,9 @@ import type {
   ThinkingLevel,
   TranscriptMessage,
   UiAnswer,
+  WorktreeCreateResult,
+  WorktreeListResult,
+  WorktreeRemoveResult,
   UpdateInfo,
   UpdateProgressEvent,
   UsageSnapshot,
@@ -1387,6 +1390,39 @@ export function deleteSkill(name: string): Promise<boolean> {
   return invoke<boolean>("delete_skill", { name });
 }
 
+/** Lists git worktrees associated with a Nabla workspace. */
+export function worktreeList(workspaceId: number): Promise<WorktreeListResult> {
+  return invoke<WorktreeListResult>("worktree_list", { workspaceId });
+}
+
+/** Creates a linked git worktree in `../<repo>-worktrees/<slug>` and registers it as a workspace. */
+export function worktreeCreate(
+  workspaceId: number,
+  branch: string,
+  baseRef: string | null = null,
+): Promise<WorktreeCreateResult> {
+  return invoke<WorktreeCreateResult>("worktree_create", {
+    workspaceId,
+    branch,
+    baseRef,
+  });
+}
+
+/** Removes a linked git worktree, optionally stopping its Docker Compose stack first. */
+export function worktreeRemove(
+  workspaceId: number,
+  worktreePath: string,
+  stopDocker = true,
+  force = false,
+): Promise<WorktreeRemoveResult> {
+  return invoke<WorktreeRemoveResult>("worktree_remove", {
+    workspaceId,
+    worktreePath,
+    stopDocker,
+    force,
+  });
+}
+
 /** Sends a best-effort native OS notification when Nabla is in the background. */
 export function notifyDesktop(title: string, body: string): Promise<void> {
   return invoke<void>("notify_desktop", { title, body });
@@ -1475,6 +1511,15 @@ export async function subscribeDrawerOpenTool(
   handler: (payload: { tool: string; path?: string | null }) => void,
 ): Promise<() => void> {
   return listen<{ tool: string; path?: string | null }>("drawer-open-tool", ({ payload }) => {
+    handler(payload);
+  });
+}
+
+/** Subscribes to `workspaces-changed` events emitted when an MCP tool adds/removes a worktree workspace. */
+export async function subscribeWorkspacesChanged(
+  handler: (payload: { path?: string; removedPath?: string }) => void,
+): Promise<() => void> {
+  return listen<{ path?: string; removedPath?: string }>("workspaces-changed", ({ payload }) => {
     handler(payload);
   });
 }
