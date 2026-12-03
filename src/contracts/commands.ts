@@ -711,6 +711,16 @@ export function acpSetAgentEnabled(
   });
 }
 
+export function acpSetAgentExtraArgs(
+  agentId: string,
+  extraArgs: string[],
+): Promise<AcpAgentStatus[]> {
+  return invoke<AcpAgentStatus[]>("acp_set_agent_extra_args", {
+    agentId,
+    extraArgs,
+  });
+}
+
 export function acpSaveCustomAgent(
   draft: CustomAcpAgentDraft,
 ): Promise<AcpAgentStatus[]> {

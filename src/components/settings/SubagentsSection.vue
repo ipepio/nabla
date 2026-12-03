@@ -170,6 +170,10 @@ interface ModelGroup {
  */
 const modelGroups = computed<ModelGroup[]>(() =>
   providerModels.value
+    // Subagents currently run on Nabla's core Pi runtime, which cannot spawn
+    // `acp:*` CLI providers directly. Exclude them so profiles cannot save an
+    // unrunnable model id.
+    .filter((entry) => !entry.provider.startsWith("acp:"))
     .map((entry) => ({
       provider: entry.provider,
       name: entry.name.trim() === "" ? entry.provider : entry.name,

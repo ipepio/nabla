@@ -198,6 +198,7 @@ pub fn run() {
                     };
                     let _ = acp_handle.emit("agent-event", envelope);
                 }),
+                config_dir.clone(),
                 data_dir.clone(),
             );
             let mcp_endpoint = mcp_server::start(
@@ -506,6 +507,7 @@ pub fn run() {
             commands::voice_record_cancel,
             commands::acp_list_agents,
             commands::acp_set_agent_enabled,
+            commands::acp_set_agent_extra_args,
             commands::acp_save_custom_agent,
             commands::acp_delete_custom_agent,
             commands::acp_start_login,

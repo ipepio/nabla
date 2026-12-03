@@ -107,6 +107,7 @@ import {
   SettingsIcon,
   SparklesIcon,
   SunIcon,
+  TerminalIcon,
   XIcon,
 } from "@lucide/vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -131,6 +132,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { useAppearance } from "@/lib/appearance";
 import {
+  acpPreferences,
   applyPreferences,
   BROWSER_SEARCH_ENGINES,
   browserSearchEngine,
@@ -143,11 +145,13 @@ import {
   setNotificationPreferences,
   setQueueMessages,
   setShowReasoning,
+  setShowToolDetails,
   setToolEnabled,
   setWebSearchCredentials,
   setWebSearchEnabled,
   setWebSearchInstance,
   showReasoning,
+  showToolDetails,
   webSearchCredentials,
   webSearchEnabled,
   webSearchInstance,
@@ -216,6 +220,7 @@ const open = defineModel<boolean>("open", { default: false });
 type Section =
   | "general"
   | "providers"
+  | "acp"
   | "mcp"
   | "subagents"
   | "memory"
@@ -599,6 +604,10 @@ function handleShowReasoning(next: boolean) {
   void setShowReasoning(next);
 }
 
+function handleShowToolDetails(next: boolean) {
+  void setShowToolDetails(next);
+}
+
 /** S3: the "Queue messages" switch, same pattern as the reasoning one. */
 function handleQueueMessages(next: boolean) {
   void setQueueMessages(next);
@@ -962,7 +971,9 @@ async function handleSaveAll(): Promise<void> {
       theme: mode.value,
       language: locale.value,
       showReasoning: showReasoning.value,
+      showToolDetails: showToolDetails.value,
       queueMessages: queueMessages.value,
+      acp: { ...acpPreferences.value },
       enabledTools: [...enabledTools.value],
       webSearchEnabled: webSearchEnabled.value,
       webSearchInstance: nextInstance,
@@ -1095,6 +1106,24 @@ watch(open, (isOpen) => {
               aria-hidden="true"
             />
             {{ t("settings.section.providers") }}
+          </button>
+          <button
+            type="button"
+            :aria-current="section === 'acp' ? 'page' : undefined"
+            :class="[
+              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              section === 'acp'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
+            ]"
+            @click="section = 'acp'"
+          >
+            <TerminalIcon
+              class="size-4 shrink-0"
+              :class="section === 'acp' ? 'text-primary' : ''"
+              aria-hidden="true"
+            />
+            {{ t("settings.section.acp") }}
           </button>
           <button
             type="button"
@@ -1273,6 +1302,40 @@ watch(open, (isOpen) => {
                       :class="[
                         'size-3.5 rounded-full transition-transform',
                         showReasoning
+                          ? 'translate-x-4.5 bg-primary'
+                          : 'translate-x-0.5 bg-muted-foreground',
+                      ]"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                <div class="flex items-start justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                  <div class="min-w-0">
+                    <p class="text-xs font-medium text-foreground">
+                      {{ t("settings.general.showToolDetails") }}
+                    </p>
+                    <p class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ t("settings.general.showToolDetails.description") }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="showToolDetails"
+                    :aria-label="t('settings.general.showToolDetails')"
+                    :class="[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                      showToolDetails
+                        ? 'border-primary/40 bg-primary/15'
+                        : 'border-border bg-accent',
+                    ]"
+                    @click="handleShowToolDetails(!showToolDetails)"
+                  >
+                    <span
+                      :class="[
+                        'size-3.5 rounded-full transition-transform',
+                        showToolDetails
                           ? 'translate-x-4.5 bg-primary'
                           : 'translate-x-0.5 bg-muted-foreground',
                       ]"
@@ -1756,8 +1819,6 @@ watch(open, (isOpen) => {
               />
               <Separator />
             </template>
-            <AcpSection @signed-in="handleSignedIn" />
-            <Separator />
 
             <section class="space-y-2">
               <div class="min-w-0">
@@ -2136,6 +2197,10 @@ watch(open, (isOpen) => {
                pi reads from two different files. It owns its own read/write
                cycle (list, add, remove, login/logout) and its own error line, so
                this component only decides that it is on screen. -->
+          <div v-else-if="section === 'acp'" class="py-4">
+            <AcpSection @signed-in="handleSignedIn" />
+          </div>
+
           <McpSection v-else-if="section === 'mcp'" />
 
           <!-- S2 of `agent-profiles.md`: the Subagents pane. Same arrangement as

@@ -13,14 +13,21 @@
 // a delegation, not a tool step of this chat, so it renders as the helper card in
 // the same position and order the chip would have taken. Everything else stays a
 // chip.
-import type { Component } from "vue";
-import { CheckIcon, CircleAlertIcon, LoaderIcon } from "@lucide/vue";
+import { reactive, type Component } from "vue";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CircleAlertIcon,
+  LoaderIcon,
+  TerminalIcon,
+} from "@lucide/vue";
 import SubagentCard from "@/components/chat/SubagentCard.vue";
 import { Badge } from "@/components/ui/badge";
 import { t } from "@/lib/i18n";
 import type { ToolEntry } from "@/lib/session-store";
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     /** The step's tool calls, oldest first. */
     tools: ToolEntry[];
@@ -28,9 +35,32 @@ withDefaults(
     parentSessionId?: string | null;
     /** The workspace of that chat. */
     workspaceId?: number | null;
+    /** Opt-in setting: render live command/args and streaming output under tool chips. */
+    showToolDetails?: boolean;
   }>(),
-  { parentSessionId: null, workspaceId: null },
+  { parentSessionId: null, workspaceId: null, showToolDetails: false },
 );
+
+/** Per-tool manual expand/collapse override, keyed by `toolCallId`. */
+const manualExpand = reactive(new Map<string, boolean>());
+
+function hasDetails(tool: ToolEntry): boolean {
+  return Boolean(tool.input || tool.output);
+}
+
+function isExpanded(tool: ToolEntry): boolean {
+  if (!props.showToolDetails || !hasDetails(tool)) return false;
+  const override = manualExpand.get(tool.toolCallId);
+  if (override !== undefined) return override;
+  // Auto-open running shell commands (or running tools with output) so the user
+  // sees live progress immediately; collapse finished tools cleanly unless opened.
+  return tool.state === "running" && Boolean(tool.isShell || tool.output);
+}
+
+function toggleExpanded(tool: ToolEntry): void {
+  if (!props.showToolDetails || !hasDetails(tool)) return;
+  manualExpand.set(tool.toolCallId, !isExpanded(tool));
+}
 
 /** The one tool whose call is a delegation to a child session (H2, S2). */
 const SUBAGENT_RUN_TOOL = "run_agent";
@@ -76,18 +106,80 @@ function toolStateLabel(state: ToolEntry["state"]): string {
 </script>
 
 <template>
-  <div class="flex flex-wrap items-center gap-2">
-    <template v-for="tool in tools" :key="tool.toolCallId">
-      <SubagentCard
-        v-if="isDelegation(tool)"
-        :tool="tool"
-        :parent-session-id="parentSessionId"
-        :workspace-id="workspaceId"
-      />
-      <Badge v-else :variant="toolBadgeVariant(tool.state)">
-        <component :is="toolIcon(tool.state)" />
-        {{ tool.toolName }} · {{ toolStateLabel(tool.state) }}
-      </Badge>
+  <div class="flex flex-col gap-2">
+    <div class="flex flex-wrap items-center gap-2">
+      <template v-for="tool in tools" :key="tool.toolCallId">
+        <SubagentCard
+          v-if="isDelegation(tool)"
+          :tool="tool"
+          :parent-session-id="parentSessionId"
+          :workspace-id="workspaceId"
+        />
+        <button
+          v-else-if="showToolDetails && hasDetails(tool)"
+          type="button"
+          class="inline-flex items-center rounded-md outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          :aria-expanded="isExpanded(tool)"
+          @click="toggleExpanded(tool)"
+        >
+          <Badge :variant="toolBadgeVariant(tool.state)" class="cursor-pointer gap-1">
+            <component
+              :is="toolIcon(tool.state)"
+              :class="tool.state === 'running' ? 'animate-spin' : ''"
+            />
+            <span>{{ tool.toolName }} · {{ toolStateLabel(tool.state) }}</span>
+            <ChevronDownIcon v-if="isExpanded(tool)" class="size-3 opacity-70" />
+            <ChevronRightIcon v-else class="size-3 opacity-70" />
+          </Badge>
+        </button>
+        <Badge v-else :variant="toolBadgeVariant(tool.state)">
+          <component
+            :is="toolIcon(tool.state)"
+            :class="tool.state === 'running' ? 'animate-spin' : ''"
+          />
+          {{ tool.toolName }} · {{ toolStateLabel(tool.state) }}
+        </Badge>
+      </template>
+    </div>
+
+    <template v-if="showToolDetails">
+      <div
+        v-for="tool in tools.filter((entry) => !isDelegation(entry) && isExpanded(entry))"
+        :key="`${tool.toolCallId}-details`"
+        :class="[
+          'overflow-hidden rounded-lg border text-xs',
+          tool.state === 'error'
+            ? 'border-destructive/40 bg-destructive/5'
+            : 'border-border bg-muted/40',
+        ]"
+      >
+        <div
+          v-if="tool.input"
+          class="flex items-start gap-2 border-b border-border/60 bg-secondary/40 px-2.5 py-1.5 font-mono text-[11px] text-foreground"
+        >
+          <TerminalIcon
+            v-if="tool.isShell"
+            class="mt-0.5 size-3 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <span class="min-w-0 break-all whitespace-pre-wrap">{{
+            tool.isShell ? `$ ${tool.input}` : `${tool.toolName}: ${tool.input}`
+          }}</span>
+        </div>
+        <pre
+          v-if="tool.output"
+          :class="[
+            'max-h-48 overflow-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words',
+            tool.state === 'error' ? 'text-destructive' : 'text-muted-foreground',
+          ]"
+        >{{ tool.output }}</pre>
+        <div
+          v-else-if="tool.state === 'running'"
+          class="px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground"
+        >
+          {{ t("chat.tool.runningOutput") }}
+        </div>
+      </div>
     </template>
   </div>
 </template>

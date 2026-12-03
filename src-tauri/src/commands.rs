@@ -3087,6 +3087,15 @@ pub fn acp_set_agent_enabled(
 }
 
 #[tauri::command]
+pub fn acp_set_agent_extra_args(
+    state: State<'_, AppState>,
+    agent_id: String,
+    extra_args: Vec<String>,
+) -> Result<Vec<crate::acp::catalog::AcpAgentStatus>, String> {
+    crate::acp::catalog::set_agent_extra_args(&state.data_dir, &agent_id, extra_args)
+}
+
+#[tauri::command]
 pub fn acp_save_custom_agent(
     state: State<'_, AppState>,
     draft: crate::acp::catalog::CustomAcpAgentDraft,

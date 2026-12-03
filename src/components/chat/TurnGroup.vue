@@ -57,6 +57,8 @@ const props = defineProps<{
   liveTools?: ToolEntry[];
   /** The "show reasoning" preference: off means the blocks are not rendered. */
   showReasoning: boolean;
+  /** Opt-in preference: show live bash/tool command & streaming output details. */
+  showToolDetails?: boolean;
   /**
    * Open the turn's disclosure on mount. Off in a conversation (S1 of
    * `chat-turn-groups.md`: collapsed by default), on in the read-only subagent view,
@@ -195,6 +197,7 @@ const notice = computed<string | null>(() => {
             :tools="step.tools"
             :parent-session-id="parentSessionId ?? null"
             :workspace-id="workspaceId ?? null"
+            :show-tool-details="showToolDetails === true"
           />
           <!-- A `tool` line of a recovered transcript: the muted note it has
                always been, kept next to the step it belongs to. -->
@@ -224,6 +227,7 @@ const notice = computed<string | null>(() => {
         :tools="liveChipList"
         :parent-session-id="parentSessionId ?? null"
         :workspace-id="workspaceId ?? null"
+        :show-tool-details="showToolDetails === true"
       />
     </template>
 

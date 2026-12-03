@@ -40,6 +40,12 @@ import { appendImageLabel } from "../components/chat/composer-images";
 import { t } from "./i18n";
 import { queueMessages } from "./preferences";
 import {
+  extractToolInputSummary,
+  extractToolOutputText,
+  isShellTool,
+  mergeToolName,
+} from "./tool-details";
+import {
   forgetSavedPreview,
   savePreviewOnce,
   sessionRefresh,
@@ -77,6 +83,12 @@ export interface ToolEntry {
    * turn reads it; nothing else does.
    */
   subagent?: SubagentCall;
+  /** Concise command or parameter preview from `tool_execution_start` / `update`. */
+  input?: string | null;
+  /** Tail-capped stdout/stderr/text output streamed from `update` / `end`. */
+  output?: string | null;
+  /** Whether this tool represents a shell/command execution (`bash`, ACP `execute`, etc.). */
+  isShell?: boolean;
 }
 
 /**
@@ -1199,6 +1211,12 @@ function mergeSubagentCall(
  * text mints the step id here and the message reuses it (`flushStreaming`), so a
  * chip is never unattributed.
  */
+interface ToolDetailsPatch {
+  input?: string | null;
+  output?: string | null;
+  isShell?: boolean;
+}
+
 function pushTool(
   sessionId: string,
   buffer: SessionBuffer,
@@ -1206,11 +1224,13 @@ function pushTool(
   toolName: string,
   state: ToolEntry["state"],
   subagent: SubagentCall | null = null,
+  details: ToolDetailsPatch = {},
 ): void {
   const stepId = ensureLiveMessageId(sessionId, buffer);
+  const resolvedName = mergeToolName("", toolName);
   buffer.tools.push({
     toolCallId,
-    toolName,
+    toolName: resolvedName,
     state,
     // Falls back to the step when no human turn opened the exchange: the panel
     // then keeps the chip in the turn it is rendered under instead of dropping it.
@@ -1218,6 +1238,9 @@ function pushTool(
     stepId,
     // H4: only a delegation carries this, and only once its arguments are read.
     ...(subagent === null ? {} : { subagent }),
+    ...(details.input !== undefined ? { input: details.input } : {}),
+    ...(details.output !== undefined ? { output: details.output } : {}),
+    ...(details.isShell !== undefined ? { isShell: details.isShell } : {}),
   });
 }
 
@@ -1292,18 +1315,33 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
       }
       return;
     }
-    case "tool_execution_start":
-      pushTool(
-        sessionId,
-        buffer,
-        event.toolCallId,
-        event.toolName,
-        "running",
-        subagentCallOf(event.toolName, event.args),
-      );
+    case "tool_execution_start": {
+      const existing = findTool(buffer, event.toolCallId);
+      const input = extractToolInputSummary(event.toolName, event.args);
+      const shell = isShellTool(event.toolName, event.args);
+      if (existing === undefined) {
+        pushTool(
+          sessionId,
+          buffer,
+          event.toolCallId,
+          event.toolName,
+          "running",
+          subagentCallOf(event.toolName, event.args),
+          { input, isShell: shell },
+        );
+      } else {
+        existing.toolName = mergeToolName(existing.toolName, event.toolName);
+        existing.state = "running";
+        if (input !== null) existing.input = input;
+        if (shell) existing.isShell = true;
+      }
       return;
+    }
     case "tool_execution_update": {
       const entry = findTool(buffer, event.toolCallId);
+      const input = extractToolInputSummary(event.toolName, event.args);
+      const output = extractToolOutputText(event.partialResult);
+      const shell = isShellTool(event.toolName, event.args);
       if (entry === undefined) {
         pushTool(
           sessionId,
@@ -1312,15 +1350,21 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
           event.toolName,
           "running",
           subagentCallOf(event.toolName, event.args),
+          { input, output, isShell: shell },
         );
       } else {
+        entry.toolName = mergeToolName(entry.toolName, event.toolName);
         entry.state = "running";
+        if (input !== null && !entry.input) entry.input = input;
+        if (output !== null) entry.output = output;
+        if (shell) entry.isShell = true;
       }
       return;
     }
     case "tool_execution_end": {
       const entry = findTool(buffer, event.toolCallId);
       const outcome = subagentOutcomeOf(event.toolName, event.result);
+      const output = extractToolOutputText(event.result);
       if (entry === undefined) {
         // A call this store never saw start (a bridge attached mid-turn): the
         // result still carries the child's file, so the card links where it can.
@@ -1331,9 +1375,12 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
           event.toolName,
           event.isError ? "error" : "done",
           mergeSubagentCall(undefined, outcome) ?? null,
+          { output, isShell: isShellTool(event.toolName) },
         );
       } else {
+        entry.toolName = mergeToolName(entry.toolName, event.toolName);
         entry.state = event.isError ? "error" : "done";
+        if (output !== null) entry.output = output;
         const linked = mergeSubagentCall(entry.subagent, outcome);
         if (linked !== undefined) entry.subagent = linked;
       }

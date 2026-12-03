@@ -278,6 +278,16 @@ export interface AppSettings {
   voice?: VoicePreferences;
   /** Default search engine for the embedded browser's address bar. */
   browserSearchEngine?: string;
+  /** Opt-in live bash/tool command & streaming output view in chat turns. */
+  showToolDetails?: boolean;
+  /** Behavior controls for external ACP CLI sessions. */
+  acp?: AcpPreferences;
+}
+
+/** Mirrors `AcpPreferences` in `src-tauri/src/settings.rs`. */
+export interface AcpPreferences {
+  orchestrateViaNabla: boolean;
+  injectMcpTools: boolean;
 }
 
 /** Mirrors `VoicePreferences` in `src-tauri/src/settings.rs`. */
@@ -1026,6 +1036,7 @@ export interface AcpAgentStatus {
   description: string;
   command: string;
   args: string[];
+  extraArgs: string[];
   installed: boolean;
   authenticated: boolean;
   loginCommand: string;

@@ -31,12 +31,51 @@ use serde_json::{Value, json};
 use crate::mcp_server::Endpoint;
 use crate::process::EventSink;
 use crate::rpc::{AgentEvent, RuntimeStatus, StopReason, UiAnswer};
+use crate::settings::{self, AcpPreferences};
 
-const SYSTEM_PROMPT_CONTEXT: &str = include_str!("../../../resources/nabla-system-prompt.md");
 const STDERR_TAIL_LINES: usize = 20;
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDOFF_MAX_TURNS: usize = 16;
 const HANDOFF_MAX_CHARS: usize = 24_000;
+
+/// Builds the `<nabla_environment>` context injected on the first turn of an
+/// ACP session, respecting Nabla's Subagents gate and ACP preferences.
+pub(crate) fn build_acp_system_context(
+    delegation_active: bool,
+    orchestrate_via_nabla: bool,
+    inject_mcp_tools: bool,
+) -> String {
+    let expose_nabla_subagents = delegation_active && inject_mcp_tools;
+    let base = crate::process::compose_system_prompt(expose_nabla_subagents);
+    let mut lines: Vec<&str> = base.lines().collect();
+
+    if !expose_nabla_subagents {
+        lines.retain(|line| !line.trim_start().starts_with("- **Subagents**:"));
+    }
+
+    let mut out = lines.join("\n").trim().to_string();
+    out.push_str("\n\n## ACP Host Policy\n");
+    out.push_str(
+        "- Respect Nabla's active permission mode (`read` denies file edits and shell commands; `write` requires confirmation for commands).\n",
+    );
+    if !inject_mcp_tools {
+        out.push_str(
+            "- Nabla's built-in `nabla-browser` MCP server is disabled for ACP sessions in Settings.\n",
+        );
+    }
+    if orchestrate_via_nabla {
+        if expose_nabla_subagents {
+            out.push_str(
+                "- Do NOT spawn your own internal/native subagents, background agents, swarms, or workflows (`invoke_subagent`, `Agent`, `Task`, `swarm`, `run_workflow`). Keep all delegation inside Nabla by using Nabla's `subagent_list` and `subagent_run` MCP tools when delegation is genuinely needed.\n",
+            );
+        } else {
+            out.push_str(
+                "- Subagent delegation is disabled. Do NOT spawn your own internal/native subagents, background agents, swarms, or workflows (`invoke_subagent`, `Agent`, `Task`, `swarm`, `run_workflow`). Perform the task directly in this turn.\n",
+            );
+        }
+    }
+    out
+}
 
 /// Snapshot of a live ACP process, matching `ProcessManager::status`.
 #[derive(Debug, Clone)]
@@ -68,6 +107,7 @@ struct AcpSessionHandle {
     assistant_buf: Mutex<String>,
     cwd: PathBuf,
     transcript_path: PathBuf,
+    config_dir: PathBuf,
     data_dir: PathBuf,
     sink: EventSink,
     session_key: String,
@@ -152,19 +192,44 @@ impl AcpSessionHandle {
             .unwrap_or_else(|| "write".to_string())
     }
 
-    fn handle_permission_request(&self, jsonrpc_id: Value, params: &Value) {
-        let (title, message, options) = protocol::parse_permission_request(params);
-        let mode = self.read_permission_mode();
+    fn read_acp_preferences(&self) -> AcpPreferences {
+        settings::load(&self.config_dir.join("settings.json"))
+            .map(|s| s.acp)
+            .unwrap_or_default()
+    }
 
-        if mode == "yolo" {
-            let chosen = protocol::pick_auto_allow_option(&options);
-            let resp = protocol::build_permission_response(&jsonrpc_id, chosen.as_deref());
-            let _ = self.write_json(&resp);
-            return;
+    fn is_delegation_active(&self) -> bool {
+        crate::agents::load(&crate::agents::config_path(&self.data_dir))
+            .map(|cfg| cfg.delegation_active())
+            .unwrap_or(false)
+    }
+
+    fn handle_permission_request(&self, jsonrpc_id: Value, params: &Value) {
+        let req = protocol::parse_permission_request(params);
+        let mode = self.read_permission_mode();
+        let acp_prefs = self.read_acp_preferences();
+
+        match protocol::decide_permission(&mode, acp_prefs.orchestrate_via_nabla, &req) {
+            protocol::PermissionDecision::AutoAllow(chosen) => {
+                let resp = protocol::build_permission_response(&jsonrpc_id, chosen.as_deref());
+                let _ = self.write_json(&resp);
+                return;
+            }
+            protocol::PermissionDecision::AutoDeny { option_id, reason } => {
+                eprintln!("nabla: ACP denied `{}`: {reason}", req.title);
+                let resp = protocol::build_permission_response(&jsonrpc_id, option_id.as_deref());
+                let _ = self.write_json(&resp);
+                return;
+            }
+            protocol::PermissionDecision::AskUser => {}
         }
 
         let req_id = format!("acp-perm-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let labels: Vec<String> = options.iter().map(|(_, label, _)| label.clone()).collect();
+        let labels: Vec<String> = req
+            .options
+            .iter()
+            .map(|(_, label, _)| label.clone())
+            .collect();
         if labels.is_empty() {
             let resp = protocol::build_permission_response(&jsonrpc_id, None);
             let _ = self.write_json(&resp);
@@ -176,7 +241,7 @@ impl AcpSessionHandle {
                 req_id.clone(),
                 PendingPermission {
                     jsonrpc_id,
-                    options,
+                    options: req.options,
                 },
             );
         }
@@ -186,9 +251,9 @@ impl AcpSessionHandle {
             &AgentEvent::ExtensionUiRequest {
                 id: req_id,
                 method: "select".to_string(),
-                title: Some(format!("Permission: {title}")),
+                title: Some(format!("Permission: {}", req.title)),
                 options: Some(labels),
-                message,
+                message: req.raw_input,
                 placeholder: None,
             },
         );
@@ -255,7 +320,17 @@ impl AcpSessionHandle {
         let sid = self.wait_until_session_ready()?;
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = protocol::build_session_set_model_request(req_id, &sid, model_id);
-        let _ = self.send_rpc_request(req_id, &req, Some(Duration::from_secs(15)));
+        self.send_rpc_request(req_id, &req, Some(Duration::from_secs(15)))
+            .map_err(|err| {
+                eprintln!(
+                    "nabla: ACP agent {} failed to switch model to `{model_id}`: {err}",
+                    self.agent_id
+                );
+                format!(
+                    "ACP agent {} rejected model `{model_id}`: {err}",
+                    self.agent_id
+                )
+            })?;
         if let Ok(mut m) = self.model_id.lock() {
             *m = model_id.to_string();
         }
@@ -285,15 +360,17 @@ pub struct AcpManager {
     /// loaded their JSONL file, so returning to a core model reloads the file.
     dirty_for_core: Arc<Mutex<HashSet<String>>>,
     sink: EventSink,
+    config_dir: PathBuf,
     data_dir: PathBuf,
 }
 
 impl AcpManager {
-    pub fn new(sink: EventSink, data_dir: PathBuf) -> Self {
+    pub fn new(sink: EventSink, config_dir: PathBuf, data_dir: PathBuf) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             dirty_for_core: Arc::new(Mutex::new(HashSet::new())),
             sink,
+            config_dir,
             data_dir,
         }
     }
@@ -385,8 +462,12 @@ impl AcpManager {
                     .lock()
                     .map(|m| m.clone())
                     .unwrap_or_default();
-                if current_model != model_id && !model_id.is_empty() && model_id != "default" {
-                    let _ = existing.apply_model(model_id);
+                if current_model != model_id
+                    && !model_id.is_empty()
+                    && model_id != "default"
+                    && let Err(err) = existing.apply_model(model_id)
+                {
+                    existing.set_status(RuntimeStatus::Ready, Some(err));
                 }
                 return Ok(());
             }
@@ -457,6 +538,7 @@ impl AcpManager {
             assistant_buf: Mutex::new(String::new()),
             cwd: cwd.to_path_buf(),
             transcript_path,
+            config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
             sink: self.sink.clone(),
             session_key: session_key.to_string(),
@@ -610,15 +692,22 @@ impl AcpManager {
             }
         };
 
-        // Handshake 2: session/new (inject Nabla's built-in `nabla-browser` MCP
-        // server). Prefer HTTP when the agent explicitly advertises
+        // Handshake 2: session/new (optionally inject Nabla's built-in
+        // `nabla-browser` MCP server when `settings.acp.inject_mcp_tools` is
+        // enabled). Prefer HTTP when the agent explicitly advertises
         // `agentCapabilities.mcpCapabilities.http`; otherwise prefer Nabla's
         // built-in `--mcp-stdio-bridge` (stdio is the one mandatory MCP
         // transport in ACP), falling back across transports before ever
         // dropping MCP.
+        let acp_prefs = handle.read_acp_preferences();
+        let effective_mcp = if acp_prefs.inject_mcp_tools {
+            mcp
+        } else {
+            None
+        };
         let bridge_exe = std::env::current_exe().ok();
         let mut transports = Vec::new();
-        if mcp.is_some() {
+        if effective_mcp.is_some() {
             if protocol::agent_supports_http_mcp(&init_result) {
                 transports.push(protocol::AcpMcpTransport::Http);
                 if bridge_exe.is_some() {
@@ -638,7 +727,7 @@ impl AcpManager {
             let new_req = protocol::build_session_new_request_with_transport(
                 new_id,
                 &cwd.to_string_lossy(),
-                mcp,
+                effective_mcp,
                 transport,
                 bridge_exe.as_deref(),
             );
@@ -693,7 +782,7 @@ impl AcpManager {
                 return Err(format!("ACP session/new failed for {}: {err}", spec.name));
             }
         };
-        if mcp.is_some() && chosen_transport == protocol::AcpMcpTransport::None {
+        if effective_mcp.is_some() && chosen_transport == protocol::AcpMcpTransport::None {
             eprintln!(
                 "nabla: ACP agent {} started without nabla-browser MCP tools (all transports rejected)",
                 spec.name
@@ -714,11 +803,15 @@ impl AcpManager {
         }
 
         // Apply the requested model inside this ACP session if not "default".
-        if !model_id.trim().is_empty() && model_id != "default" {
-            let _ = handle.apply_model(model_id);
+        let mut model_warning: Option<String> = None;
+        if !model_id.trim().is_empty()
+            && model_id != "default"
+            && let Err(err) = handle.apply_model(model_id)
+        {
+            model_warning = Some(err);
         }
 
-        handle.set_status(RuntimeStatus::Ready, None);
+        handle.set_status(RuntimeStatus::Ready, model_warning);
         Ok(())
     }
 
@@ -750,7 +843,13 @@ impl AcpManager {
             None
         };
         let sys_ctx = if is_first {
-            Some(SYSTEM_PROMPT_CONTEXT)
+            let acp_prefs = handle.read_acp_preferences();
+            let delegation_active = handle.is_delegation_active();
+            Some(build_acp_system_context(
+                delegation_active,
+                acp_prefs.orchestrate_via_nabla,
+                acp_prefs.inject_mcp_tools,
+            ))
         } else {
             None
         };
@@ -784,7 +883,7 @@ impl AcpManager {
             &acp_sid,
             &text,
             &images,
-            sys_ctx,
+            sys_ctx.as_deref(),
             handoff_ctx.as_deref(),
         );
 
@@ -900,5 +999,30 @@ impl AcpManager {
                 handle.kill();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_system_context_respects_delegation_orchestration_and_mcp_flags() {
+        let disabled = build_acp_system_context(false, true, true);
+        assert!(!disabled.contains("## Delegating"));
+        assert!(!disabled.contains("- **Subagents**:"));
+        assert!(disabled.contains("Subagent delegation is disabled"));
+        assert!(disabled.contains("Do NOT spawn your own internal/native subagents"));
+
+        let nabla_orch = build_acp_system_context(true, true, true);
+        assert!(nabla_orch.contains("## Delegating"));
+        assert!(nabla_orch.contains("- **Subagents**:"));
+        assert!(nabla_orch.contains("Do NOT spawn your own internal/native subagents"));
+        assert!(nabla_orch.contains("subagent_run"));
+
+        let no_mcp = build_acp_system_context(true, true, false);
+        assert!(!no_mcp.contains("## Delegating"));
+        assert!(!no_mcp.contains("- **Subagents**:"));
+        assert!(no_mcp.contains("MCP server is disabled"));
     }
 }

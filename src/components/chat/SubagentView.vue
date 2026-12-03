@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { cancelSubagent, commandErrorMessage } from "@/contracts/commands";
 import { t } from "@/lib/i18n";
 import { CONVERSATION_TRANSCRIPT_MAX_WIDTH } from "@/lib/layout";
-import { showReasoning } from "@/lib/preferences";
+import { showReasoning, showToolDetails } from "@/lib/preferences";
 import {
   isSubagentActive,
   openSubagent,
@@ -341,6 +341,7 @@ const isUntouched = computed(
           :live="false"
           :interruption="group.interruption"
           :show-reasoning="showReasoning"
+          :show-tool-details="showToolDetails"
           :initial-expanded="true"
         />
       </div>

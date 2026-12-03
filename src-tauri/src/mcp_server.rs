@@ -226,7 +226,7 @@ pub fn dispatch(
             }))
         }
         "ping" => Some(json!({})),
-        "tools/list" => Some(json!({ "tools": tool_catalog() })),
+        "tools/list" => Some(json!({ "tools": visible_tool_catalog(driver) })),
         "tools/call" => return Some(call_tool(driver, search, &id, &params)),
         _ => None,
     };
@@ -235,6 +235,30 @@ pub fn dispatch(
         Some(result) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
         None => Some(error(&id, -32601, &format!("unknown method `{method}`"))),
     }
+}
+
+fn should_expose_subagent_tools(driver: &dyn WebviewDriver) -> bool {
+    let Some(data_dir) = driver.data_dir() else {
+        // Test drivers without a data directory expose the static catalog.
+        return true;
+    };
+    crate::agents::load(&crate::agents::config_path(&data_dir))
+        .map(|cfg| cfg.delegation_active())
+        .unwrap_or(false)
+}
+
+fn visible_tool_catalog(driver: &dyn WebviewDriver) -> Vec<Value> {
+    let expose_subagents = should_expose_subagent_tools(driver);
+    tool_catalog()
+        .into_iter()
+        .filter(|tool| {
+            if expose_subagents {
+                return true;
+            }
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+            name != SUBAGENT_LIST && name != SUBAGENT_RUN
+        })
+        .collect()
 }
 
 /// `tools/call`: resolve the view, run the tool, and turn its outcome into
@@ -2273,6 +2297,64 @@ mod tests {
             search["inputSchema"]["properties"]["limit"]["type"], "integer",
             "`limit` is a number, not a string"
         );
+    }
+
+    #[test]
+    fn tools_list_hides_subagent_tools_when_delegation_is_disabled() {
+        struct DataDirDriver(std::path::PathBuf);
+        impl WebviewDriver for DataDirDriver {
+            fn views(&self) -> Vec<LiveView> {
+                Vec::new()
+            }
+            fn ensure_view(&self, _timeout: Duration) -> bool {
+                false
+            }
+            fn navigate(&self, _label: &str, _url: &str) -> Result<(), DriverFailure> {
+                Ok(())
+            }
+            fn eval(&self, _label: &str, _script: &str) -> Result<String, DriverFailure> {
+                Ok(String::new())
+            }
+            fn data_dir(&self) -> Option<std::path::PathBuf> {
+                Some(self.0.clone())
+            }
+        }
+
+        let dir = std::env::temp_dir().join("nabla-mcp-subagent-gate-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // No agents.json -> delegation disabled -> subagent tools omitted.
+        let driver = DataDirDriver(dir.clone());
+        let answer = dispatch(&driver, &request("tools/list", json!({}))).expect("answer");
+        let names: Vec<&str> = answer["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"subagent_list"));
+        assert!(!names.contains(&"subagent_run"));
+
+        // Enable delegation with one enabled profile -> subagent tools exposed.
+        let mut cfg = crate::agents::AgentsConfig::default();
+        cfg.enabled = true;
+        if let Some(first) = cfg.profiles.first_mut() {
+            first.enabled = true;
+        }
+        crate::agents::save(&crate::agents::config_path(&dir), &cfg).unwrap();
+
+        let answer_on = dispatch(&driver, &request("tools/list", json!({}))).expect("answer");
+        let names_on: Vec<&str> = answer_on["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names_on.contains(&"subagent_list"));
+        assert!(names_on.contains(&"subagent_run"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── `web_search` (S3/S4 of `web-search.md`) ───────────────────────────────

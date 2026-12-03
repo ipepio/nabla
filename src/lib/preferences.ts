@@ -26,6 +26,7 @@
 import { ref } from "vue";
 import { getSettings, saveSettings } from "@/contracts/commands";
 import type {
+  AcpPreferences,
   AppSettings,
   NotificationPreferences,
   ThinkingLevel,
@@ -36,6 +37,32 @@ import type {
  * a fresh install and a settings file written before this preference existed.
  */
 export const showReasoning = ref(true);
+
+/**
+ * Opt-in live bash/tool command & output preview in chat turns. Default `false`
+ * so turns stay compact chips until explicitly enabled in Settings.
+ */
+export const showToolDetails = ref(false);
+
+/** Default behavior controls for external ACP CLIs. */
+export const DEFAULT_ACP_PREFERENCES: AcpPreferences = {
+  orchestrateViaNabla: true,
+  injectMcpTools: true,
+};
+
+export const acpPreferences = ref<AcpPreferences>({
+  ...DEFAULT_ACP_PREFERENCES,
+});
+
+function normalizeAcpPreferences(
+  value: AcpPreferences | undefined,
+): AcpPreferences {
+  if (!value) return { ...DEFAULT_ACP_PREFERENCES };
+  return {
+    orchestrateViaNabla: value.orchestrateViaNabla ?? true,
+    injectMcpTools: value.injectMcpTools ?? true,
+  };
+}
 
 /**
  * S3: a prompt sent while the agent is working is queued instead of blocked.
@@ -197,7 +224,9 @@ function normalizeEnabledTools(value: readonly string[] | undefined): string[] {
  */
 export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
+  showToolDetails.value = settings?.showToolDetails ?? false;
   queueMessages.value = settings?.queueMessages ?? true;
+  acpPreferences.value = normalizeAcpPreferences(settings?.acp);
   enabledTools.value = normalizeEnabledTools(settings?.enabledTools);
   // S2 of `composer-inputs.md`: an absent field reads as the documented default;
   // a word this build does not know is kept verbatim, because that is what the
@@ -234,6 +263,24 @@ async function persist(patch: Partial<AppSettings>): Promise<void> {
 export async function setShowReasoning(next: boolean): Promise<void> {
   showReasoning.value = next;
   await persist({ showReasoning: next });
+}
+
+/** Shows or hides live bash/tool command & streaming output details. */
+export async function setShowToolDetails(next: boolean): Promise<void> {
+  showToolDetails.value = next;
+  await persist({ showToolDetails: next });
+}
+
+/** Updates ACP behavior preferences and persists them to `settings.json`. */
+export async function setAcpPreferences(
+  patch: Partial<AcpPreferences>,
+): Promise<void> {
+  const next: AcpPreferences = {
+    ...acpPreferences.value,
+    ...patch,
+  };
+  acpPreferences.value = next;
+  await persist({ acp: next });
 }
 
 /** S3: turns the per-session prompt queue on or off and persists the choice. */
@@ -393,7 +440,9 @@ export async function setNotificationPreferences(
 export function usePreferences() {
   return {
     showReasoning,
+    showToolDetails,
     queueMessages,
+    acpPreferences,
     enabledTools,
     thinkingLevel,
     webSearchEnabled,

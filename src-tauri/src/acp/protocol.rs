@@ -325,11 +325,13 @@ pub fn translate_session_update(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
+            // Preserve empty string when the update omits title/kind so the
+            // frontend keeps the original tool name from `tool_call`.
             let tool_name = update
                 .get("title")
                 .and_then(Value::as_str)
                 .or_else(|| update.get("kind").and_then(Value::as_str))
-                .unwrap_or("tool")
+                .unwrap_or("")
                 .to_string();
             let status = update
                 .get("status")
@@ -410,14 +412,37 @@ fn extract_tool_result(update: &Value) -> Value {
     json!({})
 }
 
+/// Structured view of an incoming ACP `session/request_permission` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPermissionRequest {
+    pub title: String,
+    pub kind: String,
+    pub raw_input: Option<String>,
+    pub options: Vec<(String, String, String)>,
+}
+
+/// Policy decision for an incoming ACP `session/request_permission`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionDecision {
+    AutoAllow(Option<String>),
+    AutoDeny {
+        option_id: Option<String>,
+        reason: String,
+    },
+    AskUser,
+}
+
 /// Parses an ACP `session/request_permission` params object.
-pub fn parse_permission_request(
-    params: &Value,
-) -> (String, Option<String>, Vec<(String, String, String)>) {
+pub fn parse_permission_request(params: &Value) -> ParsedPermissionRequest {
     let tool_title = params
         .get("toolCall")
         .and_then(|tc| tc.get("title").and_then(Value::as_str))
         .unwrap_or("Permission requested");
+    let tool_kind = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("kind").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
     let raw_input = params
         .get("toolCall")
         .and_then(|tc| tc.get("rawInput"))
@@ -444,7 +469,12 @@ pub fn parse_permission_request(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    (tool_title.to_string(), raw_input, options)
+    ParsedPermissionRequest {
+        title: tool_title.to_string(),
+        kind: tool_kind,
+        raw_input,
+        options,
+    }
 }
 
 /// Picks the best auto-approval option id for YOLO mode (`allow_always` > `allow_once`).
@@ -460,6 +490,127 @@ pub fn pick_auto_allow_option(options: &[(String, String, String)]) -> Option<St
             })
         })
         .map(|(id, _, _)| id.clone())
+}
+
+/// Picks the cleanest rejection option id when Nabla denies a permission
+/// automatically (`reject_once` > `reject_always` > label match; `None` falls
+/// back to ACP `"cancelled"`).
+pub fn pick_reject_option(options: &[(String, String, String)]) -> Option<String> {
+    options
+        .iter()
+        .find(|(_, _, kind)| kind == "reject_once")
+        .or_else(|| options.iter().find(|(_, _, kind)| kind == "reject_always"))
+        .or_else(|| {
+            options.iter().find(|(_, name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("reject") || lower.contains("deny") || lower.contains("cancel")
+            })
+        })
+        .map(|(id, _, _)| id.clone())
+}
+
+/// Returns `true` when an ACP permission request looks like a CLI's own native
+/// subagent/swarm/workflow delegation tool (excluding Nabla's own MCP tools).
+pub fn is_native_subagent_request(req: &ParsedPermissionRequest) -> bool {
+    let lower_title = req.title.to_ascii_lowercase();
+    let lower_kind = req.kind.to_ascii_lowercase();
+
+    // Never block Nabla's own MCP orchestration tools.
+    if lower_title.contains("nabla-browser")
+        || lower_title.contains("subagent_run")
+        || lower_title.contains("subagent_list")
+        || lower_title.contains("run_agent")
+    {
+        return false;
+    }
+
+    let markers = [
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagent",
+        "run_workflow",
+        "swarm",
+        "subagent",
+        "sub-agent",
+        "spawn_agent",
+        "dispatch_agent",
+    ];
+    if markers
+        .iter()
+        .any(|m| lower_title.contains(m) || lower_kind.contains(m))
+    {
+        return true;
+    }
+
+    // Claude Code names its native subagent tool `Agent` or `Task`.
+    let trimmed = lower_title.trim();
+    trimmed == "agent"
+        || trimmed == "task"
+        || trimmed.starts_with("agent:")
+        || trimmed.starts_with("task:")
+        || trimmed.starts_with("agent ")
+        || trimmed.starts_with("task ")
+}
+
+/// Returns `true` when an ACP permission request mutates files or executes
+/// commands, and therefore must be rejected in Nabla's `read` mode.
+pub fn is_mutating_or_exec_request(req: &ParsedPermissionRequest) -> bool {
+    let lower_kind = req.kind.to_ascii_lowercase();
+    if matches!(
+        lower_kind.as_str(),
+        "edit" | "delete" | "move" | "execute" | "write"
+    ) {
+        return true;
+    }
+    if matches!(lower_kind.as_str(), "read" | "search" | "think" | "fetch") {
+        return false;
+    }
+    let lower_title = req.title.to_ascii_lowercase();
+    let mutating_markers = [
+        "bash",
+        "shell",
+        "execute",
+        "run_command",
+        "run command",
+        "terminal",
+        "write",
+        "edit",
+        "delete",
+        "remove",
+        "patch",
+        "create file",
+        "modify",
+    ];
+    mutating_markers.iter().any(|m| lower_title.contains(m))
+}
+
+/// Applies Nabla's permission mode and ACP orchestration policy to a permission
+/// request coming from an ACP child process.
+pub fn decide_permission(
+    mode: &str,
+    orchestrate_via_nabla: bool,
+    req: &ParsedPermissionRequest,
+) -> PermissionDecision {
+    if orchestrate_via_nabla && is_native_subagent_request(req) {
+        return PermissionDecision::AutoDeny {
+            option_id: pick_reject_option(&req.options),
+            reason: "Blocked native subagent/orchestration request (configured to orchestrate via Nabla)."
+                .to_string(),
+        };
+    }
+
+    if mode == "read" && is_mutating_or_exec_request(req) {
+        return PermissionDecision::AutoDeny {
+            option_id: pick_reject_option(&req.options),
+            reason: "Blocked write or command execution in Read-only permission mode.".to_string(),
+        };
+    }
+
+    if mode == "yolo" {
+        return PermissionDecision::AutoAllow(pick_auto_allow_option(&req.options));
+    }
+
+    PermissionDecision::AskUser
 }
 
 #[cfg(test)]
@@ -545,5 +696,106 @@ mod tests {
         let (events, chunk) = translate_session_update("42", &text_params);
         assert_eq!(chunk.as_deref(), Some("Hola"));
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn tool_call_update_without_title_emits_empty_name_so_original_is_kept() {
+        let update_params = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "rawOutput": { "stdout": "ok\n" }
+            }
+        });
+        let (events, _) = translate_session_update("42", &update_params);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+            } => {
+                assert_eq!(tool_call_id, "tc-1");
+                assert_eq!(tool_name, "");
+                assert_eq!(result["stdout"], "ok\n");
+                assert!(!is_error);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decide_permission_enforces_read_mode_and_nabla_orchestration() {
+        let options = vec![
+            ("allow".into(), "Allow once".into(), "allow_once".into()),
+            ("reject".into(), "Reject once".into(), "reject_once".into()),
+        ];
+
+        // Native subagent tool is auto-denied when orchestrate_via_nabla is on (even in yolo).
+        let subagent_req = ParsedPermissionRequest {
+            title: "invoke_subagent".into(),
+            kind: "other".into(),
+            raw_input: None,
+            options: options.clone(),
+        };
+        assert!(matches!(
+            decide_permission("yolo", true, &subagent_req),
+            PermissionDecision::AutoDeny {
+                option_id: Some(ref id),
+                ..
+            } if id == "reject"
+        ));
+        // Allowed to auto-approve in yolo when orchestrate_via_nabla is off.
+        assert_eq!(
+            decide_permission("yolo", false, &subagent_req),
+            PermissionDecision::AutoAllow(Some("allow".into()))
+        );
+
+        // Nabla's own MCP subagent tool is NOT treated as a native subagent.
+        let nabla_subagent = ParsedPermissionRequest {
+            title: "mcp__nabla-browser__subagent_run".into(),
+            kind: "other".into(),
+            raw_input: None,
+            options: options.clone(),
+        };
+        assert_eq!(
+            decide_permission("write", true, &nabla_subagent),
+            PermissionDecision::AskUser
+        );
+
+        // Shell execution is auto-denied in read mode, asked in write mode, allowed in yolo.
+        let shell_req = ParsedPermissionRequest {
+            title: "Run cargo test".into(),
+            kind: "execute".into(),
+            raw_input: Some(r#"{"command":"cargo test"}"#.into()),
+            options: options.clone(),
+        };
+        assert!(matches!(
+            decide_permission("read", true, &shell_req),
+            PermissionDecision::AutoDeny { .. }
+        ));
+        assert_eq!(
+            decide_permission("write", true, &shell_req),
+            PermissionDecision::AskUser
+        );
+        assert_eq!(
+            decide_permission("yolo", true, &shell_req),
+            PermissionDecision::AutoAllow(Some("allow".into()))
+        );
+
+        // Read-only requests are not auto-denied in read mode.
+        let read_req = ParsedPermissionRequest {
+            title: "Read file".into(),
+            kind: "read".into(),
+            raw_input: None,
+            options,
+        };
+        assert_eq!(
+            decide_permission("read", true, &read_req),
+            PermissionDecision::AskUser
+        );
     }
 }

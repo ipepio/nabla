@@ -142,6 +142,7 @@ import {
   isToolEnabled,
   queueMessages,
   showReasoning,
+  showToolDetails,
   webSearchEnabled,
 } from "@/lib/preferences";
 import {
@@ -2124,6 +2125,7 @@ onUnmounted(() => {
             :live-message-id="liveMessageId"
             :live-tools="group.liveTools"
             :show-reasoning="showReasoning"
+            :show-tool-details="showToolDetails"
             :parent-session-id="currentSession?.sessionId ?? null"
             :workspace-id="workspace?.id ?? null"
             @continue="handleContinue"

@@ -67,6 +67,29 @@ impl Default for VoicePreferences {
     }
 }
 
+/// User-configured behavior for external ACP (Agent Client Protocol) CLIs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPreferences {
+    /// Discourage/block native ACP subagents & swarms so orchestration stays
+    /// inside Nabla (default `true`).
+    #[serde(default = "default_true")]
+    pub orchestrate_via_nabla: bool,
+    /// Inject Nabla's embedded MCP server (`nabla-browser`) on `session/new`
+    /// (default `true`).
+    #[serde(default = "default_true")]
+    pub inject_mcp_tools: bool,
+}
+
+impl Default for AcpPreferences {
+    fn default() -> Self {
+        Self {
+            orchestrate_via_nabla: true,
+            inject_mcp_tools: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -167,6 +190,13 @@ pub struct Settings {
     /// `"bing"` | `"brave"` | `"kagi"` | `"none"`).
     #[serde(default = "default_browser_search_engine")]
     pub browser_search_engine: String,
+    /// Opt-in live tool/bash detail view in chat turns. Default `false` so tool
+    /// execution stays compact chips until explicitly enabled in Settings.
+    #[serde(default)]
+    pub show_tool_details: bool,
+    /// Behavior controls for external ACP CLI sessions.
+    #[serde(default)]
+    pub acp: AcpPreferences,
 }
 
 /// S2/S3 of `chat-preferences-and-queue.md`: both chat toggles ship enabled, so
@@ -264,6 +294,8 @@ impl Default for Settings {
             notifications: NotificationPreferences::default(),
             voice: VoicePreferences::default(),
             browser_search_engine: default_browser_search_engine(),
+            show_tool_details: false,
+            acp: AcpPreferences::default(),
         }
     }
 }
@@ -1338,6 +1370,45 @@ mod tests {
         let s = load(&cfg.0).expect("an older settings file must load");
         assert_eq!(s.web_search_instance, "https://searx.example");
         assert_eq!(s.web_search_credentials, "");
+    }
+
+    #[test]
+    fn show_tool_details_and_acp_preferences_default_and_round_trip() {
+        let def = Settings::default();
+        assert!(!def.show_tool_details);
+        assert!(def.acp.orchestrate_via_nabla);
+        assert!(def.acp.inject_mcp_tools);
+
+        let json = serde_json::to_value(&def).expect("serialize");
+        assert_eq!(json["showToolDetails"], serde_json::json!(false));
+        assert_eq!(json["acp"]["orchestrateViaNabla"], serde_json::json!(true));
+        assert_eq!(json["acp"]["injectMcpTools"], serde_json::json!(true));
+
+        let cfg = TempCfg::new("tool_details_and_acp");
+        save(
+            &cfg.0,
+            &Settings {
+                show_tool_details: true,
+                acp: AcpPreferences {
+                    orchestrate_via_nabla: false,
+                    inject_mcp_tools: false,
+                },
+                ..Settings::default()
+            },
+        )
+        .expect("save");
+        let loaded = load(&cfg.0).expect("load");
+        assert!(loaded.show_tool_details);
+        assert!(!loaded.acp.orchestrate_via_nabla);
+        assert!(!loaded.acp.inject_mcp_tools);
+
+        // Older settings files without these keys load with safe defaults.
+        let legacy = TempCfg::new("tool_details_and_acp_legacy");
+        std::fs::write(&legacy.0, r#"{"theme":"dark","piBinary":"pi"}"#).expect("write");
+        let loaded_legacy = load(&legacy.0).expect("load legacy");
+        assert!(!loaded_legacy.show_tool_details);
+        assert!(loaded_legacy.acp.orchestrate_via_nabla);
+        assert!(loaded_legacy.acp.inject_mcp_tools);
     }
 
     #[test]

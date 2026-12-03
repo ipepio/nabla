@@ -3,6 +3,7 @@
 //! auto-detected known ACP CLIs, and user-defined custom ACP CLIs persisted in
 //! `<data_dir>/acp-custom.json`.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,8 +23,9 @@ const CONFIG_FILE_NAME: &str = "acp-config.json";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct AcpEnabledConfig {
+struct AcpConfig {
     enabled_ids: Vec<String>,
+    extra_args: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +59,8 @@ pub struct AcpAgentStatus {
     pub description: String,
     pub command: String,
     pub args: Vec<String>,
+    /// User-configured extra CLI flags appended after `args` on launch.
+    pub extra_args: Vec<String>,
     pub installed: bool,
     pub authenticated: bool,
     pub login_command: String,
@@ -319,23 +323,18 @@ fn config_store_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CONFIG_FILE_NAME)
 }
 
-fn load_enabled_ids(data_dir: &Path) -> Vec<String> {
+fn load_config(data_dir: &Path) -> AcpConfig {
     let Ok(raw) = fs::read_to_string(config_store_path(data_dir)) else {
-        return Vec::new();
+        return AcpConfig::default();
     };
-    serde_json::from_str::<AcpEnabledConfig>(&raw)
-        .map(|c| c.enabled_ids)
-        .unwrap_or_default()
+    serde_json::from_str::<AcpConfig>(&raw).unwrap_or_default()
 }
 
-fn write_enabled_ids(data_dir: &Path, enabled_ids: &[String]) -> Result<(), String> {
+fn write_config(data_dir: &Path, config: &AcpConfig) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("failed to create data dir: {e}"))?;
     let path = config_store_path(data_dir);
     let tmp = data_dir.join(format!("{CONFIG_FILE_NAME}.tmp"));
-    let body = serde_json::to_string_pretty(&AcpEnabledConfig {
-        enabled_ids: enabled_ids.to_vec(),
-    })
-    .map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
     fs::write(&tmp, body).map_err(|e| format!("failed to write ACP config: {e}"))?;
     fs::rename(&tmp, &path).map_err(|e| format!("failed to persist ACP config: {e}"))?;
     Ok(())
@@ -347,15 +346,41 @@ pub fn set_agent_enabled(
     agent_id: &str,
     enabled: bool,
 ) -> Result<Vec<AcpAgentStatus>, String> {
-    let mut ids = load_enabled_ids(data_dir);
+    let mut cfg = load_config(data_dir);
     if enabled {
-        if !ids.iter().any(|id| id == agent_id) {
-            ids.push(agent_id.to_string());
+        if !cfg.enabled_ids.iter().any(|id| id == agent_id) {
+            cfg.enabled_ids.push(agent_id.to_string());
         }
     } else {
-        ids.retain(|id| id != agent_id);
+        cfg.enabled_ids.retain(|id| id != agent_id);
     }
-    write_enabled_ids(data_dir, &ids)?;
+    write_config(data_dir, &cfg)?;
+    Ok(list_agents(data_dir))
+}
+
+/// Persists extra CLI launch arguments for one ACP agent id. Empty list clears
+/// the override.
+pub fn set_agent_extra_args(
+    data_dir: &Path,
+    agent_id: &str,
+    extra_args: Vec<String>,
+) -> Result<Vec<AcpAgentStatus>, String> {
+    let trimmed_id = agent_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("ACP agent id is required".to_string());
+    }
+    let mut cfg = load_config(data_dir);
+    let cleaned: Vec<String> = extra_args
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        cfg.extra_args.remove(trimmed_id);
+    } else {
+        cfg.extra_args.insert(trimmed_id.to_string(), cleaned);
+    }
+    write_config(data_dir, &cfg)?;
     Ok(list_agents(data_dir))
 }
 
@@ -430,7 +455,11 @@ pub fn delete_custom_agent(data_dir: &Path, agent_id: &str) -> Result<Vec<AcpAge
     let mut list = load_custom_agents(data_dir);
     list.retain(|a| a.id != agent_id);
     write_custom_agents(data_dir, &list)?;
-    set_agent_enabled(data_dir, agent_id, false)
+    let mut cfg = load_config(data_dir);
+    cfg.enabled_ids.retain(|id| id != agent_id);
+    cfg.extra_args.remove(agent_id);
+    write_config(data_dir, &cfg)?;
+    Ok(list_agents(data_dir))
 }
 
 fn split_effort_suffix(id: &str, label: &str) -> (String, String, Option<String>) {
@@ -598,133 +627,136 @@ fn gemini_cli_models() -> Vec<(String, String)> {
     ]
 }
 
-/// Lists built-in primary CLIs, auto-detected known ACP CLIs installed on the
-/// user's machine, and user-defined custom ACP CLIs.
+/// Lists auto-detected ACP CLIs actually installed on the user's machine, plus
+/// user-defined custom ACP CLIs from `<data_dir>/acp-custom.json`.
 pub fn list_agents(data_dir: &Path) -> Vec<AcpAgentStatus> {
-    let agy_bin = find_in_path("agy");
-    let agy_cmd = agy_bin
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "agy".to_string());
+    let cfg = load_config(data_dir);
+    let is_enabled = |id: &str| cfg.enabled_ids.iter().any(|e| e == id);
+    let extra_for = |id: &str| cfg.extra_args.get(id).cloned().unwrap_or_default();
 
-    let claude_bin = find_in_path("claude");
-    let claude_acp_bin = find_in_path("claude-code-acp");
     let npx_bin = find_in_path("npx");
+    let mut agents = Vec::new();
 
-    let (claude_cmd, claude_args, claude_installed) = if let Some(ref bin) = claude_acp_bin {
-        (bin.to_string_lossy().to_string(), Vec::new(), true)
-    } else if let Some(ref npx) = npx_bin {
-        (
-            npx.to_string_lossy().to_string(),
-            vec![
-                "-y".to_string(),
-                "@zed-industries/claude-code-acp".to_string(),
-            ],
-            claude_bin.is_some(),
-        )
-    } else {
-        (
-            "npx".to_string(),
-            vec![
-                "-y".to_string(),
-                "@zed-industries/claude-code-acp".to_string(),
-            ],
-            false,
-        )
-    };
-    let claude_login_cmd = claude_bin
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "claude".to_string());
-
-    let gemini_bin = find_in_path("gemini");
-    let gemini_cmd = gemini_bin
-        .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "gemini".to_string());
-
-    let enabled_ids = load_enabled_ids(data_dir);
-    let is_enabled = |id: &str| enabled_ids.iter().any(|e| e == id);
-
-    let mut agents = vec![
-        AcpAgentStatus {
+    if let Some(agy_bin) = find_in_path("agy") {
+        let agy_cmd = agy_bin.to_string_lossy().to_string();
+        agents.push(AcpAgentStatus {
             id: "antigravity".to_string(),
             runtime: runtime_key("antigravity"),
             name: "Antigravity".to_string(),
             description: "Google Antigravity CLI (`agy acp`)".to_string(),
             command: agy_cmd.clone(),
             args: vec!["acp".to_string()],
-            installed: agy_bin.is_some(),
+            extra_args: extra_for("antigravity"),
+            installed: true,
             authenticated: detect_antigravity_auth(),
             login_command: agy_cmd,
             login_args: Vec::new(),
-            hint: "Install Antigravity CLI (`agy`) and sign in with your Google account."
-                .to_string(),
+            hint: "Sign in with your Google account via `agy`.".to_string(),
             custom: false,
             enabled: is_enabled("antigravity"),
-        },
-        AcpAgentStatus {
+        });
+    }
+
+    let claude_bin = find_in_path("claude");
+    let claude_acp_bin = find_in_path("claude-code-acp");
+    let claude_launch = if let Some(bin) = claude_acp_bin {
+        Some((
+            bin.to_string_lossy().to_string(),
+            Vec::new(),
+            "Anthropic Claude Code CLI (`claude-code-acp`)".to_string(),
+        ))
+    } else if claude_bin.is_some()
+        && let Some(ref npx) = npx_bin
+    {
+        Some((
+            npx.to_string_lossy().to_string(),
+            vec![
+                "-y".to_string(),
+                "@zed-industries/claude-code-acp".to_string(),
+            ],
+            "Anthropic Claude Code CLI via `npx -y @zed-industries/claude-code-acp`".to_string(),
+        ))
+    } else {
+        None
+    };
+    if let Some((claude_cmd, claude_args, claude_desc)) = claude_launch {
+        let claude_login_cmd = claude_bin
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "claude".to_string());
+        agents.push(AcpAgentStatus {
             id: "claude-code".to_string(),
             runtime: runtime_key("claude-code"),
             name: "Claude Code".to_string(),
-            description: "Anthropic Claude Code CLI (`@zed-industries/claude-code-acp`)"
-                .to_string(),
+            description: claude_desc,
             command: claude_cmd,
             args: claude_args,
-            installed: claude_installed,
+            extra_args: extra_for("claude-code"),
+            installed: true,
             authenticated: detect_claude_auth(),
             login_command: claude_login_cmd,
             login_args: vec!["auth".to_string(), "login".to_string()],
-            hint: "Install Claude Code (`npm i -g @anthropic-ai/claude-code`) and sign in."
-                .to_string(),
+            hint: "Sign in with `claude auth login`.".to_string(),
             custom: false,
             enabled: is_enabled("claude-code"),
-        },
-        AcpAgentStatus {
+        });
+    }
+
+    if let Some(gemini_bin) = find_in_path("gemini") {
+        let gemini_cmd = gemini_bin.to_string_lossy().to_string();
+        agents.push(AcpAgentStatus {
             id: "gemini-cli".to_string(),
             runtime: runtime_key("gemini-cli"),
             name: "Gemini CLI".to_string(),
             description: "Google Gemini CLI (`gemini --acp`)".to_string(),
             command: gemini_cmd.clone(),
             args: vec!["--acp".to_string()],
-            installed: gemini_bin.is_some(),
+            extra_args: extra_for("gemini-cli"),
+            installed: true,
             authenticated: detect_gemini_auth(),
             login_command: gemini_cmd,
             login_args: Vec::new(),
-            hint: "Install Gemini CLI (`npm i -g @google/gemini-cli`) and sign in with Google."
-                .to_string(),
+            hint: "Sign in with your Google account via `gemini`.".to_string(),
             custom: false,
             enabled: is_enabled("gemini-cli"),
-        },
-    ];
+        });
+    }
 
-    // Auto-detected community/ecosystem ACP CLIs: shown only when actually installed
-    // so users without them see zero extra clutter.
-    if let Some(codex_bin) = find_in_path("codex") {
-        let codex_acp = find_in_path("codex-acp");
-        let (cmd, args) = if let Some(bin) = codex_acp {
-            (bin.to_string_lossy().to_string(), Vec::new())
-        } else if let Some(ref npx) = npx_bin {
-            (
-                npx.to_string_lossy().to_string(),
-                vec!["-y".to_string(), "@zed-industries/codex-acp".to_string()],
-            )
-        } else {
-            (
-                "npx".to_string(),
-                vec!["-y".to_string(), "@zed-industries/codex-acp".to_string()],
-            )
-        };
+    let codex_bin = find_in_path("codex");
+    let codex_acp_bin = find_in_path("codex-acp");
+    let codex_launch = if let Some(bin) = codex_acp_bin {
+        Some((
+            bin.to_string_lossy().to_string(),
+            Vec::new(),
+            "OpenAI Codex CLI (`codex-acp`)".to_string(),
+        ))
+    } else if codex_bin.is_some()
+        && let Some(ref npx) = npx_bin
+    {
+        Some((
+            npx.to_string_lossy().to_string(),
+            vec!["-y".to_string(), "@zed-industries/codex-acp".to_string()],
+            "OpenAI Codex CLI via `npx -y @zed-industries/codex-acp`".to_string(),
+        ))
+    } else {
+        None
+    };
+    if let Some((cmd, args, desc)) = codex_launch {
+        let codex_login_cmd = codex_bin
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "codex".to_string());
         agents.push(AcpAgentStatus {
             id: "codex".to_string(),
             runtime: runtime_key("codex"),
             name: "Codex CLI".to_string(),
-            description: "OpenAI Codex CLI via ACP (`@zed-industries/codex-acp`)".to_string(),
+            description: desc,
             command: cmd,
             args,
+            extra_args: extra_for("codex"),
             installed: true,
             authenticated: detect_codex_auth(),
-            login_command: codex_bin.to_string_lossy().to_string(),
+            login_command: codex_login_cmd,
             login_args: vec!["login".to_string()],
             hint: "Sign in with `codex login`.".to_string(),
             custom: false,
@@ -788,6 +820,7 @@ pub fn list_agents(data_dir: &Path) -> Vec<AcpAgentStatus> {
                 description: preset.desc.to_string(),
                 command: cmd.clone(),
                 args: preset.acp_args.iter().map(|s| (*s).to_string()).collect(),
+                extra_args: extra_for(preset.id),
                 installed: true,
                 authenticated: true,
                 login_command: cmd,
@@ -827,6 +860,7 @@ pub fn list_agents(data_dir: &Path) -> Vec<AcpAgentStatus> {
             description: format!("Custom ACP CLI (`{arg_preview}`)"),
             command: cmd,
             args: custom.args,
+            extra_args: extra_for(&custom.id),
             installed,
             authenticated: installed,
             login_command: login_cmd,
@@ -893,11 +927,13 @@ pub fn resolve_launch(data_dir: &Path, agent_id: &str) -> Result<AcpLaunchSpec, 
     if !agent.installed {
         return Err(format!("{} is not installed. {}", agent.name, agent.hint));
     }
+    let mut args = agent.args;
+    args.extend(agent.extra_args);
     Ok(AcpLaunchSpec {
         id: agent.id,
         name: agent.name,
         command: agent.command,
-        args: agent.args,
+        args,
     })
 }
 
@@ -915,25 +951,21 @@ mod tests {
     }
 
     #[test]
-    fn catalog_contains_primary_agents_and_persists_custom_cli() {
+    fn catalog_only_lists_installed_builtins_and_persists_custom_and_extra_args() {
         let dir = std::env::temp_dir().join("nabla-acp-catalog-test");
         let _ = fs::remove_dir_all(&dir);
         let agents = list_agents(&dir);
-        assert!(agents.iter().any(|a| a.id == "antigravity"));
-        assert!(agents.iter().any(|a| a.id == "claude-code"));
-        assert!(agents.iter().any(|a| a.id == "gemini-cli"));
+        // Every non-custom entry returned by list_agents must actually be installed.
+        assert!(agents.iter().filter(|a| !a.custom).all(|a| a.installed));
         // Auto-detected CLIs are never enabled automatically.
         assert!(agents.iter().all(|a| !a.enabled));
         assert!(provider_models(&dir).is_empty());
-
-        let after_enable = set_agent_enabled(&dir, "antigravity", true).unwrap();
-        assert!(after_enable.iter().find(|a| a.id == "antigravity").unwrap().enabled);
 
         let after_save = save_custom_agent(
             &dir,
             CustomAcpAgentDraft {
                 name: "Z.ai Code".into(),
-                command: "zai".into(),
+                command: "sh".into(),
                 args: vec!["acp".into()],
                 login_command: None,
                 login_args: Vec::new(),
@@ -942,7 +974,42 @@ mod tests {
         .unwrap();
         let added = after_save.iter().find(|a| a.id == "custom-z-ai-code").unwrap();
         assert!(added.custom);
+        assert!(added.enabled);
         assert_eq!(added.args, vec!["acp"]);
+        assert!(added.extra_args.is_empty());
+
+        let after_flags = set_agent_extra_args(
+            &dir,
+            "custom-z-ai-code",
+            vec!["--sandbox".into(), "  ".into(), "--no-magic".into()],
+        )
+        .unwrap();
+        let with_flags = after_flags
+            .iter()
+            .find(|a| a.id == "custom-z-ai-code")
+            .unwrap();
+        assert_eq!(with_flags.extra_args, vec!["--sandbox", "--no-magic"]);
+
+        let spec = resolve_launch(&dir, "custom-z-ai-code").unwrap();
+        assert_eq!(spec.args, vec!["acp", "--sandbox", "--no-magic"]);
+
+        let after_disable = set_agent_enabled(&dir, "custom-z-ai-code", false).unwrap();
+        assert!(
+            !after_disable
+                .iter()
+                .find(|a| a.id == "custom-z-ai-code")
+                .unwrap()
+                .enabled
+        );
+        // Extra flags remain preserved when toggling enabled state.
+        assert_eq!(
+            after_disable
+                .iter()
+                .find(|a| a.id == "custom-z-ai-code")
+                .unwrap()
+                .extra_args,
+            vec!["--sandbox", "--no-magic"]
+        );
 
         let after_del = delete_custom_agent(&dir, "custom-z-ai-code").unwrap();
         assert!(!after_del.iter().any(|a| a.id == "custom-z-ai-code"));
