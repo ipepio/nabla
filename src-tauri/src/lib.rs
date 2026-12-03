@@ -5,6 +5,8 @@ mod commands;
 mod docx_export;
 // The embedded browser: one child webview per view, added to the main window.
 mod embed;
+// Universal composer file input & shared document/archive inspection helpers.
+mod file_input;
 // The composer's image input: format sniffing, base64 and the per-turn bounds
 // (`odd/tasks/composer-image-input.md`).
 mod image_input;
@@ -387,6 +389,7 @@ pub fn run() {
             // dropped image through Rust (sniffed format, bounded size).
             commands::read_image_attachment,
             commands::read_pdf_attachment,
+            commands::read_file_attachment,
             // S2/S3 of `composer-inputs.md`: the effort selector and the `/`
             // completion. The level is applied live and kept as the next
             // session's default; the commands are pi's own list, proxied.
@@ -437,8 +440,9 @@ pub fn run() {
             // call is read-only and confined to the workspace it names.
             commands::fs_list_dir,
             commands::fs_read_preview,
-            // Raw bytes, so an image preview never pays for base64.
+            // Raw bytes, so an image or media preview never pays for base64.
             commands::fs_read_image_bytes,
+            commands::fs_read_preview_bytes,
             commands::git_status,
             commands::git_diff,
             // F2 of `tool-drawer-and-mcp.md`: the workspace terminal, one pty per

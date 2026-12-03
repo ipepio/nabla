@@ -30,10 +30,11 @@ import {
   ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
+  FileIcon,
   FileTextIcon,
-  ImageIcon,
   Loader2Icon,
   MicIcon,
+  PaperclipIcon,
   PlusIcon,
   SquareIcon,
   WrenchIcon,
@@ -84,7 +85,9 @@ import {
   shouldAttachFromClipboard,
   type ComposerImage,
 } from "@/components/chat/composer-images";
+import type { ComposerFile } from "@/components/chat/composer-files";
 import type { ComposerPdf } from "@/components/chat/composer-pdfs";
+import { formatBytes } from "@/components/tools/format";
 import {
   COMPOSER_TOOL_INTENTS,
   toolIntentLabelKey,
@@ -183,6 +186,8 @@ const props = withDefaults(
     imageInputUnsupported: boolean;
     /** S3: the PDFs of the draft on screen, in attachment order. */
     pdfs: ComposerPdf[];
+    /** General attached files (text, code, office docs, binary references). */
+    files: ComposerFile[];
     /** S2: the tool requests chosen for this draft, in canonical order. */
     intents: ComposerToolIntent[];
     /**
@@ -192,6 +197,8 @@ const props = withDefaults(
     pdfUnreadable: boolean;
     /** S3: an extraction is running, so the composer says it is reading. */
     pdfReading: boolean;
+    /** At least one general file is being read or extracted right now. */
+    fileReading: boolean;
     /** S2: `settings.webSearchEnabled` — the human turned the `web_search` tool on. */
     webSearchEnabled: boolean;
     /**
@@ -218,12 +225,13 @@ const emit = defineEmits<{
   (e: "send"): void;
   (e: "queue"): void;
   (e: "stop"): void;
-  (e: "pickImages"): void;
+  (e: "pickFiles"): void;
   (e: "removeImage", id: string): void;
   (e: "pasteImages", files: File[]): void;
+  (e: "pasteFiles", files: File[]): void;
   (e: "dropFiles", paths: string[]): void;
-  (e: "pickPdf"): void;
   (e: "removePdf", id: string): void;
+  (e: "removeFile", id: string): void;
   (e: "toggleIntent", intent: ComposerToolIntent): void;
 }>();
 
@@ -253,7 +261,8 @@ const canSubmit = computed(() => {
   if (
     props.modelValue.trim() === "" &&
     props.images.length === 0 &&
-    props.pdfs.length === 0
+    props.pdfs.length === 0 &&
+    props.files.length === 0
   ) {
     return false;
   }
@@ -292,6 +301,7 @@ const hasAttachments = computed(
   () =>
     props.images.length > 0 ||
     props.pdfs.length > 0 ||
+    props.files.length > 0 ||
     props.intents.length > 0,
 );
 
@@ -342,18 +352,30 @@ function handlePaste(event: ClipboardEvent): void {
   if (props.disabled) return;
   const data = event.clipboardData;
   if (data === null) return;
-  if (!shouldAttachFromClipboard({ items: data.items, text: data.getData("text/plain") })) {
+  const text = data.getData("text/plain");
+  if (shouldAttachFromClipboard({ items: data.items, text })) {
+    const files: File[] = [];
+    for (const item of data.items) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file !== null) files.push(file);
+    }
+    if (files.length === 0) return;
+    event.preventDefault();
+    emit("pasteImages", files);
     return;
   }
-  const files: File[] = [];
+  // If clipboard has no text and carries non-image file(s), attach them too.
+  if (text.trim() !== "") return;
+  const otherFiles: File[] = [];
   for (const item of data.items) {
     if (item.kind !== "file") continue;
     const file = item.getAsFile();
-    if (file !== null) files.push(file);
+    if (file !== null) otherFiles.push(file);
   }
-  if (files.length === 0) return;
+  if (otherFiles.length === 0) return;
   event.preventDefault();
-  emit("pasteImages", files);
+  emit("pasteFiles", otherFiles);
 }
 
 /**
@@ -1076,6 +1098,36 @@ watch(() => props.workspaceId, prewarmCommands);
         </span>
       </div>
 
+      <!-- General attached files (text, code, office docs, binary references). -->
+      <div
+        v-if="files.length > 0"
+        class="flex flex-wrap items-center gap-1.5"
+        :aria-label="t('chat.composer.attachedFiles')"
+      >
+        <span
+          v-for="file in files"
+          :key="file.id"
+          class="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/40 px-1.5 py-1 text-xs"
+          :title="file.path ?? file.name"
+        >
+          <FileIcon class="size-3 shrink-0 text-muted-foreground" />
+          <span class="min-w-0 max-w-[12rem] truncate">
+            {{ file.name }}
+          </span>
+          <span class="shrink-0 text-muted-foreground">
+            {{ formatBytes(file.byteLength) }}
+          </span>
+          <button
+            type="button"
+            class="rounded-full p-0.5 text-foreground hover:bg-background"
+            :aria-label="t('chat.composer.removeFile', { name: file.name })"
+            @click="emit('removeFile', file.id)"
+          >
+            <XIcon class="size-3" />
+          </button>
+        </span>
+      </div>
+
       <!-- S2: the requested tools of this turn, removable like any attachment. -->
       <div
         v-if="intents.length > 0"
@@ -1121,6 +1173,13 @@ watch(() => props.workspaceId, prewarmCommands);
     >
       {{ t("chat.composer.pdfExtracting") }}
     </p>
+    <p
+      v-else-if="fileReading"
+      class="px-3.5 pt-1.5 text-xs text-muted-foreground"
+      role="status"
+    >
+      {{ t("chat.composer.fileReading") }}
+    </p>
 
     <!-- S2: the explanation that replaces a silent model switch. It is a notice,
          not a dialog: the images and the text stay exactly where the human left
@@ -1165,13 +1224,9 @@ watch(() => props.workspaceId, prewarmCommands);
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="top" class="w-72">
-          <DropdownMenuItem class="gap-2 text-xs" @select="emit('pickImages')">
-            <ImageIcon class="size-3.5 shrink-0" />
-            {{ t("chat.composer.attachImage") }}
-          </DropdownMenuItem>
-          <DropdownMenuItem class="gap-2 text-xs" @select="emit('pickPdf')">
-            <FileTextIcon class="size-3.5 shrink-0" />
-            {{ t("chat.composer.attachPdf") }}
+          <DropdownMenuItem class="gap-2 text-xs" @select="emit('pickFiles')">
+            <PaperclipIcon class="size-3.5 shrink-0" />
+            {{ t("chat.composer.attachFiles") }}
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuLabel class="text-xs">

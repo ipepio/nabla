@@ -17,6 +17,7 @@ import type {
   CustomVoiceModelDraft,
   EmbedNavEvent,
   EmbedPopupTab,
+  FileAttachment,
   FsEntry,
   FsPreview,
   GitEntry,
@@ -512,6 +513,19 @@ export async function pickPdfFiles(): Promise<string[]> {
 }
 
 /**
+ * Opens the system file picker with no extension filter so the human can attach
+ * any file to the composer. Rust classifies each path (`readFileAttachment`).
+ */
+export async function pickAnyFiles(): Promise<string[]> {
+  const selected = await openDialog({
+    multiple: true,
+    directory: false,
+  });
+  if (selected === null) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+/**
  * S1 of `tool-drawer-and-mcp.md`: shows one absolute path in the system file
  * manager, with the file already selected.
  *
@@ -798,6 +812,15 @@ export function readImageAttachment(path: string): Promise<ImageAttachment> {
  */
 export function readPdfAttachment(path: string): Promise<PdfAttachment> {
   return invoke<PdfAttachment>("read_pdf_attachment", { path });
+}
+
+/**
+ * Inspects and reads any regular file for the composer: routes supported images
+ * and readable PDFs to their rich payloads, extracts text for office/text files,
+ * and attaches binary files by path and metadata.
+ */
+export function readFileAttachment(path: string): Promise<FileAttachment> {
+  return invoke<FileAttachment>("read_file_attachment", { path });
 }
 
 export function stopSession(
@@ -1129,6 +1152,21 @@ export async function fsReadImageBytes(
   if (answer instanceof ArrayBuffer) return answer;
   // A bridge that hands over a view or a plain array lands here; normalizing to
   // one `ArrayBuffer` keeps the caller free of `BlobPart` type gymnastics.
+  return new Uint8Array(answer).buffer;
+}
+
+/**
+ * Raw bytes for any binary media preview (image, PDF, audio, video).
+ */
+export async function fsReadPreviewBytes(
+  workspace: string,
+  relPath: string,
+): Promise<ArrayBuffer> {
+  const answer = await invoke<ArrayBuffer | Uint8Array | number[]>(
+    "fs_read_preview_bytes",
+    { workspace, relPath },
+  );
+  if (answer instanceof ArrayBuffer) return answer;
   return new Uint8Array(answer).buffer;
 }
 

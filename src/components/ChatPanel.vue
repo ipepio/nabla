@@ -37,6 +37,12 @@ import {
   type ImageRejection,
 } from "@/components/chat/composer-images";
 import {
+  COMPOSER_FILE_LIMIT,
+  COMPOSER_FILE_MAX_CHARS,
+  type ComposerFile,
+  type FileRejection,
+} from "@/components/chat/composer-files";
+import {
   COMPOSER_PDF_LIMIT,
   COMPOSER_PDF_MAX_PAGES,
   hasUnreadablePdf,
@@ -65,10 +71,8 @@ import {
   debugLog,
   getSettings,
   mcpEndpoint,
-  pickImageFiles,
-  pickPdfFiles,
-  readImageAttachment,
-  readPdfAttachment,
+  pickAnyFiles,
+  readFileAttachment,
   saveSettings,
   sessionStatus,
   setSessionModel,
@@ -87,14 +91,17 @@ import { takeBootSettings } from "@/lib/boot-settings";
 import { sendAppNotification } from "@/lib/notifications";
 import {
   addAttachments,
+  addFileAttachment,
   addPdfAttachment,
   attachmentsFor,
   attachmentsToPromptImages,
   clearAttachments,
+  filesFor,
   intentsFor,
   moveAttachments,
   pdfsFor,
   removeAttachment,
+  removeFileAttachment,
   removePdfAttachment,
   toggleIntent,
 } from "@/lib/composer-attachments";
@@ -195,6 +202,7 @@ const inFlightImages = ref(0);
  * way, and the document of one draft cannot be confused with another's.
  */
 const inFlightPdfs = ref(0);
+const inFlightFiles = ref(0);
 const inFlightIntents = ref(0);
 /** Same latch for the "there is no session yet" half of the first send. */
 const starting = ref(false);
@@ -278,6 +286,9 @@ const images = computed(() => [...attachmentsFor(draftKey.value)]);
  */
 const pdfs = computed<ComposerPdf[]>(() => [...pdfsFor(draftKey.value)]);
 
+/** General attached files (text, code, office docs, binary references) for this draft. */
+const files = computed<ComposerFile[]>(() => [...filesFor(draftKey.value)]);
+
 /**
  * S2: the tool requests chosen for this draft, oldest first. They are text the
  * next turn carries, never a setting and never an execution.
@@ -292,6 +303,8 @@ const pdfUnreadable = computed(() => hasUnreadablePdf(pdfs.value));
 
 /** How many PDFs are being extracted right now, so the composer can say so. */
 const pdfReading = ref(0);
+/** How many general files are being read/inspected right now. */
+const fileReading = ref(0);
 
 /**
  * S2 of `composer-tools-pdf.md`: whether this run bound the MCP endpoint the
@@ -338,36 +351,11 @@ function attachCandidates(candidates: ImageCandidate[]): void {
   if (rejection !== null) panelError.value = rejectionMessage(rejection);
 }
 
-/**
- * Reads the files Rust was asked for and attaches them. Rust sniffs the format from
- * the bytes and enforces the size ceiling, so one unreadable or oversized file
- * reports its own reason without discarding the others.
- */
-async function addImagePaths(paths: string[]): Promise<void> {
-  if (paths.length === 0) return;
-  const candidates: ImageCandidate[] = [];
-  for (const path of paths) {
-    try {
-      const file = await readImageAttachment(path);
-      candidates.push({
-        name: file.name,
-        mimeType: file.mimeType,
-        data: file.data,
-      });
-    } catch (cause) {
-      panelError.value = commandErrorMessage(cause);
-    }
-  }
-  attachCandidates(candidates);
-}
-
-/** S1: the `+` button — the system picker, filtered to pi's inline formats. */
-async function handlePickImages(): Promise<void> {
-  panelError.value = null;
-  try {
-    await addImagePaths(await pickImageFiles());
-  } catch (cause) {
-    panelError.value = commandErrorMessage(cause);
+function fileRejectionMessage(rejection: FileRejection): string {
+  switch (rejection) {
+    case "too-many":
+    default:
+      return t("chat.composer.fileTooMany", { count: COMPOSER_FILE_LIMIT });
   }
 }
 
@@ -386,37 +374,60 @@ function pdfRejectionMessage(rejection: PdfRejection): string {
 }
 
 /**
- * S3: extracts the PDFs Rust was asked for, one at a time, so one unreadable
- * document reports its own reason without discarding the others.
- *
- * Rust owns the extraction (local `pdftotext`, argv-only, bounded in time, size,
- * pages and characters); this only turns its answer — or its refusal — into an
- * attached document the composer can show and remove.
+ * Inspects and attaches any picked or dropped files through Rust's unified
+ * `readFileAttachment` command: supported images become inline images,
+ * text-bearing PDFs become page-numbered PDF attachments, and every other file
+ * attaches as text or a path-backed binary reference.
  */
-async function addPdfPaths(paths: string[]): Promise<void> {
+async function addAnyFilePaths(paths: string[]): Promise<void> {
   if (paths.length === 0) return;
+  const imageCandidates: ImageCandidate[] = [];
   for (const path of paths) {
-    pdfReading.value += 1;
+    fileReading.value += 1;
     try {
-      const extracted = await readPdfAttachment(path);
-      const { added, rejection } = addPdfAttachment(draftKey.value, extracted);
-      debugLog(
-        `composer pdf: +${added} pages=${extracted.pageCount} hasText=${extracted.hasText}${rejection === null ? "" : ` (${rejection})`}`,
-      );
-      if (rejection !== null) panelError.value = pdfRejectionMessage(rejection);
+      const inspected = await readFileAttachment(path);
+      if (inspected.kind === "image" && inspected.image !== null) {
+        imageCandidates.push({
+          name: inspected.image.name,
+          mimeType: inspected.image.mimeType,
+          data: inspected.image.data,
+        });
+      } else if (inspected.kind === "pdf" && inspected.pdf !== null) {
+        const { added, rejection } = addPdfAttachment(draftKey.value, inspected.pdf);
+        debugLog(
+          `composer pdf: +${added} pages=${inspected.pdf.pageCount} hasText=${inspected.pdf.hasText}${rejection === null ? "" : ` (${rejection})`}`,
+        );
+        if (rejection !== null) panelError.value = pdfRejectionMessage(rejection);
+      } else {
+        const { added, rejection } = addFileAttachment(draftKey.value, {
+          name: inspected.name,
+          path: inspected.path,
+          mimeType: inspected.mimeType,
+          byteLength: inspected.byteLength,
+          kind: inspected.kind === "text" ? "text" : "binary",
+          content: inspected.content,
+          truncated: inspected.truncated,
+          note: inspected.note,
+        });
+        debugLog(
+          `composer file: +${added} kind=${inspected.kind} mime=${inspected.mimeType}${rejection === null ? "" : ` (${rejection})`}`,
+        );
+        if (rejection !== null) panelError.value = fileRejectionMessage(rejection);
+      }
     } catch (cause) {
       panelError.value = commandErrorMessage(cause);
     } finally {
-      pdfReading.value -= 1;
+      fileReading.value -= 1;
     }
   }
+  attachCandidates(imageCandidates);
 }
 
-/** S3: the menu's PDF entry — the system picker, filtered to PDF files. */
-async function handlePickPdf(): Promise<void> {
+/** Opens the unfiltered system file picker so any file can be attached. */
+async function handlePickFiles(): Promise<void> {
   panelError.value = null;
   try {
-    await addPdfPaths(await pickPdfFiles());
+    await addAnyFilePaths(await pickAnyFiles());
   } catch (cause) {
     panelError.value = commandErrorMessage(cause);
   }
@@ -425,6 +436,11 @@ async function handlePickPdf(): Promise<void> {
 /** S3: the PDF chip's own undo — the document simply was not sent. */
 function handleRemovePdf(id: string): void {
   removePdfAttachment(draftKey.value, id);
+}
+
+/** Removes one general attached file from the current draft. */
+function handleRemoveFile(id: string): void {
+  removeFileAttachment(draftKey.value, id);
 }
 
 /** S2: adds or removes one tool request of this draft; nothing else happens. */
@@ -459,18 +475,45 @@ async function handlePasteImages(files: File[]): Promise<void> {
   attachCandidates(candidates);
 }
 
-/** S1: files dropped on the composer, read through the same path as the picker. */
-function handleDropFiles(paths: string[]): void {
-  // S3: a dropped PDF is extracted, a dropped image is read as an image; the
-  // extension only routes the path, the bytes are still checked by Rust.
-  const pdfPaths: string[] = [];
-  const imagePaths: string[] = [];
-  for (const path of paths) {
-    if (path.toLowerCase().endsWith(".pdf")) pdfPaths.push(path);
-    else imagePaths.push(path);
+/** Pasted non-image files from the clipboard (when no plain text was pasted). */
+async function handlePasteFiles(pastedFiles: File[]): Promise<void> {
+  for (const file of pastedFiles) {
+    fileReading.value += 1;
+    try {
+      const headSlice = await file.slice(0, 8192).arrayBuffer();
+      const headBytes = new Uint8Array(headSlice);
+      const isBinary = headBytes.includes(0);
+      let content: string | null = null;
+      let truncated = false;
+      if (!isBinary) {
+        const textSlice = file.slice(0, COMPOSER_FILE_MAX_CHARS);
+        content = await textSlice.text();
+        truncated = file.size > COMPOSER_FILE_MAX_CHARS;
+      }
+      const { rejection } = addFileAttachment(draftKey.value, {
+        name: file.name || "pasted-file",
+        path: null,
+        mimeType: file.type || (isBinary ? "application/octet-stream" : "text/plain"),
+        byteLength: file.size,
+        kind: isBinary ? "binary" : "text",
+        content,
+        truncated,
+        note: isBinary
+          ? "Pasted binary file (no disk path available; only metadata attached)"
+          : null,
+      });
+      if (rejection !== null) panelError.value = fileRejectionMessage(rejection);
+    } catch (cause) {
+      panelError.value = commandErrorMessage(cause);
+    } finally {
+      fileReading.value -= 1;
+    }
   }
-  if (pdfPaths.length > 0) void addPdfPaths(pdfPaths);
-  if (imagePaths.length > 0) void addImagePaths(imagePaths);
+}
+
+/** Files dropped on the composer, classified through the same unified path as the picker. */
+function handleDropFiles(paths: string[]): void {
+  void addAnyFilePaths(paths);
 }
 
 /** S1: the preview's own undo — the image simply was not sent. */
@@ -932,7 +975,8 @@ const canSend = computed(
     props.workspace !== null &&
     (prompt.value.trim() !== "" ||
       images.value.length > 0 ||
-      pdfs.value.length > 0) &&
+      pdfs.value.length > 0 ||
+      files.value.length > 0) &&
     !imageInputUnsupported.value &&
     !pdfUnreadable.value &&
     !agentWorking.value,
@@ -951,6 +995,7 @@ const submittingSamePrompt = computed(
     prompt.value.trim() === inFlightPrompt.value &&
     images.value.length === inFlightImages.value &&
     pdfs.value.length === inFlightPdfs.value &&
+    files.value.length === inFlightFiles.value &&
     intents.value.length === inFlightIntents.value,
 );
 
@@ -975,7 +1020,8 @@ const canQueue = computed(
     props.workspace !== null &&
     (prompt.value.trim() !== "" ||
       images.value.length > 0 ||
-      pdfs.value.length > 0) &&
+      pdfs.value.length > 0 ||
+      files.value.length > 0) &&
     !imageInputUnsupported.value &&
     !pdfUnreadable.value,
 );
@@ -1478,11 +1524,19 @@ async function handleSend() {
   const turn = {
     imageCount: attached.length,
     pdfs: pdfs.value,
+    files: files.value,
     intents: intents.value,
   };
   const wireText = composeTurnPrompt(prompt.value, turn);
   const display = composeTurnDisplay(prompt.value, turn);
-  if (text === "" && attached.length === 0 && pdfs.value.length === 0) return;
+  if (
+    text === "" &&
+    attached.length === 0 &&
+    pdfs.value.length === 0 &&
+    files.value.length === 0
+  ) {
+    return;
+  }
   if (imageInputUnsupported.value) {
     debugLog("chat send: images attached but the named model takes none");
     return;
@@ -1511,6 +1565,7 @@ async function handleSend() {
   inFlightPrompt.value = text;
   inFlightImages.value = attached.length;
   inFlightPdfs.value = turn.pdfs.length;
+  inFlightFiles.value = turn.files.length;
   inFlightIntents.value = turn.intents.length;
   panelError.value = null;
   try {
@@ -1542,6 +1597,7 @@ async function handleSend() {
     inFlightPrompt.value = null;
     inFlightImages.value = 0;
     inFlightPdfs.value = 0;
+    inFlightFiles.value = 0;
     inFlightIntents.value = 0;
   }
 }
@@ -1579,6 +1635,7 @@ function handleQueue() {
   const turn = {
     imageCount: attached.length,
     pdfs: pdfs.value,
+    files: files.value,
     intents: intents.value,
   };
   const wireText = composeTurnPrompt(prompt.value, turn);
@@ -1592,7 +1649,10 @@ function handleQueue() {
   }
   if (
     current === null ||
-    (text === "" && attached.length === 0 && pdfs.value.length === 0) ||
+    (text === "" &&
+      attached.length === 0 &&
+      pdfs.value.length === 0 &&
+      files.value.length === 0) ||
     !queueMessages.value ||
     imageInputUnsupported.value ||
     pdfUnreadable.value
@@ -1928,9 +1988,11 @@ onUnmounted(() => {
             :images="images"
             :image-input-unsupported="imageInputUnsupported"
             :pdfs="pdfs"
+            :files="files"
             :intents="intents"
             :pdf-unreadable="pdfUnreadable"
             :pdf-reading="pdfReading > 0"
+            :file-reading="fileReading > 0"
             :web-search-enabled="webSearchEnabled"
             :tool-endpoint-ready="toolEndpointReady"
             :browser-enabled="browserToolEnabled"
@@ -1938,12 +2000,13 @@ onUnmounted(() => {
             @send="handleSend"
             @queue="handleQueue"
             @stop="handleStop"
-            @pick-images="handlePickImages"
+            @pick-files="handlePickFiles"
             @remove-image="handleRemoveImage"
             @paste-images="handlePasteImages"
+            @paste-files="handlePasteFiles"
             @drop-files="handleDropFiles"
-            @pick-pdf="handlePickPdf"
             @remove-pdf="handleRemovePdf"
+            @remove-file="handleRemoveFile"
             @toggle-intent="handleToggleIntent"
           />
         </div>
@@ -2191,9 +2254,11 @@ onUnmounted(() => {
           :images="images"
           :image-input-unsupported="imageInputUnsupported"
           :pdfs="pdfs"
+          :files="files"
           :intents="intents"
           :pdf-unreadable="pdfUnreadable"
           :pdf-reading="pdfReading > 0"
+          :file-reading="fileReading > 0"
           :web-search-enabled="webSearchEnabled"
           :tool-endpoint-ready="toolEndpointReady"
           :browser-enabled="browserToolEnabled"
@@ -2201,12 +2266,13 @@ onUnmounted(() => {
           @send="handleSend"
           @queue="handleQueue"
           @stop="handleStop"
-          @pick-images="handlePickImages"
+          @pick-files="handlePickFiles"
           @remove-image="handleRemoveImage"
           @paste-images="handlePasteImages"
+          @paste-files="handlePasteFiles"
           @drop-files="handleDropFiles"
-          @pick-pdf="handlePickPdf"
           @remove-pdf="handleRemovePdf"
+          @remove-file="handleRemoveFile"
           @toggle-intent="handleToggleIntent"
         />
         <p class="mt-2 text-center text-xs text-muted-foreground">

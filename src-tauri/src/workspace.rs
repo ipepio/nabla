@@ -17,12 +17,18 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Longest text file the preview decodes. Larger files are reported as
-/// `too_large` without content: the drawer shows a tree, not a log viewer.
-pub const TEXT_PREVIEW_LIMIT: u64 = 256 * 1024;
+use crate::file_input;
+use crate::pdf_input;
 
-/// Largest image the frontend is handed for rendering.
-pub const IMAGE_LIMIT: u64 = 8 * 1024 * 1024;
+/// Maximum leading text bytes decoded for a preview. Larger text files still
+/// preview their leading slice with `truncated: true`.
+pub const TEXT_PREVIEW_LIMIT: u64 = 512 * 1024;
+
+/// Largest image the frontend is handed for rendering (16 MiB).
+pub const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Largest PDF, audio or video file handed to the preview pane (50 MiB).
+pub const MEDIA_LIMIT: u64 = 50 * 1024 * 1024;
 
 /// How many leading bytes are sniffed for a NUL byte to call a file binary.
 pub const BINARY_SNIFF_LEN: usize = 8 * 1024;
@@ -54,28 +60,32 @@ pub struct FsEntry {
     pub size_bytes: u64,
 }
 
-/// Which of the four previews the drawer paints: a decoded text, an image the
-/// frontend loads through `fs_read_image_bytes`, a binary it cannot show, or a
-/// file too large to preview.
+/// Which preview renderer the drawer paints for a workspace file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
     Text,
     Image,
+    Pdf,
+    Audio,
+    Video,
+    Document,
+    Archive,
+    Database,
     Binary,
     TooLarge,
 }
 
-/// Answer of `fs_read_preview`. `content` is only set for `text`.
+/// Answer of `fs_read_preview`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsPreview {
     pub kind: PreviewKind,
     pub size_bytes: u64,
-    /// Image mime, read from the extension. `None` for everything else: the
-    /// text preview is decoded here and needs no type to render.
     pub mime: Option<String>,
     pub content: Option<String>,
+    /// `true` when `content` is a leading slice or capped summary of a larger file.
+    pub truncated: bool,
 }
 
 /// One file as `git status` reports it.
@@ -301,18 +311,121 @@ fn push_entry(
 pub fn image_mime(name: &str) -> Option<&'static str> {
     let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
-        "png" => Some("image/png"),
+        "png" | "apng" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
         "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "avif" => Some("image/avif"),
         _ => None,
     }
 }
 
+/// Mime of audio extensions the webview can play natively.
+pub fn audio_mime(name: &str) -> Option<&'static str> {
+    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "flac" => Some("audio/flac"),
+        "opus" => Some("audio/opus"),
+        "weba" => Some("audio/webm"),
+        _ => None,
+    }
+}
+
+/// Mime of video extensions the webview can play natively.
+pub fn video_mime(name: &str) -> Option<&'static str> {
+    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "ogv" => Some("video/ogg"),
+        _ => None,
+    }
+}
+
+fn is_pdf_path(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn is_archive_extension(ext: &str) -> bool {
+    matches!(ext, "zip" | "jar" | "whl" | "epub" | "apk" | "tar" | "tgz")
+}
+
+fn is_tar_gz_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
+/// Read-only inspection of a SQLite database: tables, columns and row counts.
+fn inspect_sqlite_preview(file: &Path) -> Option<String> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let conn = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, type FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+             ORDER BY type, name LIMIT 50",
+        )
+        .ok()?;
+    let objects: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .ok()?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut tables_json = Vec::with_capacity(objects.len());
+    for (name, obj_type) in objects {
+        let escaped = name.replace('"', "\"\"");
+        let row_count: Option<i64> = conn
+            .query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |row| {
+                row.get(0)
+            })
+            .ok();
+        let mut columns = Vec::new();
+        if let Ok(mut col_stmt) = conn.prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+            && let Ok(rows) = col_stmt.query_map([], |row| {
+                let col_name: String = row.get(1)?;
+                let col_type: String = row.get(2)?;
+                let pk: i64 = row.get(5)?;
+                Ok(serde_json::json!({
+                    "name": col_name,
+                    "type": col_type,
+                    "pk": pk > 0,
+                }))
+            })
+        {
+            columns.extend(rows.filter_map(Result::ok));
+        }
+        tables_json.push(serde_json::json!({
+            "name": name,
+            "kind": obj_type,
+            "rowCount": row_count,
+            "columns": columns,
+        }));
+    }
+    serde_json::to_string(&serde_json::json!({ "tables": tables_json })).ok()
+}
+
 /// Decides how the drawer previews one file, reading at most the bytes it needs:
-/// the 8 KiB sniff for the binary check, and the whole file only when it is text
-/// small enough to decode.
+/// images, PDFs, audio, video, office documents, archives, SQLite databases,
+/// bounded text (with truncation instead of blank refusal), and binary metadata
+/// with a compact hex header dump.
 pub fn preview(workspace: &str, rel_path: &str) -> Result<FsPreview, String> {
     let file = resolve(workspace, rel_path)?;
     if file.is_dir() {
@@ -324,22 +437,67 @@ pub fn preview(workspace: &str, rel_path: &str) -> Result<FsPreview, String> {
     let size_bytes = std::fs::metadata(&file)
         .map_err(|err| format!("cannot read {}: {err}", label(rel_path)))?
         .len();
-    let mime = image_mime(rel_path);
-    if let Some(mime) = mime {
-        // An image too big to hand over is still an image: the frontend needs
-        // the mime to say what it could not show.
-        let kind = if size_bytes > IMAGE_LIMIT {
+
+    // 1. Images (SVG also carries its XML text so the drawer can toggle Preview/Source).
+    if let Some(mime) = image_mime(rel_path) {
+        if size_bytes > IMAGE_LIMIT {
+            return Ok(FsPreview {
+                kind: PreviewKind::TooLarge,
+                size_bytes,
+                mime: Some(mime.to_string()),
+                content: None,
+                truncated: false,
+            });
+        }
+        let svg_source = if mime == "image/svg+xml" {
+            std::fs::File::open(&file).ok().and_then(|handle| {
+                let mut buf = Vec::new();
+                handle.take(TEXT_PREVIEW_LIMIT).read_to_end(&mut buf).ok()?;
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            })
+        } else {
+            None
+        };
+        return Ok(FsPreview {
+            kind: PreviewKind::Image,
+            size_bytes,
+            mime: Some(mime.to_string()),
+            content: svg_source,
+            truncated: mime == "image/svg+xml" && size_bytes > TEXT_PREVIEW_LIMIT,
+        });
+    }
+
+    // 2. Audio & Video (streamed through `fs_read_preview_bytes`).
+    if let Some(mime) = audio_mime(rel_path) {
+        let kind = if size_bytes > MEDIA_LIMIT {
             PreviewKind::TooLarge
         } else {
-            PreviewKind::Image
+            PreviewKind::Audio
         };
         return Ok(FsPreview {
             kind,
             size_bytes,
             mime: Some(mime.to_string()),
             content: None,
+            truncated: false,
         });
     }
+    if let Some(mime) = video_mime(rel_path) {
+        let kind = if size_bytes > MEDIA_LIMIT {
+            PreviewKind::TooLarge
+        } else {
+            PreviewKind::Video
+        };
+        return Ok(FsPreview {
+            kind,
+            size_bytes,
+            mime: Some(mime.to_string()),
+            content: None,
+            truncated: false,
+        });
+    }
+
+    // Read leading bytes once for magic-byte sniffing and text/binary classification.
     let mut handle = std::fs::File::open(&file)
         .map_err(|err| format!("cannot read {}: {err}", label(rel_path)))?;
     let mut head = Vec::new();
@@ -348,34 +506,135 @@ pub fn preview(workspace: &str, rel_path: &str) -> Result<FsPreview, String> {
         .take(BINARY_SNIFF_LEN as u64)
         .read_to_end(&mut head)
         .map_err(|err| format!("cannot read {}: {err}", label(rel_path)))?;
+
+    // 3. PDF: native iframe via `fs_read_preview_bytes`, plus optional extracted text.
+    if is_pdf_path(rel_path) || pdf_input::is_pdf(&head) {
+        if size_bytes > MEDIA_LIMIT {
+            return Ok(FsPreview {
+                kind: PreviewKind::TooLarge,
+                size_bytes,
+                mime: Some("application/pdf".to_string()),
+                content: None,
+                truncated: false,
+            });
+        }
+        let extracted = pdf_input::read_pdf_attachment(&file).ok().and_then(|pdf| {
+            if !pdf.has_text {
+                return None;
+            }
+            let joined = pdf
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(idx, page)| format!("--- Page {} ---\n{page}", idx + 1))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut text = joined;
+            if text.len() > TEXT_PREVIEW_LIMIT as usize {
+                let mut cut = TEXT_PREVIEW_LIMIT as usize;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
+            Some(text)
+        });
+        return Ok(FsPreview {
+            kind: PreviewKind::Pdf,
+            size_bytes,
+            mime: Some("application/pdf".to_string()),
+            content: extracted,
+            truncated: false,
+        });
+    }
+
+    // 4. SQLite databases (read-only schema + table row counts).
+    if head.starts_with(b"SQLite format 3\0")
+        && let Some(summary) = inspect_sqlite_preview(&file)
+    {
+        return Ok(FsPreview {
+            kind: PreviewKind::Database,
+            size_bytes,
+            mime: Some("application/vnd.sqlite3".to_string()),
+            content: Some(summary),
+            truncated: false,
+        });
+    }
+
+    // 5. Office & RTF documents: extract readable Markdown/text.
+    let ext = file_input::extension_lower(&file).unwrap_or_default();
+    if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "odt" | "rtf")
+        && size_bytes <= file_input::MAX_OFFICE_EXTRACT_BYTES
+        && let Some((text, truncated)) =
+            file_input::extract_office_text(&file, &ext, TEXT_PREVIEW_LIMIT as usize)
+    {
+        return Ok(FsPreview {
+            kind: PreviewKind::Document,
+            size_bytes,
+            mime: Some(file_input::detect_mime(&file, &head).to_string()),
+            content: Some(text),
+            truncated,
+        });
+    }
+
+    // 6. Archives (ZIP central directory in pure Rust, or TAR listing).
+    if is_tar_gz_name(rel_path) || ext == "tar" {
+        if let Some(entries) = file_input::list_tar_entries(&file, 500) {
+            let truncated = entries.len() >= 500;
+            if let Ok(json) = serde_json::to_string(&serde_json::json!({ "entries": entries })) {
+                return Ok(FsPreview {
+                    kind: PreviewKind::Archive,
+                    size_bytes,
+                    mime: Some(file_input::detect_mime(&file, &head).to_string()),
+                    content: Some(json),
+                    truncated,
+                });
+            }
+        }
+    } else if (head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || is_archive_extension(&ext))
+        && let Some(entries) = file_input::list_zip_entries(&file, 500)
+    {
+        let truncated = entries.len() >= 500;
+        if let Ok(json) = serde_json::to_string(&serde_json::json!({ "entries": entries })) {
+            return Ok(FsPreview {
+                kind: PreviewKind::Archive,
+                size_bytes,
+                mime: Some(file_input::detect_mime(&file, &head).to_string()),
+                content: Some(json),
+                truncated,
+            });
+        }
+    }
+
+    // 7. Remaining binary files: report detected MIME + compact hex/ASCII header.
     if head.contains(&0) {
+        let detected = file_input::detect_mime(&file, &head).to_string();
+        let hex = file_input::format_hex_dump(&head, 512);
         return Ok(FsPreview {
             kind: PreviewKind::Binary,
             size_bytes,
-            mime: None,
-            content: None,
+            mime: Some(detected),
+            content: if hex.is_empty() { None } else { Some(hex) },
+            truncated: size_bytes > 512,
         });
     }
-    if size_bytes > TEXT_PREVIEW_LIMIT {
-        return Ok(FsPreview {
-            kind: PreviewKind::TooLarge,
-            size_bytes,
-            mime: None,
-            content: None,
-        });
-    }
+
+    // 8. Text & code files: read up to `TEXT_PREVIEW_LIMIT` bytes instead of
+    //    refusing larger files outright.
     let mut bytes = head;
-    handle
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("cannot read {}: {err}", label(rel_path)))?;
-    // The file may have grown between the metadata call and the read.
+    let remaining = (TEXT_PREVIEW_LIMIT as usize).saturating_sub(bytes.len());
+    if remaining > 0 {
+        handle
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("cannot read {}: {err}", label(rel_path)))?;
+    }
+    let truncated =
+        bytes.len() as u64 > TEXT_PREVIEW_LIMIT || size_bytes > TEXT_PREVIEW_LIMIT;
     if bytes.len() as u64 > TEXT_PREVIEW_LIMIT {
-        return Ok(FsPreview {
-            kind: PreviewKind::TooLarge,
-            size_bytes: bytes.len() as u64,
-            mime: None,
-            content: None,
-        });
+        bytes.truncate(TEXT_PREVIEW_LIMIT as usize);
     }
     Ok(FsPreview {
         kind: PreviewKind::Text,
@@ -383,6 +642,7 @@ pub fn preview(workspace: &str, rel_path: &str) -> Result<FsPreview, String> {
         mime: None,
         // Lossy on purpose: one invalid byte must never fail a preview.
         content: Some(String::from_utf8_lossy(&bytes).into_owned()),
+        truncated,
     })
 }
 
@@ -412,6 +672,55 @@ pub fn image_bytes(workspace: &str, rel_path: &str) -> Result<Vec<u8>, String> {
         return Err(format!(
             "{name} ({mime}) grew over the {} MiB preview limit",
             IMAGE_LIMIT / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Raw bytes for any binary media preview (image, PDF, audio, video).
+/// Enforces workspace containment and the per-kind byte ceiling before reading.
+pub fn preview_bytes(workspace: &str, rel_path: &str) -> Result<Vec<u8>, String> {
+    let name = label(rel_path);
+    let file = resolve(workspace, rel_path)?;
+    if file.is_dir() {
+        return Err(format!("not a file (it is a directory): {name}"));
+    }
+    let (mime, limit) = if let Some(mime) = image_mime(rel_path) {
+        (mime, IMAGE_LIMIT)
+    } else if let Some(mime) = audio_mime(rel_path) {
+        (mime, MEDIA_LIMIT)
+    } else if let Some(mime) = video_mime(rel_path) {
+        (mime, MEDIA_LIMIT)
+    } else if is_pdf_path(rel_path) {
+        ("application/pdf", MEDIA_LIMIT)
+    } else {
+        // Also allow magic-detected PDFs even without a `.pdf` extension.
+        let mut head = [0u8; 8];
+        let mut handle = std::fs::File::open(&file)
+            .map_err(|err| format!("cannot read {name}: {err}"))?;
+        let n = handle
+            .read(&mut head)
+            .map_err(|err| format!("cannot read {name}: {err}"))?;
+        if pdf_input::is_pdf(&head[..n]) {
+            ("application/pdf", MEDIA_LIMIT)
+        } else {
+            return Err(format!("not a previewable media file: {name}"));
+        }
+    };
+    let size_bytes = std::fs::metadata(&file)
+        .map_err(|err| format!("cannot read {name}: {err}"))?
+        .len();
+    if size_bytes > limit {
+        return Err(format!(
+            "{name} ({mime}) is over the {} MiB preview limit",
+            limit / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(&file).map_err(|err| format!("cannot read {name}: {err}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{name} ({mime}) grew over the {} MiB preview limit",
+            limit / (1024 * 1024)
         ));
     }
     Ok(bytes)
@@ -595,6 +904,12 @@ pub fn untracked_diff(path: &str, preview: &FsPreview) -> String {
         _ => {
             let what = match preview.kind {
                 PreviewKind::Image => "image",
+                PreviewKind::Pdf => "PDF document",
+                PreviewKind::Audio => "audio file",
+                PreviewKind::Video => "video file",
+                PreviewKind::Document => "document",
+                PreviewKind::Archive => "archive",
+                PreviewKind::Database => "SQLite database",
                 PreviewKind::Binary => "binary file",
                 _ => "file too large to display",
             };
@@ -901,19 +1216,82 @@ mod tests {
         let binary = preview(&tree.ws_str(), "nul.bin").expect("binary");
         assert_eq!(binary.kind, PreviewKind::Binary);
         assert_eq!(binary.size_bytes, 7);
-        assert_eq!(binary.content, None);
+        assert_eq!(binary.mime.as_deref(), Some("application/octet-stream"));
+        assert!(
+            binary.content.as_deref().unwrap_or("").contains("61 62 63 00"),
+            "binary preview includes hex header dump"
+        );
     }
 
     #[test]
-    fn preview_reports_a_text_file_over_the_limit_without_content() {
+    fn preview_truncates_a_text_file_over_the_limit_instead_of_blanking_it() {
         let tree = TempTree::new("preview_too_large");
         let body = vec![b'a'; TEXT_PREVIEW_LIMIT as usize + 1];
         tree.file("big.txt", &body);
 
-        let preview = preview(&tree.ws_str(), "big.txt").expect("too large");
-        assert_eq!(preview.kind, PreviewKind::TooLarge);
+        let preview = preview(&tree.ws_str(), "big.txt").expect("truncated text");
+        assert_eq!(preview.kind, PreviewKind::Text);
+        assert!(preview.truncated);
         assert_eq!(preview.size_bytes, TEXT_PREVIEW_LIMIT + 1);
-        assert_eq!(preview.content, None);
+        assert_eq!(
+            preview.content.as_ref().map(|c| c.len()),
+            Some(TEXT_PREVIEW_LIMIT as usize)
+        );
+    }
+
+    #[test]
+    fn preview_supports_pdf_media_office_archives_and_sqlite() {
+        let tree = TempTree::new("preview_rich");
+        tree.file("clip.mp3", b"ID3\x03\x00\x00\x00");
+        tree.file("demo.mp4", b"\x00\x00\x00\x18ftypmp42");
+        tree.file("doc.pdf", b"%PDF-1.4\n%%EOF\n");
+        let docx_bytes = crate::docx_export::markdown_to_docx_bytes("# Title\n\nBody text.\n");
+        tree.file("memo.docx", &docx_bytes);
+        tree.file("bundle.zip", &docx_bytes);
+        tree.file("icon.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
+
+        let audio = preview(&tree.ws_str(), "clip.mp3").expect("audio");
+        assert_eq!(audio.kind, PreviewKind::Audio);
+        assert_eq!(audio.mime.as_deref(), Some("audio/mpeg"));
+
+        let video = preview(&tree.ws_str(), "demo.mp4").expect("video");
+        assert_eq!(video.kind, PreviewKind::Video);
+        assert_eq!(video.mime.as_deref(), Some("video/mp4"));
+
+        let pdf = preview(&tree.ws_str(), "doc.pdf").expect("pdf");
+        assert_eq!(pdf.kind, PreviewKind::Pdf);
+        assert_eq!(pdf.mime.as_deref(), Some("application/pdf"));
+        assert_eq!(
+            preview_bytes(&tree.ws_str(), "doc.pdf").expect("pdf bytes"),
+            b"%PDF-1.4\n%%EOF\n"
+        );
+
+        let docx = preview(&tree.ws_str(), "memo.docx").expect("docx");
+        assert_eq!(docx.kind, PreviewKind::Document);
+        assert!(docx.content.as_deref().unwrap_or("").contains("Body text."));
+
+        let zip = preview(&tree.ws_str(), "bundle.zip").expect("zip");
+        assert_eq!(zip.kind, PreviewKind::Archive);
+        assert!(zip.content.as_deref().unwrap_or("").contains("word/document.xml"));
+
+        let svg = preview(&tree.ws_str(), "icon.svg").expect("svg");
+        assert_eq!(svg.kind, PreviewKind::Image);
+        assert!(svg.content.as_deref().unwrap_or("").contains("<svg"));
+
+        // Real SQLite database created in temp workspace.
+        let db_path = tree.ws().join("sample.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", [])
+            .expect("create table");
+        conn.execute("INSERT INTO items (name) VALUES ('alpha'), ('beta')", [])
+            .expect("insert rows");
+        drop(conn);
+
+        let db = preview(&tree.ws_str(), "sample.sqlite").expect("sqlite preview");
+        assert_eq!(db.kind, PreviewKind::Database);
+        let summary = db.content.expect("db json");
+        assert!(summary.contains("\"name\":\"items\""), "{summary}");
+        assert!(summary.contains("\"rowCount\":2"), "{summary}");
     }
 
     #[test]

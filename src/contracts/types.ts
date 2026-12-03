@@ -532,6 +532,26 @@ export interface PdfAttachment {
   byteLength: number;
 }
 
+/** How Rust classified one universal composer file attachment. Mirrors `FileAttachmentKind` in `src-tauri/src/file_input.rs`. */
+export type FileAttachmentKind = "image" | "pdf" | "text" | "binary";
+
+/**
+ * One file inspected by Rust for the composer (`read_file_attachment`).
+ * Mirrors `FileAttachment` in `src-tauri/src/file_input.rs` field for field.
+ */
+export interface FileAttachment {
+  kind: FileAttachmentKind;
+  name: string;
+  path: string;
+  mimeType: string;
+  byteLength: number;
+  content: string | null;
+  truncated: boolean;
+  note: string | null;
+  image: ImageAttachment | null;
+  pdf: PdfAttachment | null;
+}
+
 // ── pi CLI bridge (S1-S4 of `odd/tasks/pi-cli-bridge.md`) ────────────────────
 
 /**
@@ -778,21 +798,30 @@ export interface FsEntry {
  *
  * Mirrors `FsPreview` in `src-tauri/src/fs.rs`.
  */
-export type FsPreviewKind = "text" | "image" | "binary" | "too_large";
+export type FsPreviewKind =
+  | "text"
+  | "image"
+  | "pdf"
+  | "audio"
+  | "video"
+  | "document"
+  | "archive"
+  | "database"
+  | "binary"
+  | "too_large";
 
 /**
- * What `fs_read_preview` answers (S3 of `tool-drawer-and-mcp.md`): the kind, the
- * size of the file and, for `text` only, its content. `mime` is the image type
- * when Rust recognized one and `null` for everything else. There is no bytes
- * field on purpose: an image is fetched by `fsReadImageBytes`, which answers the
- * raw binary body instead of a base64 string.
+ * What `fs_read_preview` answers: the kind, size, optional mime, optional
+ * content (decoded text, extracted document, archive/database JSON summary,
+ * SVG source, PDF text, or binary hex header), and whether `content` was
+ * truncated. Mirrors `FsPreview` in `src-tauri/src/workspace.rs`.
  */
 export interface FsPreview {
   kind: FsPreviewKind;
   sizeBytes: number;
   mime: string | null;
-  /** UTF-8 text for `kind: "text"`; `null` for every other kind. */
   content: string | null;
+  truncated: boolean;
 }
 
 // ── workspace changes (F1 of `odd/tasks/tool-drawer-and-mcp.md`) ────────────

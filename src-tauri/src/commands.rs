@@ -12,6 +12,7 @@ use tauri::State;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::cli::{self, CliSessions, CliSink, PiAuthStatus, PiCliResult};
+use crate::file_input::{self, FileAttachment};
 use crate::image_input::{self, ImageAttachment, PromptImage};
 use crate::mcp::{self, McpAddDraft, McpScope, McpServerSummary};
 use crate::mcp_server::{REGISTRATION_WAIT, RegistrationGate, RegistrationOutcome};
@@ -1148,6 +1149,14 @@ pub fn read_image_attachment(path: String) -> Result<ImageAttachment, String> {
 #[tauri::command]
 pub fn read_pdf_attachment(path: String) -> Result<PdfAttachment, String> {
     crate::pdf_input::read_pdf_attachment(Path::new(&path)).map_err(display_err)
+}
+
+/// Reads and classifies any regular file the human picked or dropped for the
+/// composer: inline images, extracted PDFs, office/text files, or path-backed
+/// binary references.
+#[tauri::command]
+pub fn read_file_attachment(path: String) -> Result<FileAttachment, String> {
+    file_input::read_file_attachment(Path::new(&path)).map_err(display_err)
 }
 
 /// The files the image-capability preflight reads. Grouped so the helper that
@@ -3537,6 +3546,16 @@ pub fn fs_read_image_bytes(
     rel_path: String,
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = crate::workspace::image_bytes(&workspace, &rel_path)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Raw bytes for any binary media preview (image, PDF, audio, video).
+#[tauri::command]
+pub fn fs_read_preview_bytes(
+    workspace: String,
+    rel_path: String,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = crate::workspace::preview_bytes(&workspace, &rel_path)?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 

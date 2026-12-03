@@ -27,11 +27,20 @@
 // restores the tree to full height.
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
+  ArchiveIcon,
   ChevronRightIcon,
+  DatabaseIcon,
+  FileAudioIcon,
+  FileCodeIcon,
   FileIcon,
+  FileJsonIcon,
+  FileSpreadsheetIcon,
+  FileTextIcon,
+  FileVideoIcon,
   FolderIcon,
   FolderOpenIcon,
   FolderSearchIcon,
+  ImageIcon,
   LinkIcon,
 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -40,6 +49,7 @@ import type { FsEntry, WorkspaceInfo } from "@/contracts/types";
 import { t } from "@/lib/i18n";
 import { enabledTools, isToolEnabled } from "@/lib/preferences";
 import { openDocumentInDrawer } from "./dock";
+import { fileCategoryOf } from "./file-preview";
 import FilePreview from "./FilePreview.vue";
 import { formatBytes } from "./format";
 
@@ -76,8 +86,68 @@ const expandedPaths = ref<Set<string>>(new Set());
 const pendingPaths = ref<Set<string>>(new Set());
 const errorsByPath = ref<Record<string, string>>({});
 const selectedPath = ref<string | null>(null);
+const previewExpanded = ref(false);
+/** Percentage of the pane height given to the tree when split with a preview. */
+const treeRatio = ref(35);
+const splitContainer = ref<HTMLElement | null>(null);
+const draggingSplit = ref(false);
 
 let disposed = false;
+
+function iconForFile(name: string) {
+  switch (fileCategoryOf(name)) {
+    case "image":
+      return ImageIcon;
+    case "code":
+      return FileCodeIcon;
+    case "data":
+      return FileJsonIcon;
+    case "spreadsheet":
+      return FileSpreadsheetIcon;
+    case "audio":
+      return FileAudioIcon;
+    case "video":
+      return FileVideoIcon;
+    case "archive":
+      return ArchiveIcon;
+    case "database":
+      return DatabaseIcon;
+    case "markdown":
+    case "pdf":
+    case "document":
+      return FileTextIcon;
+    default:
+      return FileIcon;
+  }
+}
+
+function handleSplitPointerDown(event: PointerEvent): void {
+  if (event.button !== 0 || previewExpanded.value) return;
+  event.preventDefault();
+  draggingSplit.value = true;
+  const move = (e: PointerEvent) => {
+    const container = splitContainer.value;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const pct = ((e.clientY - rect.top) / rect.height) * 100;
+    treeRatio.value = Math.min(80, Math.max(15, Math.round(pct)));
+  };
+  const up = () => {
+    draggingSplit.value = false;
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    window.removeEventListener("pointercancel", up);
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+  window.addEventListener("pointercancel", up);
+}
+
+function closePreview(): void {
+  selectedPath.value = null;
+  previewExpanded.value = false;
+}
 
 function openInDocumentTool(entry: FsEntry): void {
   if (entry.kind === "dir") return;
@@ -240,117 +310,140 @@ onBeforeUnmount(() => {
           {{ t("tools.files.browse") }}
         </Button>
       </div>
-      <!-- Tree: the whole tab, or the top 40% while a preview is open. -->
-      <div
-        class="min-h-0 overflow-auto py-1"
-        :class="selectedPath === null ? 'flex-1' : 'flex-[2]'"
-      >
+      <!-- Tree + resizable preview split -->
+      <div ref="splitContainer" class="flex min-h-0 flex-1 flex-col">
         <div
-          v-for="row in rows"
-          :key="rowKey(row)"
-          class="min-w-0"
+          v-show="!previewExpanded || selectedPath === null"
+          class="min-h-0 overflow-auto py-1"
+          :class="selectedPath === null ? 'flex-1' : 'shrink-0'"
+          :style="selectedPath !== null ? { flexBasis: `${treeRatio}%` } : undefined"
         >
-          <button
-            v-if="row.kind === 'entry'"
-            type="button"
-            class="flex w-full min-w-0 items-center gap-1.5 rounded-sm py-1 pe-2 text-left text-xs outline-hidden hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-            :class="
-              row.entry.path === selectedPath
-                ? 'bg-muted text-foreground'
-                : 'text-sidebar-foreground'
-            "
-            :style="{ paddingLeft: rowPadding(row.depth) }"
-            :aria-expanded="
-              row.entry.kind === 'dir'
-                ? expandedPaths.has(row.entry.path)
-                : undefined
-            "
-            :title="row.entry.path"
-            @click="activate(row.entry)"
-            @dblclick="openInDocumentTool(row.entry)"
+          <div
+            v-for="row in rows"
+            :key="rowKey(row)"
+            class="min-w-0"
           >
-            <template v-if="row.entry.kind === 'dir'">
-              <ChevronRightIcon
-                class="size-3 shrink-0 text-muted-foreground transition-transform"
-                :class="expandedPaths.has(row.entry.path) ? 'rotate-90' : ''"
-                aria-hidden="true"
-              />
-              <component
-                :is="expandedPaths.has(row.entry.path) ? FolderOpenIcon : FolderIcon"
+            <button
+              v-if="row.kind === 'entry'"
+              type="button"
+              class="flex w-full min-w-0 items-center gap-1.5 rounded-sm py-1 pe-2 text-left text-xs outline-hidden hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+              :class="
+                row.entry.path === selectedPath
+                  ? 'bg-muted text-foreground'
+                  : 'text-sidebar-foreground'
+              "
+              :style="{ paddingLeft: rowPadding(row.depth) }"
+              :aria-expanded="
+                row.entry.kind === 'dir'
+                  ? expandedPaths.has(row.entry.path)
+                  : undefined
+              "
+              :title="row.entry.path"
+              @click="activate(row.entry)"
+              @dblclick="openInDocumentTool(row.entry)"
+            >
+              <template v-if="row.entry.kind === 'dir'">
+                <ChevronRightIcon
+                  class="size-3 shrink-0 text-muted-foreground transition-transform"
+                  :class="expandedPaths.has(row.entry.path) ? 'rotate-90' : ''"
+                  aria-hidden="true"
+                />
+                <component
+                  :is="expandedPaths.has(row.entry.path) ? FolderOpenIcon : FolderIcon"
+                  class="size-3.5 shrink-0 text-muted-foreground"
+                  aria-hidden="true"
+                />
+              </template>
+              <LinkIcon
+                v-else-if="row.entry.kind === 'symlink'"
                 class="size-3.5 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
-            </template>
-            <LinkIcon
-              v-else-if="row.entry.kind === 'symlink'"
-              class="size-3.5 shrink-0 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <FileIcon
+              <component
+                :is="iconForFile(row.entry.name)"
+                v-else
+                class="size-3.5 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <span class="min-w-0 flex-1 truncate">{{ row.entry.name }}</span>
+              <span
+                v-if="row.entry.kind !== 'dir'"
+                class="shrink-0 text-muted-foreground"
+              >{{ formatBytes(row.entry.sizeBytes) }}</span>
+            </button>
+
+            <p
+              v-else-if="row.kind === 'loading'"
+              class="py-1 pe-2 text-xs text-muted-foreground"
+              :style="{ paddingLeft: rowPadding(row.depth) }"
+            >
+              {{ t("common.loading") }}
+            </p>
+
+            <p
+              v-else-if="row.kind === 'empty'"
+              class="py-1 pe-2 text-xs text-muted-foreground"
+              :style="{ paddingLeft: rowPadding(row.depth) }"
+            >
+              {{ t("tools.files.emptyDir") }}
+            </p>
+
+            <!-- A folder that could not be read says why, in place, and offers one
+                 retry for that folder only. -->
+            <div
               v-else
-              class="size-3.5 shrink-0 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <span class="min-w-0 flex-1 truncate">{{ row.entry.name }}</span>
-            <span
-              v-if="row.entry.kind !== 'dir'"
-              class="shrink-0 text-muted-foreground"
-            >{{ formatBytes(row.entry.sizeBytes) }}</span>
-          </button>
+              class="flex flex-col items-start gap-1 py-1 pe-2"
+              :style="{ paddingLeft: rowPadding(row.depth) }"
+            >
+              <p class="text-xs text-destructive">
+                {{ t("tools.files.loadError", { message: row.message }) }}
+              </p>
+              <Button variant="outline" size="xs" @click="loadDir(row.path)">
+                {{ t("tools.files.retry") }}
+              </Button>
+            </div>
+          </div>
 
           <p
-            v-else-if="row.kind === 'loading'"
-            class="py-1 pe-2 text-xs text-muted-foreground"
-            :style="{ paddingLeft: rowPadding(row.depth) }"
+            v-if="rows.length === 0 && rootPending"
+            class="p-3 text-xs text-muted-foreground"
           >
             {{ t("common.loading") }}
           </p>
-
           <p
-            v-else-if="row.kind === 'empty'"
-            class="py-1 pe-2 text-xs text-muted-foreground"
-            :style="{ paddingLeft: rowPadding(row.depth) }"
+            v-else-if="rows.length === 0"
+            class="p-3 text-xs text-muted-foreground"
           >
             {{ t("tools.files.emptyDir") }}
           </p>
-
-          <!-- A folder that could not be read says why, in place, and offers one
-               retry for that folder only. -->
-          <div
-            v-else
-            class="flex flex-col items-start gap-1 py-1 pe-2"
-            :style="{ paddingLeft: rowPadding(row.depth) }"
-          >
-            <p class="text-xs text-destructive">
-              {{ t("tools.files.loadError", { message: row.message }) }}
-            </p>
-            <Button variant="outline" size="xs" @click="loadDir(row.path)">
-              {{ t("tools.files.retry") }}
-            </Button>
-          </div>
         </div>
 
-        <p
-          v-if="rows.length === 0 && rootPending"
-          class="p-3 text-xs text-muted-foreground"
+        <!-- Draggable split handle between tree and preview -->
+        <div
+          v-if="selectedPath !== null && !previewExpanded"
+          role="separator"
+          aria-orientation="horizontal"
+          :aria-label="t('tools.preview.resize')"
+          class="group relative h-1.5 shrink-0 cursor-row-resize select-none border-t border-border/60 bg-muted/20 transition-colors hover:bg-primary/20"
+          :class="draggingSplit ? 'bg-primary/30' : ''"
+          @pointerdown="handleSplitPointerDown"
         >
-          {{ t("common.loading") }}
-        </p>
-        <p
-          v-else-if="rows.length === 0"
-          class="p-3 text-xs text-muted-foreground"
-        >
-          {{ t("tools.files.emptyDir") }}
-        </p>
-      </div>
+          <span
+            class="mx-auto mt-0.5 block h-0.5 w-8 rounded-full bg-border group-hover:bg-primary/60"
+            aria-hidden="true"
+          />
+        </div>
 
-      <!-- Preview, in the same tab, at ~60% of the height. -->
-      <div v-if="selectedPath !== null" class="flex min-h-0 flex-[3] flex-col">
-        <FilePreview
-          :root-path="rootPath"
-          :rel-path="selectedPath"
-          @close="selectedPath = null"
-        />
+        <!-- Preview pane -->
+        <div v-if="selectedPath !== null" class="flex min-h-0 flex-1 flex-col">
+          <FilePreview
+            :root-path="rootPath"
+            :rel-path="selectedPath"
+            :expanded="previewExpanded"
+            @close="closePreview"
+            @toggle-expand="previewExpanded = !previewExpanded"
+          />
+        </div>
       </div>
     </template>
   </div>

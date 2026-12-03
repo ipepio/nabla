@@ -27,6 +27,15 @@ import {
   type ImageRejection,
 } from "../components/chat/composer-images";
 import {
+  DEFAULT_FILE_LIMITS,
+  addComposerFile,
+  removeComposerFile,
+  type ComposerFile,
+  type FileCandidate,
+  type FileLimits,
+  type FileRejection,
+} from "../components/chat/composer-files";
+import {
   DEFAULT_PDF_LIMITS,
   addComposerPdf,
   removeComposerPdf,
@@ -40,12 +49,14 @@ import type { PdfAttachment, PromptImage } from "../contracts/types";
 /** One shared list per draft key; absent means "nothing attached yet". */
 const pending = reactive(new Map<string, ComposerImage[]>());
 const pendingPdfs = reactive(new Map<string, ComposerPdf[]>());
+const pendingFiles = reactive(new Map<string, ComposerFile[]>());
 /** The tool requests chosen for one draft, in canonical order. */
 const pendingIntents = reactive(new Map<string, ComposerToolIntent[]>());
 
 /** Stable empty answers: the composer mounts with nothing attached very often. */
 const NONE: readonly ComposerImage[] = Object.freeze([]);
 const NO_PDFS: readonly ComposerPdf[] = Object.freeze([]);
+const NO_FILES: readonly ComposerFile[] = Object.freeze([]);
 const NO_INTENTS: readonly ComposerToolIntent[] = Object.freeze([]);
 
 /** The images of one draft, oldest first. A missing key has none. */
@@ -58,6 +69,12 @@ export function attachmentsFor(key: string | null): readonly ComposerImage[] {
 export function pdfsFor(key: string | null): readonly ComposerPdf[] {
   if (key === null) return NO_PDFS;
   return pendingPdfs.get(key) ?? NO_PDFS;
+}
+
+/** The general files of one draft, in attachment order. A missing key has none. */
+export function filesFor(key: string | null): readonly ComposerFile[] {
+  if (key === null) return NO_FILES;
+  return pendingFiles.get(key) ?? NO_FILES;
 }
 
 /** The tool requests of one draft, in canonical order. */
@@ -131,6 +148,30 @@ export function removePdfAttachment(key: string | null, id: string): void {
   else pendingPdfs.set(key, next);
 }
 
+/** Applies one general file candidate to a draft. */
+export function addFileAttachment(
+  key: string | null,
+  candidate: FileCandidate,
+  limits: FileLimits = DEFAULT_FILE_LIMITS,
+): { added: number; rejection: FileRejection | null } {
+  if (key === null) return { added: 0, rejection: null };
+  const list = pendingFiles.get(key) ?? [];
+  const result = addComposerFile(list, candidate, limits);
+  if (result.rejection !== null) return { added: 0, rejection: result.rejection };
+  pendingFiles.set(key, result.files);
+  return { added: 1, rejection: null };
+}
+
+/** Drops one general file of a draft; an unknown key or id is a no-op. */
+export function removeFileAttachment(key: string | null, id: string): void {
+  if (key === null) return;
+  const list = pendingFiles.get(key);
+  if (list === undefined) return;
+  const next = removeComposerFile(list, id);
+  if (next.length === 0) pendingFiles.delete(key);
+  else pendingFiles.set(key, next);
+}
+
 /**
  * Adds or removes one tool request of a draft. This writes nothing else: no
  * setting changes, no tool runs, and the request is only text the next turn
@@ -148,6 +189,7 @@ export function clearAttachments(key: string | null): void {
   if (key === null) return;
   pending.delete(key);
   pendingPdfs.delete(key);
+  pendingFiles.delete(key);
   pendingIntents.delete(key);
 }
 
@@ -163,6 +205,7 @@ export function moveAttachments(from: string | null, to: string | null): void {
   if (from === null || to === null || from === to) return;
   moveMap(pending, from, to);
   moveMap(pendingPdfs, from, to);
+  moveMap(pendingFiles, from, to);
   moveMap(pendingIntents, from, to);
 }
 
