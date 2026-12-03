@@ -12,11 +12,11 @@
 // running and keeps accumulating events off screen.
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
-  LoaderCircleIcon,
   PanelRightOpenIcon,
   XIcon,
 } from "@lucide/vue";
 import ChatEmptyState from "@/components/chat/ChatEmptyState.vue";
+import LiveActivityBar from "@/components/chat/LiveActivityBar.vue";
 import ThemeToggle from "@/components/chat/ThemeToggle.vue";
 import UsagePopover from "@/components/chat/UsagePopover.vue";
 import ChatHeader from "@/components/chat/ChatHeader.vue";
@@ -141,6 +141,7 @@ import {
   applyPreferences,
   isToolEnabled,
   queueMessages,
+  setShowToolDetails,
   showReasoning,
   showToolDetails,
   webSearchEnabled,
@@ -902,27 +903,54 @@ const agentWorking = computed(
   () => sending.value || starting.value || (buffer.value?.busy ?? false),
 );
 
+const currentTurnTools = computed<ToolEntry[]>(() => {
+  const turnId = buffer.value?.turnId ?? null;
+  if (turnId === null) return tools.value;
+  return tools.value.filter((entry) => entry.turnId === turnId);
+});
+
+const runningTurnTools = computed<ToolEntry[]>(() =>
+  currentTurnTools.value.filter((entry) => entry.state === "running"),
+);
+
+const lastCompletedTurnTool = computed<ToolEntry | null>(() => {
+  for (let i = currentTurnTools.value.length - 1; i >= 0; i -= 1) {
+    const entry = currentTurnTools.value[i];
+    if (entry && entry.state !== "running") return entry;
+  }
+  return null;
+});
+
+const activeSubagentList = computed(() =>
+  subagentChildrenOf(currentSession.value?.sessionId ?? null)
+    .filter((c) => isSubagentActive(c.status))
+    .map((c) => ({
+      name: c.name,
+      agent: c.agent,
+      status: c.status,
+    })),
+);
+
+function handleToggleLiveDetails(): void {
+  void setShowToolDetails(!showToolDetails.value);
+}
+
 /**
  * Human-readable description of what the agent is doing right now, rendered
  * directly at the bottom of the transcript so the user never stares at static
  * text wondering whether the session is alive.
  */
 const liveActivityLabel = computed<string>(() => {
-  const activeChildren = subagentChildrenOf(
-    currentSession.value?.sessionId ?? null,
-  ).filter((c) => isSubagentActive(c.status));
-  if (activeChildren.length > 0) {
-    const names = activeChildren
+  if (activeSubagentList.value.length > 0) {
+    const names = activeSubagentList.value
       .map((c) => c.agent.trim() || c.name)
       .join(", ");
     return t("chat.activity.subagent", { names });
   }
-  for (let i = tools.value.length - 1; i >= 0; i -= 1) {
-    const entry = tools.value[i];
-    if (entry.state === "running") {
-      const cleanName = entry.toolName.replace(/^mcp__[^_]+__/, "");
-      return t("chat.activity.tool", { tool: cleanName });
-    }
+  const activeTool = runningTurnTools.value[runningTurnTools.value.length - 1];
+  if (activeTool !== undefined) {
+    const cleanName = activeTool.toolName.replace(/^mcp__[^_]+__/, "");
+    return t("chat.activity.tool", { tool: cleanName });
   }
   if (streamingReasoning.value !== "" && streamingText.value === "") {
     return t("chat.activity.thinking");
@@ -2126,6 +2154,7 @@ onUnmounted(() => {
             :live-tools="group.liveTools"
             :show-reasoning="showReasoning"
             :show-tool-details="showToolDetails"
+            :auto-expand-running-tools="false"
             :parent-session-id="currentSession?.sessionId ?? null"
             :workspace-id="workspace?.id ?? null"
             @continue="handleContinue"
@@ -2149,26 +2178,18 @@ onUnmounted(() => {
           <!-- Live activity bar pinned at the bottom of the transcript while
                the agent is working (especially helpful during long tool calls,
                subagent runs, or model thinking pauses). -->
-          <div
+          <LiveActivityBar
             v-if="agentWorking && questions.length === 0"
-            role="status"
-            aria-live="polite"
-            class="flex items-center gap-2.5 rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-2.5 text-xs text-foreground"
-          >
-            <LoaderCircleIcon
-              class="size-3.5 shrink-0 animate-spin text-primary"
-              aria-hidden="true"
-            />
-            <span class="min-w-0 flex-1 truncate font-medium">
-              {{ liveActivityLabel }}
-            </span>
-            <span
-              v-if="turnElapsedLabel"
-              class="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground"
-            >
-              {{ turnElapsedLabel }}
-            </span>
-          </div>
+            :label="liveActivityLabel"
+            :elapsed="turnElapsedLabel"
+            :show-details="showToolDetails"
+            :running-tools="runningTurnTools"
+            :last-completed-tool="lastCompletedTurnTool"
+            :streaming-reasoning="streamingReasoning"
+            :streaming-text="streamingText"
+            :active-subagents="activeSubagentList"
+            @toggle-details="handleToggleLiveDetails"
+          />
         </div>
       </ScrollArea>
 

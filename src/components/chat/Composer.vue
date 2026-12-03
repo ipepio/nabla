@@ -1404,15 +1404,18 @@ watch(() => props.workspaceId, prewarmCommands);
           <MicIcon v-else class="size-4" />
         </Button>
         <Button
-          v-if="streaming && canStop"
+          v-if="streaming"
           variant="outline"
           size="icon-sm"
           class="rounded-lg border-border bg-secondary hover:border-destructive hover:text-destructive"
+          :disabled="!canStop"
           :aria-label="t('chat.composer.stop')"
           :title="t('chat.composer.stop')"
+          @mousedown.prevent
           @click="emit('stop')"
         >
-          <SquareIcon />
+          <Loader2Icon v-if="!canStop" class="size-3.5 animate-spin" />
+          <SquareIcon v-else />
         </Button>
         <Button
           size="icon-sm"

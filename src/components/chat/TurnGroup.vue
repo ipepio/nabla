@@ -59,6 +59,8 @@ const props = defineProps<{
   showReasoning: boolean;
   /** Opt-in preference: show live bash/tool command & streaming output details. */
   showToolDetails?: boolean;
+  /** Whether running chips auto-expand inline inside `ToolChips`. */
+  autoExpandRunningTools?: boolean;
   /**
    * Open the turn's disclosure on mount. Off in a conversation (S1 of
    * `chat-turn-groups.md`: collapsed by default), on in the read-only subagent view,
@@ -228,6 +230,7 @@ const notice = computed<string | null>(() => {
         :parent-session-id="parentSessionId ?? null"
         :workspace-id="workspaceId ?? null"
         :show-tool-details="showToolDetails === true"
+        :auto-expand-running="autoExpandRunningTools !== false"
       />
     </template>
 

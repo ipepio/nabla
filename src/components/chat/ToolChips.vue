@@ -37,8 +37,19 @@ const props = withDefaults(
     workspaceId?: number | null;
     /** Opt-in setting: render live command/args and streaming output under tool chips. */
     showToolDetails?: boolean;
+    /**
+     * When `showToolDetails` is enabled, automatically expand running tool
+     * chips inline. Disabled in ChatPanel where `LiveActivityBar` already owns
+     * the live output pane so the same command is not shown twice.
+     */
+    autoExpandRunning?: boolean;
   }>(),
-  { parentSessionId: null, workspaceId: null, showToolDetails: false },
+  {
+    parentSessionId: null,
+    workspaceId: null,
+    showToolDetails: false,
+    autoExpandRunning: true,
+  },
 );
 
 /** Per-tool manual expand/collapse override, keyed by `toolCallId`. */
@@ -49,16 +60,17 @@ function hasDetails(tool: ToolEntry): boolean {
 }
 
 function isExpanded(tool: ToolEntry): boolean {
-  if (!props.showToolDetails || !hasDetails(tool)) return false;
+  if (!hasDetails(tool)) return false;
   const override = manualExpand.get(tool.toolCallId);
   if (override !== undefined) return override;
-  // Auto-open running shell commands (or running tools with output) so the user
-  // sees live progress immediately; collapse finished tools cleanly unless opened.
-  return tool.state === "running" && Boolean(tool.isShell || tool.output);
+  // Auto-open running tools when details are enabled and no external live bar
+  // is already displaying them; finished tools stay compact until clicked.
+  if (!props.showToolDetails || !props.autoExpandRunning) return false;
+  return tool.state === "running";
 }
 
 function toggleExpanded(tool: ToolEntry): void {
-  if (!props.showToolDetails || !hasDetails(tool)) return;
+  if (!hasDetails(tool)) return;
   manualExpand.set(tool.toolCallId, !isExpanded(tool));
 }
 
@@ -116,7 +128,7 @@ function toolStateLabel(state: ToolEntry["state"]): string {
           :workspace-id="workspaceId"
         />
         <button
-          v-else-if="showToolDetails && hasDetails(tool)"
+          v-else-if="hasDetails(tool)"
           type="button"
           class="inline-flex items-center rounded-md outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
           :aria-expanded="isExpanded(tool)"
@@ -142,44 +154,42 @@ function toolStateLabel(state: ToolEntry["state"]): string {
       </template>
     </div>
 
-    <template v-if="showToolDetails">
+    <div
+      v-for="tool in tools.filter((entry) => !isDelegation(entry) && isExpanded(entry))"
+      :key="`${tool.toolCallId}-details`"
+      :class="[
+        'overflow-hidden rounded-lg border text-xs',
+        tool.state === 'error'
+          ? 'border-destructive/40 bg-destructive/5'
+          : 'border-border bg-muted/40',
+      ]"
+    >
       <div
-        v-for="tool in tools.filter((entry) => !isDelegation(entry) && isExpanded(entry))"
-        :key="`${tool.toolCallId}-details`"
-        :class="[
-          'overflow-hidden rounded-lg border text-xs',
-          tool.state === 'error'
-            ? 'border-destructive/40 bg-destructive/5'
-            : 'border-border bg-muted/40',
-        ]"
+        v-if="tool.input"
+        class="flex items-start gap-2 border-b border-border/60 bg-secondary/40 px-2.5 py-1.5 font-mono text-[11px] text-foreground"
       >
-        <div
-          v-if="tool.input"
-          class="flex items-start gap-2 border-b border-border/60 bg-secondary/40 px-2.5 py-1.5 font-mono text-[11px] text-foreground"
-        >
-          <TerminalIcon
-            v-if="tool.isShell"
-            class="mt-0.5 size-3 shrink-0 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <span class="min-w-0 break-all whitespace-pre-wrap">{{
-            tool.isShell ? `$ ${tool.input}` : `${tool.toolName}: ${tool.input}`
-          }}</span>
-        </div>
-        <pre
-          v-if="tool.output"
-          :class="[
-            'max-h-48 overflow-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words',
-            tool.state === 'error' ? 'text-destructive' : 'text-muted-foreground',
-          ]"
-        >{{ tool.output }}</pre>
-        <div
-          v-else-if="tool.state === 'running'"
-          class="px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground"
-        >
-          {{ t("chat.tool.runningOutput") }}
-        </div>
+        <TerminalIcon
+          v-if="tool.isShell"
+          class="mt-0.5 size-3 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <span class="min-w-0 break-all whitespace-pre-wrap">{{
+          tool.isShell ? `$ ${tool.input}` : `${tool.toolName}: ${tool.input}`
+        }}</span>
       </div>
-    </template>
+      <pre
+        v-if="tool.output"
+        :class="[
+          'max-h-48 overflow-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words',
+          tool.state === 'error' ? 'text-destructive' : 'text-muted-foreground',
+        ]"
+      >{{ tool.output }}</pre>
+      <div
+        v-else-if="tool.state === 'running'"
+        class="px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground"
+      >
+        {{ t("chat.tool.runningOutput") }}
+      </div>
+    </div>
   </div>
 </template>

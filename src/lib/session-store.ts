@@ -50,6 +50,7 @@ import {
   savePreviewOnce,
   sessionRefresh,
 } from "./session-refresh";
+import { isIntermediateTurnEnd, nextBusyForEvent } from "./turn-lifecycle";
 
 /** One tool call of a session, kept as the compact chip the panel renders. */
 export interface ToolEntry {
@@ -1275,27 +1276,13 @@ function finishTurn(sessionId: string, buffer: SessionBuffer): void {
 function applyEvent(sessionId: string, event: AgentEvent): void {
   const buffer = ensureBuffer(sessionId);
   // Busy is "the agent is working for this session", not "a process exists":
-  // streaming and tool activity raise it, an ended turn lowers it. Events keep
-  // arriving for off-screen sessions, so this stays correct for the whole list.
-  if (
-    event.type === "message_update" ||
-    event.type === "tool_execution_start" ||
-    event.type === "tool_execution_update"
-  ) {
-    buffer.busy = true;
-  } else if (
-    event.type === "turn_end" ||
-    event.type === "agent_end" ||
-    event.type === "process_exit"
-  ) {
-    buffer.busy = false;
-  } else if (
-    event.type === "process_status" &&
-    (event.status === "stopped" || event.status === "crashed")
-  ) {
-    // A dead process is not working, even when pi never got to close the turn:
-    // the spinner and the composer must not outlive the thing they describe.
-    buffer.busy = false;
+  // agent/turn starts, streaming and tool activity raise it; only a terminal
+  // `turn_end`, `agent_end`, `process_exit`, or a stopped/crashed process
+  // lowers it. Intermediate `turn_end` frames (`stopReason: "toolUse"`) keep
+  // `busy` raised so the Stop button and live activity stay steady between steps.
+  const nextBusy = nextBusyForEvent(event);
+  if (nextBusy !== null) {
+    buffer.busy = nextBusy;
   }
   switch (event.type) {
     case "message_update": {
@@ -1387,6 +1374,13 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
       return;
     }
     case "turn_end":
+      if (isIntermediateTurnEnd(event)) {
+        // An intermediate tool step finished and the agent loop is about to
+        // invoke the model for the next step. Commit any unflushed text for
+        // this step without lowering `busy` or draining the prompt queue.
+        flushStreaming(sessionId, buffer);
+        return;
+      }
       // S3 of `turn-continuity.md`: the turn that just ended may have been cut,
       // and pi sends the reason with it. Recorded as the turn closes, so the
       // notice and its button are part of that turn from the start.

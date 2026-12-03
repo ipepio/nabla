@@ -56,6 +56,12 @@ describe("extractToolInputSummary", () => {
       "https://example.com",
     );
     assert.equal(
+      extractToolInputSummary("mcp__nabla_browser__eval", {
+        expression: "document.title",
+      }),
+      "document.title",
+    );
+    assert.equal(
       extractToolInputSummary("custom", { count: 3, flag: true }),
       '{"count":3,"flag":true}',
     );
