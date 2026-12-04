@@ -75,8 +75,6 @@ import {
   readFileAttachment,
   saveSettings,
   sessionStatus,
-  setSessionModel,
-  setSessionThinkingLevel,
   stopSession,
 } from "@/contracts/commands";
 import type {
@@ -116,6 +114,10 @@ import {
   providerModels,
   providerModelsError,
 } from "@/lib/provider-models";
+import {
+  sessionModelStore,
+  type SessionModelTarget,
+} from "@/lib/session-model";
 import {
   activeSession,
   activeSessionTitle,
@@ -745,7 +747,8 @@ watch(
 
 // S5/S7: the model selector's data. `providerModels` is whatever Rust reports
 // from pi's own file — grouped by provider, never a hardcoded list here — and
-// `settings` holds the persisted choice (provider *and* model).
+// `settings` holds the persisted choice (provider *and* model), which is the
+// effective pair only while no session exists. A session reads its own answer.
 //
 // The catalogue itself comes from `src/lib/provider-models.ts`, the module the
 // settings pane writes to as well: hiding a model there, saving or discovering
@@ -753,7 +756,39 @@ watch(
 // picker reflects the change without reopening anything. A failed read keeps the
 // previous list (the store never blanks it out).
 const settings = ref<AppSettings | null>(null);
-const savingModel = ref(false);
+/** A default write for the no-session case; a session has its own `saving`. */
+const savingDefaultModel = ref(false);
+
+/**
+ * The active session's model is its own answer (`get_session_model`), not the
+ * global default. The target carries the workspace too: an id alone is not enough
+ * to address one session, and a response for another target never paints here.
+ */
+const currentModelTarget = computed<SessionModelTarget | null>(() => {
+  const current = currentSession.value;
+  if (current === null) return null;
+  return { workspaceId: current.workspaceId, sessionId: current.sessionId };
+});
+const currentModelEntry = computed(() =>
+  sessionModelStore.entry(currentModelTarget.value),
+);
+/** The confirmed pair of THIS session; `null` while loading or after an error. */
+const currentModelInfo = computed(() => currentModelEntry.value?.info ?? null);
+
+watch(
+  () =>
+    [
+      currentSession.value?.workspaceId ?? null,
+      currentSession.value?.sessionId ?? null,
+    ] as const,
+  ([workspaceId, sessionId]) => {
+    // Selecting a tab only READS the pair. A model is switched when the human
+    // picks one, never as a side effect of moving between sessions.
+    if (workspaceId === null || sessionId === null) return;
+    void sessionModelStore.refresh({ workspaceId, sessionId });
+  },
+  { immediate: true },
+);
 
 /**
  * S2 of `models-by-provider.md`: how many models the grouped selector can offer.
@@ -770,7 +805,8 @@ const enabledModelCount = computed(() =>
 
 /**
  * S2 of `odd/tasks/composer-image-input.md`: the input modalities of the model the
- * composer names, as pi's own catalogue reports them for the persisted pair.
+ * composer names, as pi's own catalogue reports them for the effective pair —
+ * the active session's own model, or settings only when no session exists.
  * `null` while the catalogue does not answer, which is not evidence either way.
  */
 const selectedModelModalities = computed<string[] | null>(() => {
@@ -803,11 +839,48 @@ const imageInputUnsupported = computed(
 // that applies the palette.
 const { mode: theme, isDark, setMode } = useAppearance();
 
-/** Selected model id, or `""` until settings load. */
-const modelId = computed(() => settings.value?.model ?? "");
+/**
+ * The model half on screen: the active session's confirmed id, or — only when
+ * there is no session — the persisted default. While a session's pair loads or
+ * fails, this is `""`: the panel never substitutes settings, the previous
+ * session or the first catalogue row for the answer it does not have.
+ */
+const modelId = computed(() => {
+  if (currentModelTarget.value !== null) return currentModelInfo.value?.id ?? "";
+  return settings.value?.model ?? "";
+});
 
-/** S2: the provider the persisted model belongs to, `""` until settings load. */
-const providerId = computed(() => settings.value?.provider ?? "");
+/** The provider half, with the same session-first rule and no fallback. */
+const providerId = computed(() => {
+  if (currentModelTarget.value !== null) {
+    return currentModelInfo.value?.provider ?? "";
+  }
+  return settings.value?.provider ?? "";
+});
+
+/** The label Rust resolved for the session's pair, when its catalogue knows it. */
+const modelName = computed(() => currentModelInfo.value?.name ?? "");
+
+/** A switch for the session on screen is in flight (or a no-session default). */
+const modelSaving = computed(() =>
+  currentModelTarget.value === null
+    ? savingDefaultModel.value
+    : currentModelEntry.value?.saving === true,
+);
+
+/**
+ * The model of a spawning session cannot be picked: the child is booting with
+ * the pair it already stored, and a new pick would only queue for the next
+ * start. Stopped sessions can be chosen — Rust stores it for their next open.
+ */
+const modelSpawning = computed(() => {
+  const target = currentModelTarget.value;
+  return target !== null && isSessionSpawning(target.sessionId);
+});
+
+const modelDisabled = computed(
+  () => modelSaving.value || modelSpawning.value || enabledModelCount.value === 0,
+);
 
 /** S1: no turn has been rendered yet, so the empty state owns the panel. */
 const isEmptyState = computed(() => {
@@ -838,6 +911,7 @@ const isEmptyState = computed(() => {
  * decision and `canSend` are all derived from it — the same field the drawer's
  * spinner reads through `busyIds`, so the two surfaces cannot disagree.
  */
+/** The effective pair's window; a pair no catalogue row carries has none. */
 const selectedModelContextWindow = computed<number | null>(() => {
   const provider = providerModels.value.find(
     (entry) => entry.provider === providerId.value,
@@ -1171,8 +1245,11 @@ const queueMaxWidth = computed(
     `${isEmptyState.value ? COMPOSER_MAX_WIDTH : CONVERSATION_COMPOSER_MAX_WIDTH}px`,
 );
 
-/** Provider reported by settings, used by the empty-state chip (S1). */
-const providerName = computed(() => settings.value?.provider ?? "pi");
+/** Provider of the active session, or settings before one exists (S1). */
+const providerName = computed(() => {
+  if (currentModelTarget.value !== null) return providerId.value || "pi";
+  return settings.value?.provider || "pi";
+});
 
 /** Header title: the active space's name (S2). */
 const workspaceName = computed(() => props.workspace?.name ?? "Nabla");
@@ -1192,6 +1269,10 @@ const steps = computed(() => tools.value.length);
  */
 const errorText = computed<string | null>(() => {
   if (panelError.value !== null) return panelError.value;
+  // A session's model failure belongs to that id and is read only while it is
+  // the session on screen, so A's error can never appear over B.
+  const modelError = currentModelEntry.value?.error ?? null;
+  if (modelError !== null) return modelError;
   const current = buffer.value;
   if (current === null || current.status === "crashed") return null;
   return current.error;
@@ -1201,6 +1282,11 @@ const errorText = computed<string | null>(() => {
 function dismissError() {
   if (panelError.value !== null) {
     panelError.value = null;
+    return;
+  }
+  const target = currentModelTarget.value;
+  if (target !== null && sessionModelStore.entry(target)?.error != null) {
+    sessionModelStore.clearError(target);
     return;
   }
   if (buffer.value !== null) buffer.value.error = null;
@@ -1442,28 +1528,53 @@ async function handleToggleTheme() {
 }
 
 /**
- * S2 of `models-by-provider.md`: persists the chosen model together with the
- * provider it belongs to. Model ids are provider-scoped, so writing only the id
- * could point the next session at another provider's model (or at nothing).
+ * S2 of `models-by-provider.md` / v8: the model the human picked for the session
+ * on screen. The target is captured BEFORE the first `await`, so a response,
+ * failure or saving flag can only land on the session the pick was made in.
  *
- * The whole settings file is re-read first so the write cannot clobber a
- * preference the drawer changed in the meantime (`save_settings` replaces the
- * file). That write is the default the NEXT session spawns with.
+ * A session is switched through `set_session_model`: Rust confirms the effective
+ * pair and stores it for that id. Only after that confirmation is the default for
+ * NEW sessions updated, with the pair Rust answered (an alias becomes the model
+ * it named). A stopped session stores the pair for its next open; effort is
+ * re-applied only when the engine was live when the pick was made. A spawning
+ * session is not a switch target at all.
  *
- * A session that is already live is switched in place, through pi's own
- * `set_model`: persisting alone would leave the running child on the model the
- * human just left, with the effort list and the agent's reasoning still belonging
- * to it. The level pi re-clamps after the switch reaches the effort selector as
- * `thinking_level_changed`, so nothing here touches the level.
- *
- * The liveness check is the store's own hint (the runtime's last word), so a
- * session that is spawning or gone takes the persist-only path and reports
- * nothing: the choice is waiting for the next spawn. A live child that refuses
- * the switch does surface it, because nothing was switched.
+ * With no session there is nothing to switch: the persisted default is the
+ * change, exactly as before.
  */
 async function handleSelectModel(choice: { provider: string; model: string }) {
   if (choice.model === "" || choice.provider === "") return;
-  savingModel.value = true;
+
+  // Captured with the target: every later decision belongs to this session even
+  // if the human moves to another tab while the bridge is answering.
+  const session = currentSession.value;
+  if (session !== null) {
+    const target: SessionModelTarget = {
+      workspaceId: session.workspaceId,
+      sessionId: session.sessionId,
+    };
+    if (isSessionSpawning(target.sessionId)) {
+      debugLog("chat model: pick ignored while the session is spawning");
+      return;
+    }
+
+    const wasLive = liveIds.value.includes(target.sessionId);
+    const effort = settings.value?.thinkingLevel ?? null;
+    panelError.value = null;
+    const result = await sessionModelStore.select(target, choice, {
+      wasLive,
+      effort,
+    });
+    if (result.defaultSettings !== null) settings.value = result.defaultSettings;
+    if (result.confirmed) {
+      // Reload the pair after the explicit pick. The controller's revision guard
+      // ensures this older read can never undo the set it follows.
+      void sessionModelStore.refresh(target, { keepInfo: true });
+    }
+    return;
+  }
+
+  savingDefaultModel.value = true;
   panelError.value = null;
   try {
     const current = await getSettings();
@@ -1472,45 +1583,10 @@ async function handleSelectModel(choice: { provider: string; model: string }) {
       provider: choice.provider,
       model: choice.model,
     });
-
-    const session = currentSession.value;
-    if (session === null || !liveIds.value.includes(session.sessionId)) return;
-    try {
-      const live = await setSessionModel(
-        session.workspaceId,
-        Number(session.sessionId),
-        choice.provider,
-        choice.model,
-      );
-      // pi's answer, not this panel's echo: an alias becomes the model it named,
-      // and that is the honest default for the next session too (the file is
-      // re-read first, exactly like the write above).
-      if (live.provider !== choice.provider || live.id !== choice.model) {
-        settings.value = await saveSettings({
-          ...(await getSettings()),
-          provider: live.provider,
-          model: live.id,
-        });
-      }
-      // The effort follows the model. pi's clamp never lifts "off" — it is a
-      // level every model supports — so a session that started on a
-      // non-reasoning model would carry "off" onto a model that reasons, and
-      // the human would find their agent muted without touching anything.
-      // Re-applying the persisted preference right after the switch lets pi
-      // clamp it to the new model's own range: the preference follows the
-      // model, and "off" survives only where the model truly has no reasoning.
-      await setSessionThinkingLevel(
-        session.workspaceId,
-        Number(session.sessionId),
-        current.thinkingLevel,
-      );
-    } catch (cause) {
-      panelError.value = commandErrorMessage(cause);
-    }
   } catch (cause) {
     panelError.value = commandErrorMessage(cause);
   } finally {
-    savingModel.value = false;
+    savingDefaultModel.value = false;
   }
 }
 
@@ -2004,6 +2080,7 @@ onUnmounted(() => {
             :max-width="COMPOSER_MAX_WIDTH"
             :provider-id="providerId"
             :model-id="modelId"
+            :model-name="modelName"
             :provider-models="providerModels"
             :workspace-name="workspace?.name ?? t('chat.noWorkspace')"
           :workspace-id="workspace?.id ?? null"
@@ -2012,7 +2089,7 @@ onUnmounted(() => {
             :can-send="canSend"
             :can-queue="canQueue"
             :queued-count="queuedForSession"
-            :model-disabled="savingModel || enabledModelCount === 0"
+            :model-disabled="modelDisabled"
             :can-stop="currentSession !== null && !stopping"
             :images="images"
             :image-input-unsupported="imageInputUnsupported"
@@ -2264,6 +2341,7 @@ onUnmounted(() => {
           :max-width="CONVERSATION_COMPOSER_MAX_WIDTH"
           :provider-id="providerId"
           :model-id="modelId"
+          :model-name="modelName"
           :provider-models="providerModels"
           :workspace-name="workspace?.name ?? t('chat.noWorkspace')"
           :workspace-id="workspace?.id ?? null"
@@ -2272,7 +2350,7 @@ onUnmounted(() => {
           :can-send="canSend"
           :can-queue="canQueue"
           :queued-count="queuedForSession"
-          :model-disabled="savingModel || enabledModelCount === 0"
+          :model-disabled="modelDisabled"
           :can-stop="currentSession !== null && !stopping"
           :images="images"
           :image-input-unsupported="imageInputUnsupported"

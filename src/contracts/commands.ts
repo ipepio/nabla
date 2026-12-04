@@ -126,6 +126,16 @@ export function setWorkspacePinned(
 }
 
 /**
+ * Persists the manual order of pinned workspaces and returns the refreshed
+ * workspace list from SQLite.
+ */
+export function reorderPinnedWorkspaces(
+  workspaceIds: number[],
+): Promise<WorkspaceInfo[]> {
+  return invoke<WorkspaceInfo[]>("reorder_pinned_workspaces", { workspaceIds });
+}
+
+/**
  * S8: records that the space was just used. The recency timestamp is the store's
  * clock, never the webview's.
  */
@@ -890,20 +900,35 @@ export function setSessionThinkingLevel(
 }
 
 /**
- * S2 of `odd/tasks/models-by-provider.md`: switches the model of the LIVE session
- * through pi's `set_model` — no respawn — so the effort list and the agent's
- * reasoning really belong to the model the human picked.
+ * v8 of `models-by-provider.md`: the model THIS session uses, even while it is
+ * stopped or spawning. Rust reads the session's own stored pair (or its legacy
+ * JSONL signal), never the global selector, so two sessions can report two
+ * different models while `settings.json` says a third.
  *
- * Model ids are provider-scoped, which is why both travel together. The answer is
- * the model pi says it is now running, so the composer trusts the engine rather
- * than the words it sent. pi re-clamps the thinking level to the new model's
- * range and reports it as `thinking_level_changed`, so nothing here touches the
- * level.
+ * The answer is provider-scoped (`provider` + `id`) and carries the label pi's
+ * catalogues give it. A pair those catalogues do not know keeps its id as the
+ * name instead of being replaced by another model.
+ */
+export function getSessionModel(
+  workspaceId: number,
+  sessionId: number,
+): Promise<SessionModelInfo> {
+  return invoke<SessionModelInfo>("get_session_model", {
+    workspaceId,
+    sessionId,
+  });
+}
+
+/**
+ * S2 of `odd/tasks/models-by-provider.md` / v8: the human's model for THIS
+ * session. A live engine is switched through pi's `set_model` and the answer is
+ * the model pi confirmed; a paused or spawning session stores the pair for its
+ * next open instead of racing nothing. Model ids are provider-scoped, which is
+ * why both travel together, and pi re-clamps the thinking level to the new
+ * model's range and reports it as `thinking_level_changed`.
  *
- * Rejects when the session has no live process (spawning or gone): nothing was
- * switched, and a success would claim a change that never happened. The default
- * for the next session is `saveSettings`, which the caller keeps doing on its
- * own.
+ * The global `settings.json` pair is deliberately untouched here: it remains the
+ * default for NEW sessions, and the caller updates it after the switch confirms.
  */
 export function setSessionModel(
   workspaceId: number,

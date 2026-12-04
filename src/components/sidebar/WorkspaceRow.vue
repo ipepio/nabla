@@ -6,10 +6,13 @@
 // single select/add/pin/remove path and this component never touches the
 // contracts seam. Colours are semantic tokens only — no hex here.
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   FolderIcon,
   GitBranchIcon,
+  GripVerticalIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PinIcon,
@@ -25,7 +28,7 @@ import {
 import type { WorkspaceInfo } from "@/contracts/types";
 import { t } from "@/lib/i18n";
 
-defineProps<{
+const props = defineProps<{
   workspace: WorkspaceInfo;
   /** The workspace the chat is bound to (S5). */
   active: boolean;
@@ -35,16 +38,32 @@ defineProps<{
   editMode: boolean;
   /** A pin request is in flight for this row, so it cannot double-fire. */
   pinPending: boolean;
+  /** Pinned row can be dragged/reordered within the pinned group. */
+  canReorder: boolean;
+  /** Pinned row can step up one slot. */
+  canMoveUp: boolean;
+  /** Pinned row can step down one slot. */
+  canMoveDown: boolean;
+  /** True while this row is currently being dragged. */
+  dragging: boolean;
 }>();
 
 const emit = defineEmits<{
   /** Row click: select the workspace and toggle its session list (S5). */
   (e: "activate"): void;
   (e: "togglePin"): void;
+  (e: "moveUp"): void;
+  (e: "moveDown"): void;
+  (e: "dragStart", event: PointerEvent): void;
   (e: "worktrees"): void;
   (e: "edit"): void;
   (e: "remove"): void;
 }>();
+
+function handleRowPointerDown(event: PointerEvent) {
+  if (!props.canReorder) return;
+  emit("dragStart", event);
+}
 </script>
 
 <template>
@@ -54,7 +73,9 @@ const emit = defineEmits<{
     <button
       type="button"
       class="flex w-full min-w-0 items-center gap-2 rounded-md px-2.5 py-2 pr-9 text-left text-xs transition-colors outline-hidden hover:bg-secondary focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+      :class="canReorder ? (dragging ? 'cursor-grabbing' : 'cursor-grab') : ''"
       :aria-expanded="expanded"
+      @pointerdown="handleRowPointerDown"
       @click="emit('activate')"
     >
       <!-- S5: the collapse toggle rotates in place (S1 of the reference). -->
@@ -78,6 +99,12 @@ const emit = defineEmits<{
           <PinIcon
             v-if="workspace.pinned"
             class="size-3 shrink-0 fill-current text-primary"
+            aria-hidden="true"
+          />
+          <GripVerticalIcon
+            v-if="canReorder"
+            class="size-3 shrink-0 text-muted-foreground/60 transition-opacity"
+            :class="editMode || dragging ? 'opacity-100' : 'opacity-0 group-hover/ws-row:opacity-100'"
             aria-hidden="true"
           />
         </span>
@@ -127,6 +154,14 @@ const emit = defineEmits<{
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" class="w-44">
+          <DropdownMenuItem v-if="canMoveUp" @select="emit('moveUp')">
+            <ArrowUpIcon />
+            {{ t("workspace.moveUp") }}
+          </DropdownMenuItem>
+          <DropdownMenuItem v-if="canMoveDown" @select="emit('moveDown')">
+            <ArrowDownIcon />
+            {{ t("workspace.moveDown") }}
+          </DropdownMenuItem>
           <DropdownMenuItem @select="emit('worktrees')">
             <GitBranchIcon />
             {{ t("workspace.worktrees") }}

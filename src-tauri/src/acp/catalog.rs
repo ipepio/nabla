@@ -462,7 +462,7 @@ pub fn delete_custom_agent(data_dir: &Path, agent_id: &str) -> Result<Vec<AcpAge
     Ok(list_agents(data_dir))
 }
 
-fn split_effort_suffix(id: &str, label: &str) -> (String, String, Option<String>) {
+pub(crate) fn split_effort_suffix(id: &str, label: &str) -> (String, String, Option<String>) {
     for level in EFFORT_ORDER {
         let id_suffix = format!("-{level}");
         if let Some(base_id) = id.strip_suffix(&id_suffix) {

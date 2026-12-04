@@ -166,6 +166,13 @@ pub fn run() {
                 Some(path) => runtime.with_subagents_extension(path),
                 None => runtime,
             };
+            let runtime = match process::materialize_tool_image_context_extension(&data_dir) {
+                Ok(path) => runtime.with_tool_image_context_extension(path),
+                Err(err) => {
+                    eprintln!("could not materialize the tool image context extension: {err}");
+                    runtime
+                }
+            };
             let runtime = runtime.with_data_dir(data_dir.clone());
             // S1/S3 of `pi-cli-bridge.md`: the interactive CLI sessions emit
             // their `{ cliSessionId, stream, line?, exitCode? }` payload on
@@ -328,8 +335,9 @@ pub fn run() {
             commands::list_workspaces,
             commands::add_workspace,
             commands::remove_workspace,
-            // S8: pin and recency support for the spaces sidebar.
+            // S8/v7: pin, manual pinned order and recency support for the spaces sidebar.
             commands::set_workspace_pinned,
+            commands::reorder_pinned_workspaces,
             commands::touch_workspace,
             // S7: the model selector's source of truth.
             commands::list_models,
@@ -397,9 +405,11 @@ pub fn run() {
             // session's default; the commands are pi's own list, proxied.
             commands::session_thinking_levels,
             commands::set_session_thinking_level,
-            // S2 of `models-by-provider.md`: the composer's model pick, applied
-            // to the live session (the persisted default is the webview's own
-            // write, so the two can never disagree about the file).
+            // S2 of `models-by-provider.md` / v8: the model belongs to the
+            // session. The read is exact for one id (stopped or spawning too);
+            // the write switches a live engine or stores the pair for its next
+            // open. The global default stays the webview's own settings write.
+            commands::get_session_model,
             commands::set_session_model,
             commands::session_commands,
             // The `/` list before a session exists: a short-lived pi that answers

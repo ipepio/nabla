@@ -128,10 +128,19 @@ const props = withDefaults(
      * picker paints exactly what pi's file holds.
      */
     providerModels: ProviderModels[];
-    /** Persisted provider id from settings.json, `""` until settings load. */
+    /**
+     * Provider of the effective pair: the active session's own provider, or the
+     * persisted default when no session exists. `""` while it is unknown.
+     */
     providerId: string;
-    /** Persisted model id from settings.json, `""` until settings load. */
+    /** Model id of that same effective pair, `""` while it is unknown. */
     modelId: string;
+    /**
+     * Label Rust resolved for that pair. Used when pi's catalogue does not carry
+     * it (a model removed from the file, an ACP agent, a hidden entry): the
+     * trigger names the effective model instead of a catalogue row it is not.
+     */
+    modelName: string;
     /** Workspace the turn is written into, for the scope chip. */
     workspaceName: string;
     /**
@@ -892,59 +901,58 @@ const keptSelection = computed<ProviderOption | null>(() => {
 });
 
 /**
- * The provider on screen: the persisted one while it still has models, otherwise
- * the provider of a persisted model the human just hid (it is still in use), else
- * the first provider that has anything (S1). That fallback is view-only — settings
- * are written only when the human picks, never on render — and it is also what a
- * provider that just disappeared from pi's read leaves on screen.
+ * The provider on screen: the effective one while the catalogue carries it, the
+ * hidden row when that is the only reason it left the picker, or a view-only row
+ * naming the effective provider. There is deliberately no "first provider"
+ * fallback: while the pair is loading, failed, or absent from the catalogue, the
+ * trigger shows its placeholder instead of claiming another model is active.
  */
 const activeProvider = computed<ProviderOption | null>(() => {
+  if (props.providerId === "") return null;
   const option = providerOptions.value.find(
     (candidate) => candidate.id === props.providerId,
   );
-  return option ?? keptSelection.value ?? providerOptions.value[0] ?? null;
+  if (option !== undefined) return option;
+  const kept = keptSelection.value;
+  if (kept !== null) return kept;
+  const entry = props.providerModels.find(
+    (candidate) => candidate.provider === props.providerId,
+  );
+  return {
+    id: props.providerId,
+    name:
+      entry !== undefined && entry.name.trim() !== ""
+        ? entry.name
+        : props.providerId,
+    // No catalogue model is offered as active; `modelName`/`modelId` still name
+    // the effective pair below.
+    models: [],
+  };
 });
 
 /**
- * The model on screen: the persisted one while the provider on screen carries it
- * — including a model the human hid, because the session keeps using that one —
- * and the first usable model of the fallback provider, so a selection whose
- * provider vanished names something real instead of a placeholder. `null` means
- * the trigger shows its placeholder instead of a value from another provider.
+ * The model on screen when the catalogue carries it — including a model the
+ * human hid, because the session keeps using that one. `null` means the catalogue
+ * does not carry it; the effective name/id takes over in `activeModelLabel`.
  */
 const activeModel = computed(() => {
   const provider = activeProvider.value;
-  if (provider === null) return null;
-  if (provider.id !== props.providerId) return provider.models[0] ?? null;
-  if (props.modelId === "") return null;
-  return (
-    provider.models.find((model) => model.id === props.modelId) ??
-    keptSelection.value?.models[0] ??
-    null
-  );
+  if (provider === null || props.modelId === "") return null;
+  return provider.models.find((model) => model.id === props.modelId) ?? null;
 });
 
 /**
- * A persisted model the provider on screen does not carry (a file edit, a
- * disabled mark) is still named instead of being hidden behind the placeholder,
- * but only while the persisted provider is the one on screen: under the first-
- * provider fallback the stored model belongs elsewhere and naming it would lie.
+ * What the trigger's model half reads: the catalogue's label while it knows the
+ * pair, else the effective label Rust resolved, else the raw id. An empty string
+ * means there is genuinely no model to name (loading, error, no session yet).
  */
-const unresolvedModelId = computed(() => {
-  const provider = activeProvider.value;
-  if (provider === null || provider.id !== props.providerId) return "";
-  if (props.modelId === "" || activeModel.value !== null) return "";
-  return props.modelId;
+const activeModelLabel = computed(() => {
+  if (props.modelId === "") return "";
+  const catalogueName = activeModel.value?.name.trim() ?? "";
+  if (catalogueName !== "") return catalogueName;
+  const effectiveName = props.modelName.trim();
+  return effectiveName !== "" ? effectiveName : props.modelId;
 });
-
-/**
- * What the trigger's model half reads: the model's display name while the pair
- * resolves, the raw persisted id while it does not, `""` when there is nothing
- * to show and the placeholder takes over.
- */
-const activeModelLabel = computed(
-  () => activeModel.value?.name ?? unresolvedModelId.value,
-);
 
 /** Hover/long-press text for the trigger: the full pair, never truncated. */
 const triggerLabel = computed(() => {
@@ -956,14 +964,14 @@ const triggerLabel = computed(() => {
     : `${provider.name} · ${model}`;
 });
 
-/** The check mark follows the *persisted* pair, not the fallback on screen. */
+/** The check mark follows the *effective* pair, never a catalogue fallback. */
 function isSelectedPair(provider: string, model: string): boolean {
   return provider === props.providerId && model === props.modelId;
 }
 
 /**
  * Picking a model fixes both halves at once (model ids are provider-scoped), so
- * the panel saves the pair with one write; a pick that is already stored writes
+ * the panel sends the pair as one choice; a pick that is already effective writes
  * nothing.
  */
 function chooseModel(provider: string, model: string) {

@@ -58,6 +58,13 @@ const UpdateDialog = defineAsyncComponent(
 );
 import SessionsList from "@/components/sidebar/SessionsList.vue";
 import WorkspaceRow from "@/components/sidebar/WorkspaceRow.vue";
+import {
+  applyPinnedOrder,
+  movePinnedWorkspace,
+  pinnedIdsOf,
+  stepPinnedWorkspace,
+  type DropPosition,
+} from "@/components/sidebar/pinned-order";
 import { useAppearance } from "@/lib/appearance";
 import { themedBrand } from "@/lib/brand";
 import { t } from "@/lib/i18n";
@@ -82,6 +89,7 @@ import {
   syncWorkspaceSubagents,
 } from "@/lib/subagent-store";
 import { forgetWorkspaceDock } from "@/components/tools/dock";
+import { sessionModelStore } from "@/lib/session-model";
 import {
   addWorkspace,
   checkForUpdate,
@@ -93,6 +101,7 @@ import {
   removeWorkspace,
   renameSession,
   renameWorkspace,
+  reorderPinnedWorkspaces,
   setWorkspacePinned,
   stopSession,
   subscribeWorkspacesChanged,
@@ -121,6 +130,37 @@ const searchOpen = ref(false);
 const editMode = ref(false);
 // The space whose pin request is in flight, so its button cannot double-fire.
 const pinPendingId = ref<number | null>(null);
+// A pinned-order write is in flight, so drag/menu moves cannot overlap.
+const reorderingPinned = ref(false);
+// The pinned row currently being dragged, for the row's visual state.
+const draggingWorkspaceId = ref<number | null>(null);
+
+/**
+ * The model of the session on screen, read from the same per-session store the
+ * composer selector uses. `null` when there is no session or its pair is still
+ * loading/unknown — the chip then hides instead of guessing settings, a previous
+ * session or the first catalogue row.
+ */
+const activeModelInfo = computed(() => {
+  const session = activeSession.value;
+  if (session === null) return null;
+  return sessionModelStore.entry({
+    workspaceId: session.workspaceId,
+    sessionId: session.sessionId,
+  })?.info ?? null;
+});
+/** The human-readable model name for the chip; `""` hides the chip. */
+const activeModelLabel = computed(() => {
+  const info = activeModelInfo.value;
+  if (info === null) return "";
+  return (info.name ?? "").trim() || info.id;
+});
+/** The full provider · id pair, for the chip's tooltip. */
+const activeModelPair = computed(() => {
+  const info = activeModelInfo.value;
+  if (info === null) return "";
+  return `${info.provider} · ${info.id}`;
+});
 const adding = ref(false);
 /** A `start_session` call is in flight, so the button cannot spawn two pis. */
 const creating = ref(false);
@@ -225,7 +265,7 @@ function addErrorMessage(cause: unknown): string {
 
 /**
  * S3/S4: the search text narrows the loaded list by name or by path. The order
- * stays the server's (pinned first, then most recently used).
+ * stays the server's (pinned rows in their slots, unpinned by recency).
  */
 const visibleWorkspaces = computed<WorkspaceInfo[]>(() => {
   const query = search.value.trim().toLowerCase();
@@ -236,6 +276,14 @@ const visibleWorkspaces = computed<WorkspaceInfo[]>(() => {
       workspace.path.toLowerCase().includes(query),
   );
 });
+
+/**
+ * v7: reordering only makes sense over the full, unfiltered list. A search
+ * result is a subset, so its indices do not describe the pinned slots and a
+ * move there would be ambiguous; the menu/drag affordances stay off until the
+ * search is cleared.
+ */
+const pinnedReorderEnabled = computed(() => search.value.trim() === "");
 
 async function refreshWorkspaces() {
   workspacesLoading.value = true;
@@ -256,7 +304,8 @@ async function refreshWorkspaces() {
 
 /**
  * S8: selecting is also a usage signal. The selection lands immediately, then
- * `touch_workspace` records it and the refresh re-sorts the list by recency.
+ * `touch_workspace` records it and the refresh re-sorts the unpinned rows by
+ * recency; pinned rows stay in their slots.
  */
 async function handleSelectWorkspace(workspace: WorkspaceInfo) {
   emit("select", workspace);
@@ -274,6 +323,7 @@ async function handleSelectWorkspace(workspace: WorkspaceInfo) {
  * would rewrite recency for an action that changed nothing.
  */
 async function handleActivateWorkspace(workspace: WorkspaceInfo) {
+  if (consumeSuppressedActivation()) return;
   toggleExpanded(workspace.id);
   if (workspace.id !== props.activeWorkspaceId) {
     await handleSelectWorkspace(workspace);
@@ -534,6 +584,181 @@ async function handleTogglePin(workspace: WorkspaceInfo) {
   } finally {
     pinPendingId.value = null;
   }
+}
+
+/** v7: a pinned row can be dragged/moved only over the full list. */
+function workspaceCanReorder(workspace: WorkspaceInfo): boolean {
+  return pinnedReorderEnabled.value && workspace.pinned;
+}
+
+/** Whether `workspace` has a pinned neighbour in that direction. */
+function workspaceCanMove(
+  workspace: WorkspaceInfo,
+  direction: "up" | "down",
+): boolean {
+  if (!workspaceCanReorder(workspace)) return false;
+  const ids = pinnedIdsOf(workspaces.value);
+  const index = ids.indexOf(workspace.id);
+  if (index === -1) return false;
+  return direction === "up" ? index > 0 : index < ids.length - 1;
+}
+
+/**
+ * v7: persists one new pinned ID sequence. The optimistic list already applies
+ * it to the pinned slots so the row moves under the pointer; the command's
+ * answer replaces it with the store's truth. A failed write rolls the list back.
+ */
+async function commitPinnedOrder(nextPinnedIds: number[] | null) {
+  if (
+    nextPinnedIds === null ||
+    reorderingPinned.value ||
+    !pinnedReorderEnabled.value
+  ) {
+    return;
+  }
+  const previous = workspaces.value;
+  workspaces.value = applyPinnedOrder(previous, nextPinnedIds);
+  reorderingPinned.value = true;
+  workspaceError.value = null;
+  try {
+    const next = await reorderPinnedWorkspaces(nextPinnedIds);
+    workspaces.value = next;
+    const active = next.find((workspace) => workspace.id === props.activeWorkspaceId);
+    emit("select", active ?? next[0] ?? null);
+  } catch (cause) {
+    workspaces.value = previous;
+    workspaceError.value = commandErrorMessage(cause);
+  } finally {
+    reorderingPinned.value = false;
+  }
+}
+
+function handleMovePinnedUp(workspace: WorkspaceInfo) {
+  void commitPinnedOrder(
+    stepPinnedWorkspace(workspaces.value, workspace.id, "up"),
+  );
+}
+
+function handleMovePinnedDown(workspace: WorkspaceInfo) {
+  void commitPinnedOrder(
+    stepPinnedWorkspace(workspaces.value, workspace.id, "down"),
+  );
+}
+
+const DRAG_THRESHOLD_PX = 4;
+interface PinnedDrag {
+  id: number;
+  startX: number;
+  startY: number;
+  moved: boolean;
+}
+let pinnedDrag: PinnedDrag | null = null;
+/** Set when a drag ends, so its trailing click does not select or expand a row. */
+let suppressWorkspaceActivate = false;
+let suppressActivateTimer: number | null = null;
+
+function stopPinnedDrag() {
+  window.removeEventListener("pointermove", handlePinnedDragMove);
+  window.removeEventListener("pointerup", handlePinnedDragEnd);
+  window.removeEventListener("pointercancel", handlePinnedDragCancel);
+  pinnedDrag = null;
+  draggingWorkspaceId.value = null;
+  document.body.style.userSelect = "";
+}
+
+/** A drag only matters once the pointer left its click slop. */
+function handlePinnedDragStart(workspace: WorkspaceInfo, event: PointerEvent) {
+  if (!workspaceCanReorder(workspace) || event.button !== 0) return;
+  stopPinnedDrag();
+  pinnedDrag = {
+    id: workspace.id,
+    startX: event.clientX,
+    startY: event.clientY,
+    moved: false,
+  };
+  window.addEventListener("pointermove", handlePinnedDragMove);
+  window.addEventListener("pointerup", handlePinnedDragEnd);
+  window.addEventListener("pointercancel", handlePinnedDragCancel);
+}
+
+function handlePinnedDragMove(event: PointerEvent) {
+  const drag = pinnedDrag;
+  if (drag === null) return;
+  if (!drag.moved) {
+    const distance = Math.hypot(
+      event.clientX - drag.startX,
+      event.clientY - drag.startY,
+    );
+    if (distance < DRAG_THRESHOLD_PX) return;
+    drag.moved = true;
+    draggingWorkspaceId.value = drag.id;
+    document.body.style.userSelect = "none";
+  }
+  event.preventDefault();
+}
+
+function handlePinnedDragCancel() {
+  stopPinnedDrag();
+}
+
+/**
+ * The pinned row under the pointer, with the row's midpoint deciding whether
+ * the drop lands before or after it. Unpinned rows are never drop targets:
+ * reordering must not pull an unpinned row into the pinned slots.
+ */
+function pinnedDropTargetAt(
+  clientX: number,
+  clientY: number,
+): { id: number; position: DropPosition } | null {
+  const element = document.elementFromPoint(clientX, clientY);
+  const row = element?.closest<HTMLElement>("[data-workspace-id]");
+  if (!row) return null;
+  const id = Number(row.dataset.workspaceId);
+  const workspace = workspaces.value.find((item) => item.id === id);
+  if (workspace === undefined || !workspace.pinned) return null;
+  const rect = row.getBoundingClientRect();
+  const position: DropPosition =
+    clientY < rect.top + rect.height / 2 ? "before" : "after";
+  return { id, position };
+}
+
+function handlePinnedDragEnd(event: PointerEvent) {
+  const drag = pinnedDrag;
+  const moved = drag?.moved === true;
+  if (drag !== null && moved) {
+    // The click that follows pointerup is the end of this drag, not a row click.
+    suppressWorkspaceActivate = true;
+    if (suppressActivateTimer !== null) {
+      window.clearTimeout(suppressActivateTimer);
+    }
+    suppressActivateTimer = window.setTimeout(() => {
+      suppressWorkspaceActivate = false;
+      suppressActivateTimer = null;
+    }, 0);
+
+    const target = pinnedDropTargetAt(event.clientX, event.clientY);
+    if (target !== null && target.id !== drag.id) {
+      void commitPinnedOrder(
+        movePinnedWorkspace(
+          workspaces.value,
+          drag.id,
+          target.id,
+          target.position,
+        ),
+      );
+    }
+  }
+  stopPinnedDrag();
+}
+
+function consumeSuppressedActivation(): boolean {
+  if (!suppressWorkspaceActivate) return false;
+  suppressWorkspaceActivate = false;
+  if (suppressActivateTimer !== null) {
+    window.clearTimeout(suppressActivateTimer);
+    suppressActivateTimer = null;
+  }
+  return true;
 }
 
 /**
@@ -849,6 +1074,11 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  stopPinnedDrag();
+  if (suppressActivateTimer !== null) {
+    window.clearTimeout(suppressActivateTimer);
+    suppressActivateTimer = null;
+  }
   if (unsubscribeWorkspacesChanged !== null) {
     unsubscribeWorkspacesChanged();
     unsubscribeWorkspacesChanged = null;
@@ -982,6 +1212,23 @@ onUnmounted(() => {
           {{ t("sidebar.workspaces") }}
         </span>
         <div class="flex items-center gap-0.5">
+          <!-- Current model of the session being viewed, beside the search
+               control so it stays visible while the drawer is expanded. Hides
+               with no session or while the pair is unknown. -->
+          <Tooltip v-if="activeModelLabel !== ''">
+            <TooltipTrigger as-child>
+              <span
+                class="max-w-28 truncate rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                :aria-label="t('sidebar.currentModel')"
+                :title="activeModelPair"
+              >
+                {{ activeModelLabel }}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              {{ t("sidebar.currentModel") }}: {{ activeModelPair }}
+            </TooltipContent>
+          </Tooltip>
           <!-- Search: toggles the field below instead of it always taking room. -->
           <Button
             variant="ghost"
@@ -1056,8 +1303,12 @@ onUnmounted(() => {
           <SidebarMenuItem
             v-for="workspace in visibleWorkspaces"
             :key="workspace.id"
+            :data-workspace-id="workspace.id"
             class="overflow-hidden rounded-lg border border-sidebar-border bg-card/60 transition-colors group-data-[collapsible=icon]:border-transparent group-data-[collapsible=icon]:bg-transparent"
-            :class="workspace.id === activeWorkspaceId ? 'border-border bg-card' : ''"
+            :class="[
+              workspace.id === activeWorkspaceId ? 'border-border bg-card' : '',
+              draggingWorkspaceId === workspace.id ? 'opacity-60' : '',
+            ]"
           >
             <WorkspaceRow
               :workspace="workspace"
@@ -1065,8 +1316,15 @@ onUnmounted(() => {
               :expanded="isExpanded(workspace.id)"
               :edit-mode="editMode"
               :pin-pending="pinPendingId === workspace.id"
+              :can-reorder="workspaceCanReorder(workspace)"
+              :can-move-up="workspaceCanMove(workspace, 'up')"
+              :can-move-down="workspaceCanMove(workspace, 'down')"
+              :dragging="draggingWorkspaceId === workspace.id"
               @activate="handleActivateWorkspace(workspace)"
               @toggle-pin="handleTogglePin(workspace)"
+              @move-up="handleMovePinnedUp(workspace)"
+              @move-down="handleMovePinnedDown(workspace)"
+              @drag-start="handlePinnedDragStart(workspace, $event)"
               @worktrees="openWorktreesDialog(workspace)"
               @edit="openEditDialog(workspace)"
               @remove="handleRemoveWorkspace(workspace)"

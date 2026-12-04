@@ -17,6 +17,12 @@ export interface WorkspaceInfo {
    * first touch. It is the recency source for the "Recent" filter.
    */
   lastUsedAt: string | null;
+  /**
+   * Absolute slot in the default workspace list for pinned workspaces, or
+   * `null` for unpinned rows. A pinned space keeps this slot when selected and
+   * can be reordered manually.
+   */
+  pinOrder: number | null;
 }
 
 /**

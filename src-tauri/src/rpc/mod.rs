@@ -367,6 +367,45 @@ fn with_turn_report(mut event: AgentEvent) -> AgentEvent {
     event
 }
 
+/// The chat renders text and tool metadata, not tool images. Pi already owns
+/// the original result, so avoid cloning its image data across Tauri for each
+/// of the events that repeats it. Leave user attachments alone.
+fn omit_tool_images(kind: &str, event: &mut Value) {
+    fn strip(result: &mut Value) {
+        if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+            content.retain(|block| block.get("type").and_then(Value::as_str) != Some("image"));
+        }
+    }
+
+    match kind {
+        "tool_execution_end" | "tool_execution_update" => {
+            let key = if kind == "tool_execution_end" {
+                "result"
+            } else {
+                "partialResult"
+            };
+            if let Some(result) = event.get_mut(key) {
+                strip(result);
+            }
+        }
+        "turn_end" => {
+            if let Some(results) = event.get_mut("toolResults").and_then(Value::as_array_mut) {
+                results.iter_mut().for_each(strip);
+            }
+        }
+        "agent_end" => {
+            if let Some(messages) = event.get_mut("messages").and_then(Value::as_array_mut) {
+                for message in messages {
+                    if message.get("role").and_then(Value::as_str) == Some("toolResult") {
+                        strip(message);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One answer to an `extension_ui_request`, exactly as the webview sends it
 /// across the bridge (S3): a chosen/typed value, a confirmation, or a cancel.
 /// Mirrors `UiAnswer` in `src/contracts/types.ts`.
@@ -495,7 +534,7 @@ impl FrameCodec {
         if line.is_empty() {
             return None;
         }
-        let value: Value = match serde_json::from_str(line) {
+        let mut value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(err) => {
                 return Some(Frame::InvalidLine {
@@ -532,6 +571,7 @@ impl FrameCodec {
                 }),
             };
         }
+        omit_tool_images(&kind, &mut value);
         match serde_json::from_value::<AgentEvent>(value) {
             Ok(event) => {
                 // `extension_ui_request` is one wire type for ten methods. Only
@@ -1032,6 +1072,43 @@ mod tests {
         // Nothing is left buffered after a flush.
         assert!(codec.finish().is_empty());
         assert!(codec.push_bytes(b"{\"type\":\"turn_start\"}\n").len() == 1);
+    }
+
+    #[test]
+    fn tool_images_do_not_cross_the_live_chat_bridge() {
+        let content = json!([
+            {"type":"text", "text":"screenshot.png"},
+            {"type":"image", "data":"inline-image-bytes", "mimeType":"image/png"}
+        ]);
+        let tool_result = json!({
+            "role":"toolResult", "content": content, "details":{"status":"done"}
+        });
+        let user = json!({"role":"user", "content": content});
+        let mut codec = FrameCodec::new();
+        for (frame, path) in [
+            (
+                json!({"type":"tool_execution_update", "toolName":"read", "toolCallId":"c", "partialResult": tool_result}),
+                "/partialResult",
+            ),
+            (
+                json!({"type":"tool_execution_end", "toolName":"read", "toolCallId":"c", "isError":false, "result": tool_result}),
+                "/result",
+            ),
+            (json!({"type":"turn_end", "toolResults":[tool_result]}), "/toolResults/0"),
+            (json!({"type":"agent_end", "messages":[tool_result, user]}), "/messages/0"),
+        ] {
+            let frames = codec.push_bytes(format!("{frame}\n").as_bytes());
+            let [Frame::Event(event)] = frames.as_slice() else {
+                panic!("expected one event, got {frames:?}");
+            };
+            let forwarded = serde_json::to_value(event).expect("serialize event");
+            let result = forwarded.pointer(path).expect("tool result retained");
+            assert_eq!(result["content"], json!([content[0]]));
+            assert_eq!(result["details"], tool_result["details"]);
+            if frame["type"] == "agent_end" {
+                assert_eq!(forwarded["messages"][1], user, "preserve user images");
+            }
+        }
     }
 
     #[test]

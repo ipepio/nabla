@@ -169,10 +169,11 @@ impl AcpSessionHandle {
         if let Ok(mut s) = self.status.lock() {
             *s = new_status;
         }
-        if let Some(ref e) = error
-            && let Ok(mut le) = self.last_error.lock()
-        {
-            *le = Some(e.clone());
+        // Always replace, including `None`: a status that no longer carries an
+        // error must not keep showing the one a previous, already-solved
+        // rejection left behind.
+        if let Ok(mut le) = self.last_error.lock() {
+            *le = error.clone();
         }
         (self.sink)(
             &self.session_key,
@@ -390,6 +391,13 @@ impl AcpManager {
             .map(|h| h.agent_id.clone())
     }
 
+    /// The model id the live ACP session last confirmed. `default` means the
+    /// agent's own default was selected and no `session/set_model` was needed.
+    pub fn model_id_for_session(&self, session_key: &str) -> Option<String> {
+        let handle = self.sessions.lock().ok()?.get(session_key).cloned()?;
+        handle.model_id.lock().ok().map(|model| model.clone())
+    }
+
     /// Returns true and clears the dirty flag if ACP wrote turns to this
     /// session's JSONL since the core engine last read it.
     pub fn take_dirty_for_core(&self, session_key: &str) -> bool {
@@ -467,7 +475,8 @@ impl AcpManager {
                     && model_id != "default"
                     && let Err(err) = existing.apply_model(model_id)
                 {
-                    existing.set_status(RuntimeStatus::Ready, Some(err));
+                    existing.set_status(RuntimeStatus::Ready, Some(err.clone()));
+                    return Err(err);
                 }
                 return Ok(());
             }
@@ -523,7 +532,9 @@ impl AcpManager {
 
         let handle = Arc::new(AcpSessionHandle {
             agent_id: spec.id.clone(),
-            model_id: Mutex::new(model_id.to_string()),
+            // `default` until `session/set_model` really succeeds: a request that
+            // fails must never leave the handle claiming the model it asked for.
+            model_id: Mutex::new("default".to_string()),
             pid,
             acp_session_id: Mutex::new(None),
             stdin: Mutex::new(Some(stdin)),
@@ -674,7 +685,12 @@ impl AcpManager {
                     },
                 );
 
-                if let Ok(mut map) = sessions_map.lock() {
+                // Remove only this child's own entry: a replacement spawned under
+                // the same key while this stdout thread was still draining must not
+                // be evicted by the child that just died.
+                if let Ok(mut map) = sessions_map.lock()
+                    && map.get(&h.session_key).is_some_and(|cur| Arc::ptr_eq(cur, &h))
+                {
                     map.remove(&h.session_key);
                 }
             });
@@ -811,7 +827,12 @@ impl AcpManager {
             model_warning = Some(err);
         }
 
-        handle.set_status(RuntimeStatus::Ready, model_warning);
+        handle.set_status(RuntimeStatus::Ready, model_warning.clone());
+        // A child whose model the agent rejected is not a successful spawn: the
+        // caller has to hear it instead of trusting a status.error it never reads.
+        if let Some(err) = model_warning {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1005,6 +1026,92 @@ impl AcpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A minimal ACP agent: answers the handshake, then rejects every
+    /// `session/set_model`. Enough to prove that a rejected model is not a
+    /// successful spawn and is never adopted as the handle's model.
+    const FAKE_ACP_REJECTING_MODEL: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=`printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'`
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+    *'"method":"session/set_model"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"model rejected"}}\n' "$id" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_session_propagates_a_rejected_model_without_claiming_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nabla-acp-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-acp.sh");
+        std::fs::write(&script, FAKE_ACP_REJECTING_MODEL).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let agents = catalog::save_custom_agent(
+            &dir,
+            catalog::CustomAcpAgentDraft {
+                name: "Rejecting ACP".to_string(),
+                command: script.to_string_lossy().to_string(),
+                args: Vec::new(),
+                login_command: None,
+                login_args: Vec::new(),
+            },
+        )
+        .expect("register the fake agent");
+        let agent_id = agents
+            .iter()
+            .find(|agent| agent.custom)
+            .expect("the custom agent is listed")
+            .id
+            .clone();
+
+        let sink: crate::process::EventSink = Arc::new(|_, _| {});
+        let manager = AcpManager::new(sink, dir.clone(), dir.clone());
+        let err = manager
+            .spawn_session(
+                "s1",
+                &agent_id,
+                "wire-low",
+                &dir,
+                dir.join("session.jsonl"),
+                None,
+            )
+            .expect_err("a rejected set_model must be an error");
+        assert!(
+            err.contains("rejected") || err.contains("wire-low"),
+            "the error carries the agent's rejection: {err}"
+        );
+        assert_eq!(
+            manager.model_id_for_session("s1").as_deref(),
+            Some("default"),
+            "a failed switch never becomes the handle's model"
+        );
+        assert!(
+            manager
+                .status("s1")
+                .and_then(|snapshot| snapshot.error)
+                .is_some(),
+            "the rejection stays visible on the session"
+        );
+
+        manager.stop_session("s1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn acp_system_context_respects_delegation_orchestration_and_mcp_flags() {

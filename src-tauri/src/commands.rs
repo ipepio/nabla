@@ -25,7 +25,9 @@ use crate::providers::{
 use crate::rpc::{AgentEvent, RuntimeStatus, UiAnswer};
 use crate::settings::{self, PermissionMode, Settings};
 use crate::shell::{self, ShellSession, ShellSessions, ShellSink};
-use crate::store::{ProviderStatusRow, SessionNew, SessionRow, Store, StoreResult, Workspace};
+use crate::store::{
+    ProviderStatusRow, SessionModelPair, SessionNew, SessionRow, Store, StoreResult, Workspace,
+};
 use crate::workspace::{FsEntry, FsPreview, GitEntry};
 
 /// State shared with every command: the SQLite store (app-owned state), the
@@ -183,8 +185,9 @@ fn workspace_by_id(store: &Store, workspace_id: i64) -> Result<Workspace, String
         .ok_or_else(|| unknown_workspace(workspace_id))
 }
 
-/// S8: pins or unpins one space for the "Pinned" filter. Returns the updated row;
-/// an id that changes no row is an error, not a silent success.
+/// S8/v7: pins or unpins one space. Pinning freezes the slot it currently
+/// occupies instead of moving it; returns the updated row, and an id that
+/// changes no row is an error, not a silent success.
 #[tauri::command]
 pub fn set_workspace_pinned(
     state: State<'_, AppState>,
@@ -199,6 +202,20 @@ pub fn set_workspace_pinned(
         return Err(unknown_workspace(workspace_id));
     }
     workspace_by_id(&state.store, workspace_id)
+}
+
+/// v7: persists the manual order of pinned workspaces and returns the refreshed
+/// workspace list so the sidebar updates from the single source of truth.
+#[tauri::command]
+pub fn reorder_pinned_workspaces(
+    state: State<'_, AppState>,
+    workspace_ids: Vec<i64>,
+) -> Result<Vec<Workspace>, String> {
+    state
+        .store
+        .reorder_pinned_workspaces(&workspace_ids)
+        .map_err(display_err)?;
+    state.store.list_workspaces().map_err(display_err)
 }
 
 /// S8: records that the space was just used ("Recientes"). Returns the updated
@@ -679,10 +696,10 @@ pub struct SessionStatusDto {
     pub error: Option<String>,
 }
 
-/// The model one live session is really running, as pi answered `set_model`
-/// (S2 of `models-by-provider.md`). pi answers with its own `Model`, so the
-/// provider and the id are the ones the child resolved — an alias becomes the
-/// model it names — and the panel can trust this instead of its own echo.
+/// The model one session uses (S2 of `models-by-provider.md`, v8). A live child
+/// answers with its own `Model`, so an alias becomes the model it names; a
+/// paused or spawning session answers from its persisted pair. Either way the
+/// panel gets the choice of this id, never the global selector.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionModelInfo {
@@ -693,6 +710,245 @@ pub struct SessionModelInfo {
     /// Human label. pi always sends one; a blank falls back to the id so the
     /// selector never shows an empty name.
     pub name: String,
+}
+
+/// Paths the session-model metadata reads. One struct so the command and its
+/// tests resolve names the same way instead of each assembling pi's catalogues.
+struct SessionModelLookup<'a> {
+    store: &'a Store,
+    config_dir: &'a Path,
+    data_dir: &'a Path,
+    models: &'a Path,
+    catalog: &'a Path,
+    credentials: &'a Path,
+    /// Live core supervisor, when the caller wants the child's own answer.
+    runtime: Option<&'a ProcessManager>,
+    /// Live ACP supervisor, for the same question on an ACP session.
+    acp: Option<&'a crate::acp::AcpManager>,
+}
+
+/// The per-session pair resolved from the store, or fixed once from pi's JSONL
+/// and then the global settings. A stored row always wins, including while the
+/// session is stopped or spawning: that is what makes the answer exact for one
+/// id instead of "whatever the selector says today".
+fn resolve_session_model_pair(
+    store: &Store,
+    config_dir: &Path,
+    row: &SessionRow,
+) -> Result<SessionModelPair, String> {
+    if let Some(pair) = store.session_model(row.id).map_err(display_err)? {
+        return Ok(pair);
+    }
+
+    // A legacy session is the only case that reads pi's file: `model_change`
+    // and valid ACP response metadata are the evidence of what it last ran.
+    let from_file = crate::acp::transcript::latest_model_signal(Path::new(&row.pi_session_path));
+    let candidate = match from_file {
+        Some((provider, model)) => {
+            // An ACP turn records the wire id the agent used (`…-low`, `…-max`),
+            // while the catalogue and the picker speak base ids. `default` is a
+            // real choice and is kept untouched.
+            let model = if crate::acp::catalog::acp_agent_id(&provider).is_some()
+                && model != "default"
+            {
+                crate::acp::catalog::split_effort_suffix(&model, &model).0
+            } else {
+                model
+            };
+            SessionModelPair { provider, model }
+        }
+        None => {
+            // Last fallback for a legacy row with no signal. It is fixed below,
+            // so a later global change never rewrites this session's history.
+            let settings = settings::load(&settings_file(config_dir)).map_err(display_err)?;
+            if settings.provider.trim().is_empty() || settings.model.trim().is_empty() {
+                return Err(format!(
+                    "cannot resolve the model of session {}: no model signal and no global default",
+                    row.id
+                ));
+            }
+            SessionModelPair {
+                provider: settings.provider,
+                model: settings.model,
+            }
+        }
+    };
+
+    store
+        .ensure_session_model(row.id, &candidate.provider, &candidate.model)
+        .map_err(display_err)?
+        .ok_or_else(|| unknown_session(&row.id.to_string()))
+}
+
+/// Human label of a pair, read from pi's catalogues when they know it. A model
+/// the catalogues do not list keeps its id: a label is never invented.
+fn model_display_name(
+    provider: &str,
+    model_id: &str,
+    models: &Path,
+    catalog: &Path,
+    credentials: &Path,
+    data_dir: &Path,
+) -> String {
+    if model_id == "default"
+        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(provider)
+        && let Ok(spec) = crate::acp::catalog::resolve_launch(data_dir, agent_id)
+    {
+        return spec.name;
+    }
+    let mut providers =
+        crate::providers::read_provider_models_with_catalog(models, catalog, credentials)
+            .unwrap_or_default();
+    providers.extend(crate::acp::catalog::provider_models(data_dir));
+    if let Some(model) = providers
+        .iter()
+        .find(|entry| entry.provider == provider)
+        .and_then(|entry| entry.models.iter().find(|model| model.id == model_id))
+        && !model.name.trim().is_empty()
+    {
+        return model.name.clone();
+    }
+    model_id.to_string()
+}
+
+/// The model a live core child names on `get_state`. `None` when it is not
+/// live or does not answer with a complete model: the caller then falls back to
+/// the session's persisted pair instead of inventing one.
+fn live_core_model_info(runtime: &ProcessManager, key: &str) -> Option<SessionModelInfo> {
+    let status = runtime.status(key)?.status;
+    if !matches!(status, RuntimeStatus::Ready | RuntimeStatus::Running) {
+        return None;
+    }
+    let response = runtime
+        .send(key, "get_state", serde_json::Map::new())
+        .ok()?;
+    if !response.success {
+        return None;
+    }
+    let model = response.data.as_ref()?.get("model")?;
+    let info = model_info_from_data(Some(model), "", "");
+    if info.provider.trim().is_empty() || info.id.trim().is_empty() {
+        return None;
+    }
+    Some(info)
+}
+
+fn live_acp_model_info(
+    lookup: &SessionModelLookup<'_>,
+    key: &str,
+) -> Option<SessionModelInfo> {
+    let acp = lookup.acp?;
+    let snapshot = acp.status(key)?;
+    if !matches!(snapshot.status, RuntimeStatus::Ready | RuntimeStatus::Running) {
+        return None;
+    }
+    let agent_id = acp.agent_id_for_session(key)?;
+    let live = acp.model_id_for_session(key)?;
+    let model = if live == "default" {
+        live
+    } else {
+        crate::acp::catalog::split_effort_suffix(&live, &live).0
+    };
+    let provider = crate::acp::catalog::runtime_key(&agent_id);
+    Some(SessionModelInfo {
+        name: model_display_name(
+            &provider,
+            &model,
+            lookup.models,
+            lookup.catalog,
+            lookup.credentials,
+            lookup.data_dir,
+        ),
+        provider,
+        id: model,
+    })
+}
+
+/// The body of `get_session_model`: resolve exactly one indexed session of one
+/// workspace. A live child answers first; otherwise the session's own pair wins
+/// over the global selector.
+fn session_model_info_for(
+    lookup: &SessionModelLookup<'_>,
+    workspace_id: i64,
+    session_id: i64,
+) -> Result<SessionModelInfo, String> {
+    ensure_session_in_workspace(lookup.store, workspace_id, session_id)?;
+    let row = lookup
+        .store
+        .session_by_id(session_id)
+        .map_err(display_err)?
+        .ok_or_else(|| unknown_session(&session_id.to_string()))?;
+    let pair = resolve_session_model_pair(lookup.store, lookup.config_dir, &row)?;
+    let key = row.id.to_string();
+
+    // A live child is the only authority on the model it really runs: pi may
+    // have written its own `model_change`, and an ACP agent may have answered
+    // with a wire id. That answer is returned and fixed on the session row.
+    let live = lookup
+        .runtime
+        .and_then(|runtime| live_core_model_info(runtime, &key))
+        .or_else(|| live_acp_model_info(lookup, &key));
+    if let Some(info) = live {
+        if info.provider != pair.provider || info.id != pair.model {
+            let _ = lookup.store.set_session_model(row.id, &info.provider, &info.id);
+        }
+        return Ok(info);
+    }
+
+    Ok(SessionModelInfo {
+        name: model_display_name(
+            &pair.provider,
+            &pair.model,
+            lookup.models,
+            lookup.catalog,
+            lookup.credentials,
+            lookup.data_dir,
+        ),
+        provider: pair.provider,
+        id: pair.model,
+    })
+}
+
+/// S2: the human's new model, applied to this session without a respawn when it
+/// is live and persisted as this session's choice in every case. A stopped
+/// session is a write only; its next open uses the pair.
+#[derive(Clone)]
+struct SessionModelSwitchEnv {
+    store: Store,
+    runtime: ProcessManager,
+    acp: crate::acp::AcpManager,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    mcp_registration: Arc<RegistrationGate>,
+    mcp: Option<crate::mcp_server::Endpoint>,
+    models: PathBuf,
+    catalog: PathBuf,
+    credentials: PathBuf,
+}
+
+impl SessionModelSwitchEnv {
+    fn display_name(&self, provider: &str, model_id: &str) -> String {
+        model_display_name(
+            provider,
+            model_id,
+            &self.models,
+            &self.catalog,
+            &self.credentials,
+            &self.data_dir,
+        )
+    }
+
+    fn persist(&self, session_id: i64, provider: &str, model_id: &str) -> Result<(), String> {
+        if self
+            .store
+            .set_session_model(session_id, provider, model_id)
+            .map_err(display_err)?
+        {
+            Ok(())
+        } else {
+            Err(unknown_session(&session_id.to_string()))
+        }
+    }
 }
 
 /// Stem of the session file for one start: `<workspace>-<ts>`.
@@ -799,6 +1055,12 @@ struct SessionSpawn {
     thinking: Option<String>,
     pi_session_path: PathBuf,
     workspace_path: PathBuf,
+    /// v8: the session's own pair can change between the answer `start_session`
+    /// gave and the detached spawn. When these are present, `run` re-reads it
+    /// immediately before spawning and picks the engine from that answer.
+    store: Option<Store>,
+    acp: Option<crate::acp::AcpManager>,
+    mcp: Option<crate::mcp_server::Endpoint>,
 }
 
 impl SessionSpawn {
@@ -812,6 +1074,53 @@ impl SessionSpawn {
     /// never silent. `Err` only means the attempt could not be made at all (a
     /// live process under the same key), and that process reports for it.
     fn run(self) {
+        // v8: the pair is re-read here, not trusted from the preparation that
+        // answered `start_session`: a switch made while the row was `spawning`
+        // must decide this spawn too, or two engines could write the same JSONL.
+        if let (Some(store), Some(acp)) = (self.store.as_ref(), self.acp.as_ref())
+            && let Some(pair) = self
+                .key
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| store.session_model(id).ok().flatten())
+        {
+            if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
+                // Never a core child and an ACP child on one transcript. The core
+                // supervisor is the authority for its own writer.
+                if self.runtime.status(&self.key).is_none() && !acp.has_session(&self.key) {
+                    let wire_model = crate::acp::catalog::resolve_wire_model(
+                        agent_id,
+                        &pair.model,
+                        self.thinking.as_deref(),
+                    );
+                    let _ = acp.spawn_session(
+                        &self.key,
+                        agent_id,
+                        &wire_model,
+                        &self.workspace_path,
+                        self.pi_session_path.clone(),
+                        self.mcp.as_ref(),
+                    );
+                }
+                return;
+            }
+            if acp.has_session(&self.key) {
+                return;
+            }
+            let _ = self.runtime.spawn(
+                &self.key,
+                &self.pi_binary,
+                &self.pi_session_path,
+                SessionModel {
+                    provider: &pair.provider,
+                    model: &pair.model,
+                    thinking: self.thinking.as_deref(),
+                },
+                &self.workspace_path,
+            );
+            return;
+        }
+
         let _ = self.runtime.spawn(
             &self.key,
             &self.pi_binary,
@@ -913,6 +1222,13 @@ fn prepare_session_start(
         })
         .map_err(display_err)?;
 
+    // v8: a new session snapshots the global pair exactly once. From here on its
+    // model belongs to this row, so a later settings change cannot rewrite a
+    // conversation that is already running under another model.
+    store
+        .set_session_model(row.id, &settings.provider, &settings.model)
+        .map_err(display_err)?;
+
     let session = SessionDto {
         session_id: row.id.to_string(),
         workspace_id,
@@ -935,6 +1251,11 @@ fn prepare_session_start(
         thinking,
         pi_session_path,
         workspace_path: PathBuf::from(workspace.path),
+        // Filled by `start_session` before the detached boot; a test or the
+        // command probe may leave them empty and keep the prepared pair.
+        store: None,
+        acp: None,
+        mcp: None,
     };
     Ok(PendingSessionStart { session, spawn })
 }
@@ -961,20 +1282,22 @@ fn set_active_session_path(state: &AppState, path: &str) {
 /// against the session's JSONL file so turns written by an ACP agent are
 /// loaded natively into Nabla's core engine.
 fn reload_core_session_sync(
-    state: &AppState,
+    store: &Store,
+    runtime: &ProcessManager,
+    config_dir: &Path,
+    mcp_registration: &Arc<RegistrationGate>,
     workspace_id: i64,
     session_id: i64,
     provider: &str,
     model_id: &str,
 ) -> Result<(), String> {
     let key = session_id.to_string();
-    let _ = state.runtime.stop_and_wait(&key);
-    let row = session_row_by_id(&state.store, &key)?;
-    let workspace = workspace_by_id(&state.store, workspace_id)?;
-    let settings = settings::load(&settings_path(state)).map_err(display_err)?;
-    await_mcp_registration(&state.mcp_registration);
-    let report = state
-        .runtime
+    let _ = runtime.stop_and_wait(&key);
+    let row = session_row_by_id(store, &key)?;
+    let workspace = workspace_by_id(store, workspace_id)?;
+    let settings = settings::load(&settings_file(config_dir)).map_err(display_err)?;
+    await_mcp_registration(mcp_registration);
+    let report = runtime
         .spawn(
             &key,
             &settings.pi_binary,
@@ -994,13 +1317,133 @@ fn reload_core_session_sync(
     Ok(())
 }
 
+/// Waits a short, bounded time for a core child that is still `spawning` to
+/// reach a usable state. A model switch made during that window is persisted,
+/// and this is what turns "applies on reopen" into an applied choice.
+fn wait_for_core_status(runtime: &ProcessManager, key: &str) -> Option<crate::process::SessionSnapshot> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = runtime.status(key)?;
+        if !matches!(snapshot.status, RuntimeStatus::Spawning)
+            || std::time::Instant::now() >= deadline
+        {
+            return Some(snapshot);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The same bounded wait for an ACP child, whose own handshake sets it `ready`.
+fn wait_for_acp_status(
+    acp: &crate::acp::AcpManager,
+    key: &str,
+) -> Option<crate::acp::AcpStatusSnapshot> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = acp.status(key)?;
+        if !matches!(snapshot.status, RuntimeStatus::Spawning)
+            || std::time::Instant::now() >= deadline
+        {
+            return Some(snapshot);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Reuses a live core child only when it already runs the session's pair. A
+/// mismatch is switched in place, and the resolved answer is what this session
+/// stores from then on. `false` means another engine is the right one.
+fn align_core_live(
+    store: &Store,
+    runtime: &ProcessManager,
+    key: &str,
+    row: &SessionRow,
+    pair: &SessionModelPair,
+) -> Result<bool, String> {
+    if crate::acp::catalog::acp_agent_id(&pair.provider).is_some() {
+        // A core child must not keep writing a transcript an ACP turn now owns.
+        let _ = runtime.stop_and_wait(key);
+        return Ok(false);
+    }
+    let Some(snapshot) = wait_for_core_status(runtime, key) else {
+        return Ok(false);
+    };
+    if !matches!(snapshot.status, RuntimeStatus::Ready | RuntimeStatus::Running) {
+        return Ok(false);
+    }
+    if let Some(current) = live_core_model_info(runtime, key)
+        && (current.provider != pair.provider || current.id != pair.model)
+    {
+        let info = set_session_model_for(runtime, key, &pair.provider, &pair.model)?;
+        store
+            .set_session_model(row.id, &info.provider, &info.id)
+            .map_err(display_err)?;
+    }
+    Ok(true)
+}
+
+/// Reuses a live ACP child only when it already runs the session's pair. The
+/// comparison uses the base id, so a persisted effort in the session is not
+/// overwritten by a global `settings.json` level.
+fn align_acp_live(
+    store: &Store,
+    acp: &crate::acp::AcpManager,
+    config_dir: &Path,
+    key: &str,
+    row: &SessionRow,
+    pair: &SessionModelPair,
+) -> Result<bool, String> {
+    let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) else {
+        acp.stop_session(key);
+        return Ok(false);
+    };
+    if acp.agent_id_for_session(key).as_deref() != Some(agent_id) {
+        acp.stop_session(key);
+        return Ok(false);
+    }
+    let Some(snapshot) = wait_for_acp_status(acp, key) else {
+        return Ok(false);
+    };
+    if !matches!(snapshot.status, RuntimeStatus::Ready | RuntimeStatus::Running) {
+        return Ok(false);
+    }
+    let Some(live) = acp.model_id_for_session(key) else {
+        return Ok(false);
+    };
+    let current = if live == "default" {
+        live
+    } else {
+        crate::acp::catalog::split_effort_suffix(&live, &live).0
+    };
+    if current != pair.model {
+        if pair.model == "default" {
+            // No protocol call undoes a concrete `session/set_model`: the caller
+            // reopens this session on the agent's own default.
+            acp.stop_session(key);
+            return Ok(false);
+        }
+        let effort = settings::load(&settings_file(config_dir))
+            .ok()
+            .and_then(|s| s.thinking().map(str::to_string));
+        let wire = crate::acp::catalog::resolve_wire_model(
+            agent_id,
+            &pair.model,
+            effort.as_deref(),
+        );
+        acp.set_model(key, &wire)?;
+        store
+            .set_session_model(row.id, &pair.provider, &pair.model)
+            .map_err(display_err)?;
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn start_session(
     state: State<'_, AppState>,
     workspace_id: i64,
 ) -> Result<SessionDto, String> {
-    let loaded_settings = settings::load(&settings_path(&state)).ok();
-    let PendingSessionStart { session, spawn } = prepare_session_start(
+    let PendingSessionStart { session, mut spawn } = prepare_session_start(
         &state.store,
         &state.config_dir,
         &state.data_dir,
@@ -1009,31 +1452,14 @@ pub async fn start_session(
     )?;
     set_active_session_path(&state, &session.pi_session_path);
 
-    if let Some(ref s) = loaded_settings
-        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(&s.provider).map(str::to_string)
-    {
-        let acp = state.acp.clone();
-        let mcp = state.mcp_endpoint.clone();
-        let session_key = session.session_id.clone();
-        let model_id =
-            crate::acp::catalog::resolve_wire_model(&agent_id, &s.model, s.thinking());
-        let cwd = spawn.workspace_path.clone();
-        let transcript_path = PathBuf::from(&session.pi_session_path);
-        tauri::async_runtime::spawn(async move {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _ = acp.spawn_session(
-                    &session_key,
-                    &agent_id,
-                    &model_id,
-                    &cwd,
-                    transcript_path,
-                    mcp.as_ref(),
-                );
-            })
-            .await;
-        });
-        return Ok(session);
-    }
+    // v8: both engines are decided by the detached boot, from the pair it reads
+    // immediately before spawning. Filling these here makes a model switch made
+    // while the row is `spawning` decide the engine, instead of a snapshot from
+    // before `start_session` answered.
+    spawn.store = Some(state.store.clone());
+    spawn.acp = Some(state.acp.clone());
+    spawn.mcp = state.mcp_endpoint.clone();
+
     // Detached on purpose: nothing waits for this task and dropping its handle
     // never cancels it, so the start runs to completion either way. A failed
     // start is visible through the runtime's own events, not through this task.
@@ -1070,21 +1496,39 @@ pub fn send_prompt(
     let row = session_row_by_id(&state.store, &key)?;
     set_active_session_path(&state, &row.pi_session_path);
 
-    let loaded_settings = settings::load(&settings_path(&state)).ok();
-    if let Some(ref s) = loaded_settings
-        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(&s.provider)
-    {
+    // v8: routing belongs to the session, not to the selector. A global model
+    // change must never move an existing conversation to another engine.
+    let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
+    if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
         let workspace = workspace_by_id(&state.store, workspace_id)?;
-        let wire_model =
-            crate::acp::catalog::resolve_wire_model(agent_id, &s.model, s.thinking());
-        state.acp.spawn_session(
+        // A core child and an ACP child must never write the same JSONL at once.
+        let _ = state.runtime.stop_and_wait(&key);
+        // The persisted pair of THIS session decides the wire model. A global
+        // effort is never re-applied here: it belongs to new sessions, not to a
+        // conversation that already chose its own.
+        let live = align_acp_live(
+            &state.store,
+            &state.acp,
+            &state.config_dir,
             &key,
-            agent_id,
-            &wire_model,
-            Path::new(&workspace.path),
-            PathBuf::from(&row.pi_session_path),
-            state.mcp_endpoint.as_ref(),
+            &row,
+            &pair,
         )?;
+        if !live {
+            let wire_model = crate::acp::catalog::resolve_wire_model(
+                agent_id,
+                &pair.model,
+                None,
+            );
+            state.acp.spawn_session(
+                &key,
+                agent_id,
+                &wire_model,
+                Path::new(&workspace.path),
+                PathBuf::from(&row.pi_session_path),
+                state.mcp_endpoint.as_ref(),
+            )?;
+        }
         let img_pairs: Vec<(String, String)> = images
             .unwrap_or_default()
             .into_iter()
@@ -1100,16 +1544,21 @@ pub fn send_prompt(
     if state.acp.has_session(&key) {
         state.acp.stop_session(&key);
     }
-    if state.acp.take_dirty_for_core(&key) || state.runtime.status(&key).is_none() {
-        let provider = loaded_settings
-            .as_ref()
-            .map(|s| s.provider.as_str())
-            .unwrap_or("");
-        let model = loaded_settings
-            .as_ref()
-            .map(|s| s.model.as_str())
-            .unwrap_or("");
-        reload_core_session_sync(&state, workspace_id, session_id, provider, model)?;
+    let dirty = state.acp.take_dirty_for_core(&key);
+    if dirty
+        || state.runtime.status(&key).is_none()
+        || !align_core_live(&state.store, &state.runtime, &key, &row, &pair)?
+    {
+        reload_core_session_sync(
+            &state.store,
+            &state.runtime,
+            &state.config_dir,
+            &state.mcp_registration,
+            workspace_id,
+            session_id,
+            &pair.provider,
+            &pair.model,
+        )?;
     }
 
     let paths = ImageCapabilityPaths {
@@ -1252,25 +1701,27 @@ fn send_prompt_for(
     ensure_session_in_workspace(store, workspace_id, session_id)?;
 
     if !images.is_empty() {
-        let settings = settings::load(&settings_file(paths.config_dir)).map_err(display_err)?;
+        // v8: the fallback names THIS session's model. The global selector is
+        // only read for a legacy row with no stored pair, inside the resolver.
+        let pair = store
+            .session_by_id(session_id)
+            .map_err(display_err)?
+            .ok_or_else(|| unknown_session(&session_id.to_string()))
+            .and_then(|row| resolve_session_model_pair(store, paths.config_dir, &row))?;
         let supported = match live_model_accepts_images(runtime, &session_id.to_string()) {
             Some(supported) => supported,
-            None => catalogue_model_accepts_images(
-                paths,
-                &settings.provider,
-                &settings.model,
-            )
-            .ok_or_else(|| {
-                format!(
-                    "cannot confirm that model {}/{} accepts image input; pick a model that does",
-                    settings.provider, settings.model
-                )
-            })?,
+            None => catalogue_model_accepts_images(paths, &pair.provider, &pair.model)
+                .ok_or_else(|| {
+                    format!(
+                        "cannot confirm that model {}/{} accepts image input; pick a model that does",
+                        pair.provider, pair.model
+                    )
+                })?,
         };
         if !supported {
             return Err(format!(
                 "model {}/{} does not accept image input; switch models to send images",
-                settings.provider, settings.model
+                pair.provider, pair.model
             ));
         }
     }
@@ -1586,12 +2037,16 @@ pub fn session_thinking_levels(
     session_id: i64,
 ) -> Result<Vec<String>, String> {
     ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
-    if let Ok(s) = settings::load(&settings_path(&state))
-        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(&s.provider)
-    {
-        return Ok(crate::acp::catalog::thinking_levels_for(agent_id, &s.model));
+    let key = session_id.to_string();
+    let row = session_row_by_id(&state.store, &key)?;
+    let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
+    if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
+        return Ok(crate::acp::catalog::thinking_levels_for(
+            agent_id,
+            &pair.model,
+        ));
     }
-    session_thinking_levels_for(&state.runtime, &session_id.to_string())
+    session_thinking_levels_for(&state.runtime, &key)
 }
 
 /// S2: the human's new effort. Applied to the live session without a respawn,
@@ -1605,63 +2060,59 @@ pub fn set_session_thinking_level(
     level: String,
 ) -> Result<String, String> {
     ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
-    if let Ok(mut s) = settings::load(&settings_path(&state))
-        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(&s.provider).map(str::to_string)
+    let key = session_id.to_string();
+    let row = session_row_by_id(&state.store, &key)?;
+    let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
+    if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider).map(str::to_string)
     {
+        let mut s = settings::load(&settings_path(&state)).map_err(display_err)?;
         let normalized = level.trim().to_ascii_lowercase();
-        let allowed = crate::acp::catalog::thinking_levels_for(&agent_id, &s.model);
+        let allowed = crate::acp::catalog::thinking_levels_for(&agent_id, &pair.model);
         if !allowed.is_empty() && !allowed.iter().any(|l| l == &normalized) {
-            return Err(format!("unsupported effort level `{normalized}` for {}", s.model));
+            return Err(format!(
+                "unsupported effort level `{normalized}` for {}",
+                pair.model
+            ));
         }
         s.thinking_level = normalized.clone();
         settings::save(&settings_path(&state), &s).map_err(display_err)?;
-        let key = session_id.to_string();
         if state.acp.has_session(&key) {
             let wire_model = crate::acp::catalog::resolve_wire_model(
                 &agent_id,
-                &s.model,
+                &pair.model,
                 Some(normalized.as_str()),
             );
-            let acp = state.acp.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    let _ = acp.set_model(&key, &wire_model);
-                })
-                .await;
-            });
+            // A rejected effort is not a success: the command reports it instead
+            // of answering `Ok` with a level the live child never took.
+            state.acp.set_model(&key, &wire_model)?;
         }
         return Ok(normalized);
     }
-    set_thinking_level_for(
-        &state.config_dir,
-        &state.runtime,
-        &session_id.to_string(),
-        &level,
-    )
+    set_thinking_level_for(&state.config_dir, &state.runtime, &key, &level)
 }
 
-/// S2 of `models-by-provider.md`: the human's new model, applied to the LIVE
-/// session without a respawn. The answer is the model pi says it now runs.
-///
-/// The persisted default for the next spawn is NOT written here: the composer
-/// already keeps the pick in `settings.json`, and a session that is not live is
-/// exactly the case where that write is the whole effect.
-#[tauri::command]
-pub fn set_session_model(
-    state: State<'_, AppState>,
+/// v8: the body of `set_session_model`. The explicit choice always belongs to
+/// the session; a live engine is switched (and must confirm) before the choice
+/// is stored, while a paused or spawning one stores it for its next open instead
+/// of racing the child that is booting.
+fn set_session_model_core(
+    env: &SessionModelSwitchEnv,
     workspace_id: i64,
     session_id: i64,
     provider: String,
     model_id: String,
 ) -> Result<SessionModelInfo, String> {
-    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
+    ensure_session_in_workspace(&env.store, workspace_id, session_id)?;
     let key = session_id.to_string();
-    let row = session_row_by_id(&state.store, &key)?;
-    set_active_session_path(&state, &row.pi_session_path);
+    let row = session_row_by_id(&env.store, &key)?;
+
+    if provider.trim().is_empty() || model_id.trim().is_empty() {
+        return Err("a model switch needs both a provider and a model id".to_string());
+    }
 
     if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&provider) {
-        let spec = crate::acp::catalog::resolve_launch(&state.data_dir, agent_id)?;
-        let current_effort = settings::load(&settings_path(&state))
+        let spec = crate::acp::catalog::resolve_launch(&env.data_dir, agent_id)?;
+        let current_effort = settings::load(&settings_file(&env.config_dir))
             .ok()
             .and_then(|s| s.thinking().map(str::to_string));
         let wire_model = crate::acp::catalog::resolve_wire_model(
@@ -1669,65 +2120,205 @@ pub fn set_session_model(
             &model_id,
             current_effort.as_deref(),
         );
-        // Same ACP agent already live on this session: switch model in-place via `session/set_model`.
-        if state.acp.agent_id_for_session(&key).as_deref() == Some(agent_id) {
-            let acp = state.acp.clone();
-            let k = key.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    let _ = acp.set_model(&k, &wire_model);
-                })
-                .await;
-            });
-            return Ok(SessionModelInfo {
-                provider,
-                id: model_id.clone(),
-                name: if model_id == "default" {
-                    spec.name
-                } else {
-                    model_id
-                },
-            });
-        }
-        // Switching from core (or another ACP CLI) into this ACP agent on the same session.
-        let workspace = workspace_by_id(&state.store, workspace_id)?;
-        let acp = state.acp.clone();
-        let aid = agent_id.to_string();
-        let cwd = PathBuf::from(&workspace.path);
-        let transcript_path = PathBuf::from(&row.pi_session_path);
-        let mcp = state.mcp_endpoint.clone();
-        let spawn_key = key.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _ = acp.spawn_session(&spawn_key, &aid, &wire_model, &cwd, transcript_path, mcp.as_ref());
-            })
-            .await;
-        });
-        return Ok(SessionModelInfo {
-            provider,
-            id: model_id.clone(),
+        let requested = SessionModelInfo {
             name: if model_id == "default" {
                 spec.name
             } else {
-                model_id
+                env.display_name(&provider, &model_id)
             },
-        });
+            provider: provider.clone(),
+            id: model_id.clone(),
+        };
+
+        // Same ACP agent already live on this session: switch in place and return
+        // pi's confirmation, never a queued request that the UI could mistake for
+        // an applied model.
+        let same_agent_live = env.acp.agent_id_for_session(&key).as_deref() == Some(agent_id)
+            && env
+                .acp
+                .status(&key)
+                .is_some_and(|snapshot| {
+                    matches!(
+                        snapshot.status,
+                        RuntimeStatus::Ready | RuntimeStatus::Running | RuntimeStatus::Spawning
+                    )
+                });
+        if same_agent_live {
+            // `default` is the ACP agent's own choice, not a wire model: if the
+            // live child already runs it, there is nothing to ask; if it runs a
+            // concrete model, only a fresh session can go back to default. Both
+            // paths confirm before the choice is stored.
+            let already_default = model_id == "default"
+                && env.acp.model_id_for_session(&key).as_deref() == Some("default");
+            if !already_default {
+                if model_id == "default" {
+                    // No protocol call can undo a concrete `session/set_model`;
+                    // restart this same session on its JSONL with the agent's
+                    // default, after which the spawn below is the confirmation.
+                    env.acp.stop_session(&key);
+                } else {
+                    env.acp.set_model(&key, &wire_model)?;
+                    env.persist(session_id, &provider, &model_id)?;
+                    return Ok(requested);
+                }
+            } else {
+                env.persist(session_id, &provider, &model_id)?;
+                return Ok(requested);
+            }
+        }
+
+        // A Pi child that is still booting is not a switch target: it was started
+        // with another pair, and killing it now would race the spawn's own
+        // registration. The choice is persisted and applies on the next open.
+        if matches!(
+            env.runtime.status(&key).map(|snapshot| snapshot.status),
+            Some(RuntimeStatus::Spawning)
+        ) {
+            env.persist(session_id, &provider, &model_id)?;
+            return Ok(requested);
+        }
+        // A live core child must stop before ACP writes the same JSONL.
+        let _ = env.runtime.stop_and_wait(&key);
+
+        let workspace = workspace_by_id(&env.store, workspace_id)?;
+        // A rejected `session/set_model` is an error, not a successful spawn with
+        // a warning. The child it left behind must not keep writing this JSONL.
+        if let Err(err) = env.acp.spawn_session(
+            &key,
+            agent_id,
+            &wire_model,
+            Path::new(&workspace.path),
+            PathBuf::from(&row.pi_session_path),
+            env.mcp.as_ref(),
+        ) {
+            if env.acp.has_session(&key) {
+                env.acp.stop_session(&key);
+            }
+            return Err(err);
+        }
+        env.persist(session_id, &provider, &model_id)?;
+        return Ok(requested);
     }
 
-    // Switching back from an ACP CLI to a core Nabla model:
-    // stop ACP and reload core on the updated JSONL if ACP wrote turns.
-    if state.acp.has_session(&key) {
-        state.acp.stop_session(&key);
+    // ACP -> core (or no live engine): stop the other writer first.
+    let acp_live = env.acp.has_session(&key);
+    if acp_live {
+        env.acp.stop_session(&key);
     }
-    if state.acp.take_dirty_for_core(&key) || state.runtime.status(&key).is_none() {
-        reload_core_session_sync(&state, workspace_id, session_id, &provider, &model_id)?;
-        return Ok(SessionModelInfo {
-            provider,
-            id: model_id.clone(),
-            name: model_id,
-        });
+    let dirty = env.acp.take_dirty_for_core(&key);
+    let status = env.runtime.status(&key).map(|snapshot| snapshot.status);
+
+    let info = match status {
+        Some(RuntimeStatus::Ready) | Some(RuntimeStatus::Running) => {
+            // pi answers with its own model, so an alias is stored resolved.
+            let info = set_session_model_for(&env.runtime, &key, &provider, &model_id)?;
+            env.persist(session_id, &info.provider, &info.id)?;
+            info
+        }
+        Some(RuntimeStatus::Spawning) => {
+            // Same rule as the ACP branch: never queue against the child that is
+            // booting with the previous pair.
+            env.persist(session_id, &provider, &model_id)?;
+            SessionModelInfo {
+                name: env.display_name(&provider, &model_id),
+                provider,
+                id: model_id,
+            }
+        }
+        _ => {
+            if acp_live || dirty {
+                reload_core_session_sync(
+                    &env.store,
+                    &env.runtime,
+                    &env.config_dir,
+                    &env.mcp_registration,
+                    workspace_id,
+                    session_id,
+                    &provider,
+                    &model_id,
+                )?;
+            }
+            env.persist(session_id, &provider, &model_id)?;
+            SessionModelInfo {
+                name: env.display_name(&provider, &model_id),
+                provider,
+                id: model_id,
+            }
+        }
+    };
+    Ok(info)
+}
+
+/// v8: the model this exact session uses, even when it is stopped or spawning.
+/// The answer comes from the session's own metadata (or its legacy JSONL signal),
+/// never from the global selector, so two sessions can report two different
+/// pairs while `settings.json` says a third.
+#[tauri::command]
+pub async fn get_session_model(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    session_id: i64,
+) -> Result<SessionModelInfo, String> {
+    let store = state.store.clone();
+    let runtime = state.runtime.clone();
+    let acp = state.acp.clone();
+    let config_dir = state.config_dir.clone();
+    let data_dir = state.data_dir.clone();
+    let models = models_path(&state);
+    let catalog = catalog_path(&state);
+    let credentials = credentials_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let lookup = SessionModelLookup {
+            store: &store,
+            config_dir: &config_dir,
+            data_dir: &data_dir,
+            models: &models,
+            catalog: &catalog,
+            credentials: &credentials,
+            runtime: Some(&runtime),
+            acp: Some(&acp),
+        };
+        session_model_info_for(&lookup, workspace_id, session_id)
+    })
+    .await
+    .map_err(|err| format!("the session model lookup could not run: {err}"))?
+}
+
+/// S2 of `models-by-provider.md` / v8: the human's new model for THIS session.
+///
+/// A live engine is switched and the answer is the model it confirmed. A paused
+/// session stores the pair and applies it on the next open; a session whose child
+/// is still spawning also stores it without racing that child. The global
+/// `settings.json` pair is deliberately untouched: it remains the default for new
+/// sessions, and the UI updates it after a successful selection on its own.
+#[tauri::command]
+pub async fn set_session_model(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    session_id: i64,
+    provider: String,
+    model_id: String,
+) -> Result<SessionModelInfo, String> {
+    let env = SessionModelSwitchEnv {
+        store: state.store.clone(),
+        runtime: state.runtime.clone(),
+        acp: state.acp.clone(),
+        config_dir: state.config_dir.clone(),
+        data_dir: state.data_dir.clone(),
+        mcp_registration: state.mcp_registration.clone(),
+        mcp: state.mcp_endpoint.clone(),
+        models: models_path(&state),
+        catalog: catalog_path(&state),
+        credentials: credentials_path(&state),
+    };
+    if let Ok(row) = session_row_by_id(&env.store, &session_id.to_string()) {
+        set_active_session_path(&state, &row.pi_session_path);
     }
-    set_session_model_for(&state.runtime, &key, &provider, &model_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        set_session_model_core(&env, workspace_id, session_id, provider, model_id)
+    })
+    .await
+    .map_err(|err| format!("the model switch could not run: {err}"))?
 }
 
 /// S3: the commands this session offers (extension commands, prompt templates and
@@ -1936,6 +2527,9 @@ fn probe_workspace_commands(
         thinking,
         pi_session_path: scratch.clone(),
         workspace_path: PathBuf::from(&workspace.path),
+        store: None,
+        acp: None,
+        mcp: None,
     };
     // Runs to readiness inside `spawn`; a missing binary or a child that never
     // gets there leaves the query below with nothing to ask, which is empty.
@@ -2343,16 +2937,22 @@ async fn open_session_core(
     // is not indexed can never reach the spawn path.
     let row = session_row_by_id(store, session_id)?;
 
-    // S5: a live process for this key is reused untouched — its pid comes from
-    // the registry, never from a second spawn. This branch never waits, so it
-    // stays on the caller's thread.
-    if let Some(snapshot) = runtime.status(session_id) {
+    // The model pair belongs to the session (v8), so both a reused and a newly
+    // spawned conversation resume the model it was last running.
+    let pair = resolve_session_model_pair(store, config_dir, &row)?;
+
+    // S5: a live process for this key is reused when it already runs that pair.
+    // A switch made while it was still spawning is applied after a bounded wait.
+    if runtime.status(session_id).is_some()
+        && align_core_live(store, runtime, session_id, &row, &pair)?
+        && let Some(snapshot) = runtime.status(session_id)
+    {
         return Ok(session_dto(&row, snapshot.pid, snapshot.status));
     }
 
     let workspace = workspace_by_id(store, row.workspace_id)?;
-    // The engine path, provider and model are user-configured, so they are read
-    // per open, not cached (S7).
+    // The engine path and effort are user-configured; the model pair is the
+    // session's own choice.
     let settings = settings::load(&settings_file(config_dir)).map_err(display_err)?;
 
     // The readiness wait is the only slow step, so it is the only one handed to
@@ -2380,8 +2980,8 @@ async fn open_session_core(
             // index and file equal.
             Path::new(&pi_session_path),
             SessionModel {
-                provider: &settings.provider,
-                model: &settings.model,
+                provider: &pair.provider,
+                model: &pair.model,
                 thinking,
             },
             Path::new(&workspace_path),
@@ -2426,6 +3026,78 @@ pub async fn open_session(
     let runtime = state.runtime.clone();
     let config_dir = state.config_dir.clone();
     let registration = state.mcp_registration.clone();
+    let key = session_id.clone();
+    let row = session_row_by_id(&store, &key)?;
+
+    // v8: opening a session (live or paused) always starts from its own pair,
+    // never from the global selector.
+    let pair = resolve_session_model_pair(&store, &config_dir, &row)?;
+
+    // A live core child is reused only when it already runs this session's pair.
+    // A switch made during its `spawning` window is applied here, after a
+    // bounded wait for `ready`, instead of waiting for some later reopen.
+    if runtime.status(&key).is_some()
+        && align_core_live(&store, &runtime, &key, &row, &pair)?
+        && let Some(snapshot) = runtime.status(&key)
+    {
+        let opened = session_dto(&row, snapshot.pid, snapshot.status);
+        set_active_session_path(&state, &opened.pi_session_path);
+        if let Ok(row_id) = key.parse::<i64>() {
+            let _ = store.touch_session(row_id);
+        }
+        return Ok(opened);
+    }
+    // The same rule for a live ACP child: compare its confirmed (base) model
+    // with the persisted pair before reusing it.
+    if state.acp.has_session(&key)
+        && align_acp_live(&store, &state.acp, &config_dir, &key, &row, &pair)?
+        && let Some(snapshot) = state.acp.status(&key)
+    {
+        let opened = session_dto(&row, snapshot.pid, snapshot.status);
+        set_active_session_path(&state, &opened.pi_session_path);
+        if let Ok(row_id) = key.parse::<i64>() {
+            let _ = store.touch_session(row_id);
+        }
+        return Ok(opened);
+    }
+
+    if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
+        let workspace = workspace_by_id(&store, row.workspace_id)?;
+        let effort = settings::load(&settings_file(&config_dir))
+            .ok()
+            .and_then(|s| s.thinking());
+        let wire_model =
+            crate::acp::catalog::resolve_wire_model(agent_id, &pair.model, effort);
+        let acp = state.acp.clone();
+        let mcp = state.mcp_endpoint.clone();
+        let agent = agent_id.to_string();
+        let spawn_key = key.clone();
+        let cwd = PathBuf::from(&workspace.path);
+        let transcript_path = PathBuf::from(&row.pi_session_path);
+        tauri::async_runtime::spawn_blocking(move || {
+            acp.spawn_session(
+                &spawn_key,
+                &agent,
+                &wire_model,
+                &cwd,
+                transcript_path,
+                mcp.as_ref(),
+            )
+        })
+        .await
+        .map_err(|err| format!("the ACP session could not open: {err}"))??;
+        let snapshot = state
+            .acp
+            .status(&key)
+            .ok_or_else(|| format!("ACP session {key} reported no status after opening"))?;
+        let opened = session_dto(&row, snapshot.pid, snapshot.status);
+        set_active_session_path(&state, &opened.pi_session_path);
+        if let Ok(row_id) = key.parse::<i64>() {
+            let _ = store.touch_session(row_id);
+        }
+        return Ok(opened);
+    }
+
     let opened =
         open_session_core(&store, &runtime, &config_dir, &registration, &session_id).await?;
     set_active_session_path(&state, &opened.pi_session_path);
@@ -5123,6 +5795,24 @@ while IFS= read -r line; do
 done
 "#;
 
+    /// A minimal ACP agent that accepts the handshake and every
+    /// `session/set_model`, recording the wire model it was asked for. It is
+    /// what proves that reuse applies the session's persisted pair.
+    const FAKE_ACP_PI: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=`printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'`
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+    *'"method":"session/set_model"'*)
+      model=`printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p'`
+      printf '%s\n' "$model" >> '@MODELS@'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+
     /// A fake pi that answers the startup readiness probe and then reports its
     /// own model on `get_state`, which is what the image-capability preflight
     /// reads. `@INPUT@` is the model's `input` array as pi would send it, so one
@@ -5480,7 +6170,14 @@ exit 1
         ))
         .expect("second open");
         assert_eq!(second.pid, first.pid, "S5: no second process per session");
-        assert_eq!(second.status, first.status);
+        assert!(
+            matches!(
+                second.status,
+                RuntimeStatus::Ready | RuntimeStatus::Running
+            ),
+            "asking a reused child for its model may move it to running: {:?}",
+            second.status
+        );
         assert_eq!(
             process_attempts(&fixture),
             1,
@@ -6686,7 +7383,9 @@ exit 1
         .expect("open session");
         assert_eq!(process_attempts(&fixture), 1);
 
-        let info = set_session_model_for(&runtime, &key, "anthropic", "claude-sonnet-4-5")
+        // An alias the fake does NOT echo back: the answer below can only come
+        // from the child's `set_model` response, never from the wish we sent.
+        let info = set_session_model_for(&runtime, &key, "anthropic", "claude-alias")
             .expect("set model");
 
         let sent = recorded_stdin(&fixture, "fake-pi.sh");
@@ -6696,7 +7395,7 @@ exit 1
             .find(|value| value["type"] == "set_model")
             .expect("the child must receive set_model");
         assert_eq!(request["provider"], "anthropic", "got: {request}");
-        assert_eq!(request["modelId"], "claude-sonnet-4-5", "got: {request}");
+        assert_eq!(request["modelId"], "claude-alias", "got: {request}");
         assert_eq!(
             request["id"].as_str().map(|id| id.is_empty()),
             Some(false),
@@ -6717,6 +7416,351 @@ exit 1
             1,
             "S2: a model switch must never respawn the session"
         );
+
+        runtime.stop_all();
+    }
+
+    // v8: the explicit switch of a LIVE session persists what pi confirmed, not
+    // the alias that was asked for. A test that echoed the request would pass a
+    // bug that leaves the session row naming a model the child never ran.
+    #[cfg(unix)]
+    #[test]
+    fn set_session_model_live_persists_the_pair_pi_confirms() {
+        let fixture = SessionFixture::new("set_model_live_persist");
+        let script = fixture.write_fake_pi("fake-pi.sh");
+        fixture.write_settings(&script);
+        let row = fixture.add_session("s1.jsonl", true, "");
+        let key = row.id.to_string();
+        let (config_dir, models, catalog, credentials) = image_paths(&fixture);
+        let sink: crate::process::EventSink = Arc::new(|_, _| {});
+        let env = SessionModelSwitchEnv {
+            store: fixture.store.clone(),
+            runtime: lifecycle_runtime(),
+            acp: crate::acp::AcpManager::new(sink, config_dir.clone(), fixture.dir.clone()),
+            config_dir,
+            data_dir: fixture.dir.clone(),
+            mcp_registration: registered_gate(),
+            mcp: None,
+            models,
+            catalog,
+            credentials,
+        };
+
+        block_on(open_session_core(
+            &fixture.store,
+            &env.runtime,
+            &env.config_dir,
+            &env.mcp_registration,
+            &key,
+        ))
+        .expect("open session");
+        let info = set_session_model_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "anthropic".to_string(),
+            "claude-alias".to_string(),
+        )
+        .expect("switch the live session");
+        assert_eq!(info.id, "claude-sonnet-4-5", "pi's answer, not the alias");
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("read persisted pair"),
+            Some(SessionModelPair {
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+            }),
+            "a live switch fixes the confirmed pair on the session row"
+        );
+        assert_eq!(
+            process_attempts(&fixture),
+            1,
+            "the live switch is not a respawn"
+        );
+
+        env.runtime.stop_all();
+    }
+
+    // v8: reusing a live ACP child (the path open_session and send_prompt take)
+    // compares its confirmed base model with the session's persisted pair and
+    // switches only when they differ. The model it applies comes from the
+    // session row, never from the global selector.
+    #[cfg(unix)]
+    #[test]
+    fn reusing_a_live_acp_session_applies_the_sessions_persisted_pair() {
+        let fixture = SessionFixture::new("acp_reuse_pair");
+        let script_path = fixture.path("fake-acp.sh");
+        let models_log = fixture.path("fake-acp.models");
+        let body = FAKE_ACP_PI.replace("@MODELS@", &models_log.display().to_string());
+        let script = fixture.write_script("fake-acp.sh", &body);
+        assert_eq!(script, script_path);
+        let agents = crate::acp::catalog::save_custom_agent(
+            &fixture.dir,
+            crate::acp::catalog::CustomAcpAgentDraft {
+                name: "Fake ACP".to_string(),
+                command: script.to_string_lossy().to_string(),
+                args: Vec::new(),
+                login_command: None,
+                login_args: Vec::new(),
+            },
+        )
+        .expect("register the fake ACP agent");
+        let agent_id = agents
+            .iter()
+            .find(|agent| agent.custom)
+            .expect("the custom agent is listed")
+            .id
+            .clone();
+        let provider = crate::acp::catalog::runtime_key(&agent_id);
+        let row = fixture.add_session("acp.jsonl", true, "");
+        let key = row.id.to_string();
+        fixture
+            .store
+            .set_session_model(row.id, &provider, "first")
+            .expect("initial pair");
+
+        let sink: crate::process::EventSink = Arc::new(|_, _| {});
+        let acp = crate::acp::AcpManager::new(
+            sink,
+            fixture.config_dir(),
+            fixture.dir.clone(),
+        );
+        acp.spawn_session(
+            &key,
+            &agent_id,
+            "first",
+            &fixture.dir,
+            fixture.path("acp.jsonl"),
+            None,
+        )
+        .expect("spawn the fake ACP child");
+
+        fixture
+            .store
+            .set_session_model(row.id, &provider, "second")
+            .expect("switch while it is live");
+        let pair = fixture
+            .store
+            .session_model(row.id)
+            .expect("read pair")
+            .expect("stored pair");
+        assert!(
+            align_acp_live(
+                &fixture.store,
+                &acp,
+                &fixture.config_dir(),
+                &key,
+                &row,
+                &pair,
+            )
+            .expect("align the live ACP child"),
+            "the same agent and a usable status are reused"
+        );
+
+        let raw = std::fs::read_to_string(&models_log).expect("read the applied models");
+        assert_eq!(
+            raw.lines().collect::<Vec<_>>(),
+            vec!["first", "second"],
+            "reuse applied the persisted pair, not the global selector"
+        );
+
+        acp.stop_session(&key);
+    }
+
+    // v8: a live core child may change its model on its own (pi writes a
+    // `model_change`). The session read asks the child, returns what it names and
+    // fixes the row instead of serving a stale persisted pair.
+    #[cfg(unix)]
+    #[test]
+    fn get_session_model_reads_the_live_child_and_updates_the_row() {
+        let fixture = SessionFixture::new("session_model_live_read");
+        let script = fixture.write_image_pi("fake-pi.sh", r#"["text","image"]"#);
+        fixture.write_settings(&script);
+        let row = fixture.add_session("live.jsonl", true, "");
+        fixture
+            .store
+            .set_session_model(row.id, "openai", "stale-model")
+            .expect("stale pair");
+        let runtime = lifecycle_runtime();
+        let key = row.id.to_string();
+        block_on(open_session_core(
+            &fixture.store,
+            &runtime,
+            &fixture.config_dir(),
+            &registered_gate(),
+            &key,
+        ))
+        .expect("open session");
+
+        let (config_dir, models, catalog, credentials) = image_paths(&fixture);
+        let lookup = SessionModelLookup {
+            store: &fixture.store,
+            config_dir: &config_dir,
+            data_dir: &fixture.dir,
+            models: &models,
+            catalog: &catalog,
+            credentials: &credentials,
+            runtime: Some(&runtime),
+            acp: None,
+        };
+        assert_eq!(
+            session_model_info_for(&lookup, fixture.workspace_id, row.id).expect("live info"),
+            SessionModelInfo {
+                provider: "nan".to_string(),
+                id: "vision".to_string(),
+                name: "Vision".to_string(),
+            },
+            "the live child's get_state model wins over the stored pair"
+        );
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("read stored pair"),
+            Some(SessionModelPair {
+                provider: "nan".to_string(),
+                model: "vision".to_string(),
+            }),
+            "the row follows the model the child really runs"
+        );
+
+        runtime.stop_all();
+    }
+
+    // v8: an ACP turn writes the agent's wire id (`…-high`), but the catalogue
+    // and the picker speak base ids. Legacy resolution stores the base id and
+    // leaves a real `default` untouched.
+    #[test]
+    fn legacy_acp_wire_model_is_stored_as_the_catalogue_base_id() {
+        let fixture = SessionFixture::new("session_model_legacy_acp_wire");
+        let row = fixture.add_session(
+            "legacy-acp.jsonl",
+            true,
+            concat!(
+                r#"{"type":"session","version":3,"id":"s"}"#,
+                "\n",
+                r#"{"type":"message","id":"m","parentId":null,"message":{"role":"assistant","content":"ok","provider":"acp:antigravity","model":"gemini-4-neon-high","stopReason":"stop"}}"#,
+                "\n",
+            ),
+        );
+        let pair =
+            resolve_session_model_pair(&fixture.store, &fixture.config_dir(), &row).expect("resolve");
+        assert_eq!(
+            pair,
+            SessionModelPair {
+                provider: "acp:antigravity".to_string(),
+                model: "gemini-4-neon".to_string(),
+            },
+            "the wire effort suffix is not a catalogue id"
+        );
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("stored"),
+            Some(pair),
+            "the normalized pair is what the session stores"
+        );
+    }
+
+    // v8: a switch made while the row is still `spawning` must decide the
+    // detached boot too. The boot re-reads the pair after the MCP gate and starts
+    // pi with the new one instead of the snapshot `start_session` answered with.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_switch_while_spawning_decides_the_detached_boot() {
+        let fixture = SessionFixture::new("start_model_switch");
+        let script = fixture.write_fake_pi("fake-pi.sh");
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                pi_binary: script.to_string_lossy().to_string(),
+                provider: "nan".to_string(),
+                model: "old-model".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("save settings");
+        let runtime = lifecycle_runtime();
+        let gate = Arc::new(RegistrationGate::new());
+        let PendingSessionStart { session, mut spawn } = prepare_session_start(
+            &fixture.store,
+            &fixture.config_dir(),
+            &fixture.dir,
+            &runtime,
+            fixture.workspace_id,
+        )
+        .expect("prepare a start");
+        spawn.store = Some(fixture.store.clone());
+        let acp_sink: crate::process::EventSink = Arc::new(|_, _| {});
+        spawn.acp = Some(crate::acp::AcpManager::new(
+            acp_sink,
+            fixture.config_dir(),
+            fixture.dir.clone(),
+        ));
+        let session_id: i64 = session.session_id.parse().expect("numeric session id");
+
+        let booting = {
+            let gate = gate.clone();
+            std::thread::spawn(move || boot_session(spawn, gate))
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            process_attempts(&fixture),
+            0,
+            "nothing starts inside the registration window"
+        );
+
+        let (config_dir, models, catalog, credentials) = image_paths(&fixture);
+        let env = SessionModelSwitchEnv {
+            store: fixture.store.clone(),
+            runtime: runtime.clone(),
+            acp: crate::acp::AcpManager::new(
+                Arc::new(|_, _| {}),
+                config_dir.clone(),
+                fixture.dir.clone(),
+            ),
+            config_dir,
+            data_dir: fixture.dir.clone(),
+            mcp_registration: registered_gate(),
+            mcp: None,
+            models,
+            catalog,
+            credentials,
+        };
+        let info = set_session_model_core(
+            &env,
+            fixture.workspace_id,
+            session_id,
+            "openai".to_string(),
+            "new-model".to_string(),
+        )
+        .expect("the switch during spawning is stored");
+        assert_eq!(info.id, "new-model");
+        assert_eq!(
+            fixture.store.session_model(session_id).expect("read pair"),
+            Some(SessionModelPair {
+                provider: "openai".to_string(),
+                model: "new-model".to_string(),
+            })
+        );
+
+        gate.complete(RegistrationOutcome::Registered);
+        booting.join().expect("the boot thread panicked");
+
+        let argv = recorded_argv(&fixture, "fake-pi.sh");
+        let provider_at = argv
+            .iter()
+            .position(|arg| arg == "--provider")
+            .expect("the child received --provider");
+        let model_at = argv
+            .iter()
+            .position(|arg| arg == "--model")
+            .expect("the child received --model");
+        assert_eq!(
+            argv.get(provider_at + 1).map(String::as_str),
+            Some("openai"),
+            "the boot re-read the pair, got {argv:?}"
+        );
+        assert_eq!(
+            argv.get(model_at + 1).map(String::as_str),
+            Some("new-model"),
+            "the boot did not keep the old snapshot, got {argv:?}"
+        );
+        assert_eq!(process_attempts(&fixture), 1);
 
         runtime.stop_all();
     }
@@ -6801,6 +7845,328 @@ exit 1
         // not a wall.
         ensure_session_in_workspace(&fixture.store, fixture.workspace_id, row.id)
             .expect("own workspace");
+    }
+
+    // v8: the read is exact for one id, and the global selector cannot move a
+    // session that already has its own pair. Two sessions answer two pairs while
+    // `settings.json` says a third.
+    #[test]
+    fn get_session_model_is_exact_per_session_and_ignores_later_global_changes() {
+        let fixture = SessionFixture::new("session_model_exact");
+        let first = fixture.add_session("first.jsonl", true, "");
+        let second = fixture.add_session("second.jsonl", true, "");
+        fixture
+            .store
+            .set_session_model(first.id, "openai", "gpt-6.1-sol")
+            .expect("first pair");
+        fixture
+            .store
+            .set_session_model(second.id, "anthropic", "claude-sonnet-4-5")
+            .expect("second pair");
+
+        let (config_dir, models, catalog, credentials) = image_paths(&fixture);
+        let lookup = SessionModelLookup {
+            store: &fixture.store,
+            config_dir: &config_dir,
+            data_dir: &fixture.dir,
+            models: &models,
+            catalog: &catalog,
+            credentials: &credentials,
+            runtime: None,
+            acp: None,
+        };
+        assert_eq!(
+            session_model_info_for(&lookup, fixture.workspace_id, first.id).expect("first"),
+            SessionModelInfo {
+                provider: "openai".to_string(),
+                id: "gpt-6.1-sol".to_string(),
+                name: "gpt-6.1-sol".to_string(),
+            }
+        );
+        assert_eq!(
+            session_model_info_for(&lookup, fixture.workspace_id, second.id).expect("second"),
+            SessionModelInfo {
+                provider: "anthropic".to_string(),
+                id: "claude-sonnet-4-5".to_string(),
+                name: "claude-sonnet-4-5".to_string(),
+            }
+        );
+
+        // Changing the defaults for future sessions changes neither answer.
+        settings::save(
+            &settings_file(&config_dir),
+            &Settings {
+                provider: "nan".to_string(),
+                model: "global-default".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("change global defaults");
+        assert_eq!(
+            session_model_info_for(&lookup, fixture.workspace_id, first.id)
+                .expect("first after global change")
+                .provider,
+            "openai"
+        );
+        assert_eq!(
+            session_model_info_for(&lookup, fixture.workspace_id, second.id)
+                .expect("second after global change")
+                .id,
+            "claude-sonnet-4-5"
+        );
+    }
+
+    // v8: a new session snapshots the global pair when it is created, so later
+    // changes to the default never rewrite a conversation that already exists.
+    #[test]
+    fn new_session_snapshots_the_global_pair_once() {
+        let fixture = SessionFixture::new("session_model_new_snapshot");
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "nan".to_string(),
+                model: "first-model".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("save first default");
+        let pending = prepare_session_start(
+            &fixture.store,
+            &fixture.config_dir(),
+            &fixture.dir,
+            &lifecycle_runtime(),
+            fixture.workspace_id,
+        )
+        .expect("prepare");
+        let row = fixture
+            .store
+            .session_by_id(pending.session.session_id.parse().expect("id"))
+            .expect("lookup")
+            .expect("indexed");
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("stored"),
+            Some(SessionModelPair {
+                provider: "nan".to_string(),
+                model: "first-model".to_string(),
+            })
+        );
+
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "openai".to_string(),
+                model: "second-model".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("save second default");
+        assert_eq!(
+            resolve_session_model_pair(&fixture.store, &fixture.config_dir(), &row)
+                .expect("resolve"),
+            SessionModelPair {
+                provider: "nan".to_string(),
+                model: "first-model".to_string(),
+            },
+            "the session keeps the pair it was born with"
+        );
+    }
+
+    // v8: a legacy session takes the latest signal of its ACTIVE Pi branch, not
+    // an abandoned sibling, and fixes that choice once instead of following a
+    // later global settings change.
+    #[test]
+    fn legacy_session_model_is_resolved_from_the_active_branch_and_fixed_once() {
+        let fixture = SessionFixture::new("session_model_legacy_branch");
+        let row = fixture.add_session(
+            "legacy.jsonl",
+            true,
+            concat!(
+                r#"{"type":"session","version":3,"id":"s"}"#,
+                "\n",
+                r#"{"type":"model_change","id":"a","parentId":null,"provider":"openai","modelId":"gpt-a"}"#,
+                "\n",
+                r#"{"type":"model_change","id":"b","parentId":"a","provider":"nan","modelId":"glm5.3"}"#,
+                "\n",
+                r#"{"type":"model_change","id":"abandoned","parentId":"a","provider":"openai","modelId":"gpt-abandoned"}"#,
+                "\n",
+                r#"{"type":"message","id":"leaf","parentId":"b","message":{"role":"user","content":"hi"}}"#,
+                "\n",
+            ),
+        );
+        fixture.write_settings(&fixture.path("fake-pi.sh"));
+
+        let resolved =
+            resolve_session_model_pair(&fixture.store, &fixture.config_dir(), &row).expect("resolve");
+        assert_eq!(
+            resolved,
+            SessionModelPair {
+                provider: "nan".to_string(),
+                model: "glm5.3".to_string(),
+            },
+            "the active branch's latest model_change wins"
+        );
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("stored"),
+            Some(resolved),
+            "the legacy resolution is persisted on the session row"
+        );
+
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("change global defaults");
+        assert_eq!(
+            resolve_session_model_pair(&fixture.store, &fixture.config_dir(), &row)
+                .expect("resolve again"),
+            SessionModelPair {
+                provider: "nan".to_string(),
+                model: "glm5.3".to_string(),
+            },
+            "a fixed session model does not follow the global selector"
+        );
+    }
+
+    // v8: a legacy row with no JSONL signal gets the global pair only as a last
+    // fallback, and that fallback is fixed once.
+    #[test]
+    fn legacy_session_without_signal_fixes_the_global_fallback_once() {
+        let fixture = SessionFixture::new("session_model_legacy_fallback");
+        let row = fixture.add_session("empty.jsonl", true, "");
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "nan".to_string(),
+                model: "fallback-model".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("save fallback");
+
+        let pair =
+            resolve_session_model_pair(&fixture.store, &fixture.config_dir(), &row).expect("resolve");
+        assert_eq!(
+            pair,
+            SessionModelPair {
+                provider: "nan".to_string(),
+                model: "fallback-model".to_string(),
+            }
+        );
+
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "openai".to_string(),
+                model: "gpt-6.1-sol".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("change fallback");
+        assert_eq!(
+            resolve_session_model_pair(&fixture.store, &fixture.config_dir(), &row)
+                .expect("resolve again"),
+            pair,
+            "the first legacy resolution is the session's model from then on"
+        );
+    }
+
+    // v8: an explicit switch on a paused session stores the pair for that id and
+    // the next open starts pi with it, not with the global selector. A model
+    // switch on a stopped session never spawns a child by itself.
+    #[cfg(unix)]
+    #[test]
+    fn set_session_model_while_paused_applies_on_reopen_and_leaves_global_settings_alone() {
+        let fixture = SessionFixture::new("set_model_paused_reopen");
+        let script = fixture.write_fake_pi("fake-pi.sh");
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                pi_binary: script.to_string_lossy().to_string(),
+                provider: "nan".to_string(),
+                model: "global-model".to_string(),
+                ..Settings::default()
+            },
+        )
+        .expect("save settings");
+        let row = fixture.add_session("paused.jsonl", true, "");
+        let key = row.id.to_string();
+        let (config_dir, models, catalog, credentials) = image_paths(&fixture);
+        let sink: crate::process::EventSink = Arc::new(|_, _| {});
+        let env = SessionModelSwitchEnv {
+            store: fixture.store.clone(),
+            runtime: lifecycle_runtime(),
+            acp: crate::acp::AcpManager::new(sink, config_dir.clone(), fixture.dir.clone()),
+            config_dir,
+            data_dir: fixture.dir.clone(),
+            mcp_registration: registered_gate(),
+            mcp: None,
+            models,
+            catalog,
+            credentials,
+        };
+
+        let info = set_session_model_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "openai".to_string(),
+            "gpt-6.1-sol".to_string(),
+        )
+        .expect("store the paused choice");
+        assert_eq!(info.provider, "openai");
+        assert_eq!(info.id, "gpt-6.1-sol");
+        assert_eq!(
+            process_attempts(&fixture),
+            0,
+            "a paused session stores the pair without spawning"
+        );
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("read pair"),
+            Some(SessionModelPair {
+                provider: "openai".to_string(),
+                model: "gpt-6.1-sol".to_string(),
+            })
+        );
+
+        // The global defaults are still the caller's, not the switch's.
+        let stored = settings::load(&settings_file(&env.config_dir)).expect("settings");
+        assert_eq!(stored.provider, "nan");
+        assert_eq!(stored.model, "global-model");
+
+        block_on(open_session_core(
+            &fixture.store,
+            &env.runtime,
+            &env.config_dir,
+            &env.mcp_registration,
+            &key,
+        ))
+        .expect("reopen the paused session");
+        let argv = recorded_argv(&fixture, "fake-pi.sh");
+        let provider_at = argv
+            .iter()
+            .position(|arg| arg == "--provider")
+            .expect("the child received --provider");
+        let model_at = argv
+            .iter()
+            .position(|arg| arg == "--model")
+            .expect("the child received --model");
+        assert_eq!(
+            argv.get(provider_at + 1).map(String::as_str),
+            Some("openai"),
+            "the reopen uses the session's provider, got {argv:?}"
+        );
+        assert_eq!(
+            argv.get(model_at + 1).map(String::as_str),
+            Some("gpt-6.1-sol"),
+            "the reopen uses the session's model, got {argv:?}"
+        );
+        assert_eq!(process_attempts(&fixture), 1);
+
+        env.runtime.stop_all();
     }
 
     // ── F2 of `tool-drawer-and-mcp.md`: the workspace terminal ─────────────

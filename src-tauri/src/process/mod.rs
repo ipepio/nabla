@@ -428,6 +428,7 @@ pub struct ProcessManager {
     /// (`agent-question-bridge.md`, S2). `None` when it could not be
     /// materialized: sessions still work, they just cannot ask anything.
     ask_extension: Option<PathBuf>,
+    tool_image_context_extension: Option<PathBuf>,
     /// The permission gate (`permission-modes.md`, M2). `None` when it could not
     /// be materialized: sessions start the same, and their tools run UNGATED —
     /// that is the failure mode this field makes visible to the caller (see
@@ -458,6 +459,7 @@ impl ProcessManager {
             timeouts,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             ask_extension: None,
+            tool_image_context_extension: None,
             permissions_extension: None,
             subagents_extension: None,
             data_dir: None,
@@ -469,6 +471,11 @@ impl ProcessManager {
     /// the agent has no way to ask the human anything (S1, S2).
     pub fn with_ask_extension(mut self, path: PathBuf) -> ProcessManager {
         self.ask_extension = Some(path);
+        self
+    }
+
+    pub fn with_tool_image_context_extension(mut self, path: PathBuf) -> Self {
+        self.tool_image_context_extension = Some(path);
         self
     }
 
@@ -580,6 +587,7 @@ impl ProcessManager {
             cwd,
             SpawnLayout {
                 ask_extension: self.ask_extension.as_deref(),
+                tool_image_context_extension: self.tool_image_context_extension.as_deref(),
                 permissions_extension: self.permissions_extension.as_deref(),
                 subagents_extension: delegation.extension.as_deref(),
                 data_dir: self.data_dir.as_deref(),
@@ -1042,6 +1050,7 @@ pub struct SessionModel<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 struct SpawnLayout<'a> {
     ask_extension: Option<&'a Path>,
+    tool_image_context_extension: Option<&'a Path>,
     permissions_extension: Option<&'a Path>,
     /// The subagent helpers (`subagent-helpers.md`, H2), ALREADY decided for this
     /// spawn: `None` when the master switch of `agent-profiles.md` is off or no
@@ -1087,8 +1096,8 @@ fn delegation_for_spawn(data_dir: Option<&Path>, materialized: Option<&Path>) ->
 /// `layout.ask_extension` is the materialized `nabla-ask.ts` (see
 /// `materialize_ask_extension`) and `layout.permissions_extension` the
 /// materialized `nabla-permissions.ts` (`materialize_permissions_extension`):
-/// `--no-extensions` turns off discovery, and `-e` loads exactly the extensions
-/// Nabla needs back in — the built-in MCP support and these two.
+/// `--no-extensions` turns off discovery, and `-e` loads only the extensions
+/// explicitly selected by Nabla.
 fn spawn_args(
     session_file: &Path,
     model: SessionModel<'_>,
@@ -1119,6 +1128,10 @@ fn spawn_args(
     args.push("--no-extensions".to_string());
     args.push("-e".to_string());
     args.push("builtin:mcp".to_string());
+    if let Some(path) = layout.tool_image_context_extension {
+        args.push("-e".to_string());
+        args.push(path.to_string_lossy().to_string());
+    }
     if let Some(path) = layout.ask_extension {
         // S1/S2 of `agent-question-bridge.md`: the three ask tools exist only
         // because this extension is loaded (`-e` survives `--no-extensions`).
@@ -1396,6 +1409,15 @@ pub const AGENT_DEFAULTS_FILE: &str = "agent-profile-defaults.json";
 /// succeeds.
 pub fn materialize_ask_extension(data_dir: &Path) -> std::io::Result<PathBuf> {
     materialize_extension(data_dir, "nabla-ask.ts", ASK_EXTENSION_SOURCE)
+}
+
+/// Loads a model-context budget without touching Pi's saved session files.
+pub fn materialize_tool_image_context_extension(data_dir: &Path) -> std::io::Result<PathBuf> {
+    materialize_extension(
+        data_dir,
+        "nabla-tool-image-context.ts",
+        include_str!("../../../resources/nabla-tool-image-context.ts"),
+    )
 }
 
 /// Writes the permission gate into `<data_dir>/extensions/nabla-permissions.ts`
@@ -1920,6 +1942,9 @@ printf 'exited\n' >> '@MARKER@'
             },
             SpawnLayout {
                 ask_extension: Some(Path::new("/tmp/nabla/extensions/nabla-ask.ts")),
+                tool_image_context_extension: Some(Path::new(
+                    "/tmp/nabla/extensions/nabla-tool-image-context.ts",
+                )),
                 permissions_extension: Some(Path::new(
                     "/tmp/nabla/extensions/nabla-permissions.ts",
                 )),
@@ -1946,6 +1971,8 @@ printf 'exited\n' >> '@MARKER@'
                 "--no-extensions".to_string(),
                 "-e".to_string(),
                 "builtin:mcp".to_string(),
+                "-e".to_string(),
+                "/tmp/nabla/extensions/nabla-tool-image-context.ts".to_string(),
                 "-e".to_string(),
                 "/tmp/nabla/extensions/nabla-ask.ts".to_string(),
                 "-e".to_string(),
@@ -2014,6 +2041,7 @@ printf 'exited\n' >> '@MARKER@'
             },
             SpawnLayout {
                 ask_extension: Some(Path::new("/d/nabla-ask.ts")),
+                tool_image_context_extension: None,
                 permissions_extension: Some(Path::new("/d/nabla-permissions.ts")),
                 // The helpers were materialized; this spawn decided not to load
                 // them, which is the whole point of the gate.
@@ -2052,6 +2080,7 @@ printf 'exited\n' >> '@MARKER@'
     fn opening_the_gate_adds_only_the_helpers_and_the_routing_table() {
         let layout = |subagents: Option<&'static Path>, delegating: bool| SpawnLayout {
             ask_extension: Some(Path::new("/d/nabla-ask.ts")),
+            tool_image_context_extension: None,
             permissions_extension: Some(Path::new("/d/nabla-permissions.ts")),
             subagents_extension: subagents,
             data_dir: Some(Path::new("/d")),
@@ -2394,6 +2423,7 @@ printf 'exited\n' >> '@MARKER@'
             Path::new("/tmp"),
             SpawnLayout {
                 ask_extension: None,
+                tool_image_context_extension: None,
                 permissions_extension: Some(Path::new("/data/extensions/nabla-permissions.ts")),
                 subagents_extension: None,
                 data_dir: Some(Path::new("/data")),

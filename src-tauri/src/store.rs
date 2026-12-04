@@ -23,6 +23,11 @@ pub struct Workspace {
     /// until the first touch. It is the recency source for the "Recientes"
     /// filter, never a derived value.
     pub last_used_at: Option<String>,
+    /// v7: absolute slot in the default workspace list for pinned workspaces,
+    /// `None` for unpinned rows. A pinned row keeps this slot when touched and
+    /// can be reordered manually; unpinned rows fill the remaining slots by
+    /// recency.
+    pub pin_order: Option<i64>,
 }
 
 // Not a command payload (pi writes sessions; nabla only indexes them), but it is
@@ -57,6 +62,18 @@ pub struct SessionRow {
     /// workspace of its parent and dies with it (the FK cascade), which is what
     /// makes the nested sidebar a filter on this column instead of a second table.
     pub parent_session_id: Option<i64>,
+}
+
+/// v8: the model one session runs, persisted per `sessions.id`. This is session
+/// metadata, never conversation: pi's JSONL remains the transcript, and this row
+/// only remembers which provider/model to use when the session is paused and
+/// reopened. A missing row is a legacy session whose model is resolved once from
+/// pi's file (then stored here).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelPair {
+    pub provider: String,
+    pub model: String,
 }
 
 /// The fields of one subagent child the host just discovered in the manifest
@@ -290,6 +307,47 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if current < 7 {
+            // v7: explicit manual order for pinned workspaces. Pinned rows stay
+            // in their pinned position when clicked/used instead of jumping by
+            // `last_used_at`, and can be reordered. Existing pinned rows inherit
+            // their prior v6 display order so upgrading changes nothing until
+            // the user reorders or pins again.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE workspaces ADD COLUMN pin_order INTEGER;
+                 WITH ordered AS (
+                   SELECT id,
+                          ROW_NUMBER() OVER (
+                            ORDER BY last_used_at DESC NULLS LAST, created_at, id
+                          ) - 1 AS pos
+                   FROM workspaces
+                   WHERE pinned != 0
+                 )
+                 UPDATE workspaces
+                 SET pin_order = (SELECT pos FROM ordered WHERE ordered.id = workspaces.id)
+                 WHERE pinned != 0;
+                 PRAGMA user_version = 7;
+                 COMMIT;",
+            )?;
+        }
+        if current < 8 {
+            // v8: the provider/model of each session, so a session paused under
+            // one model comes back with that model instead of the global default.
+            // Additive and metadata-only: the FK cascade follows the session row,
+            // and a missing row marks a legacy session whose first resolution is
+            // written here once.
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE IF NOT EXISTS session_models (
+                   session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                   provider TEXT NOT NULL,
+                   model TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 8;
+                 COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -341,8 +399,8 @@ impl Store {
         // S8: a new workspace starts unpinned and never used, so the default
         // order falls back to created_at for it.
         conn.execute(
-            "INSERT INTO workspaces (path, name, created_at, pinned, last_used_at)
-             VALUES (?1, ?2, ?3, 0, NULL)",
+            "INSERT INTO workspaces (path, name, created_at, pinned, last_used_at, pin_order)
+             VALUES (?1, ?2, ?3, 0, NULL, NULL)",
             rusqlite::params![path, name, created_at],
         )?;
         let id = conn.last_insert_rowid();
@@ -353,34 +411,99 @@ impl Store {
             created_at,
             pinned: false,
             last_used_at: None,
+            pin_order: None,
         })
     }
 
     pub fn list_workspaces(&self) -> StoreResult<Vec<Workspace>> {
         let conn = self.conn()?;
-        // S8 default order: pinned spaces first, then the most recently used,
-        // then creation order as the stable tie-break. `NULLS LAST` keeps a
-        // never-used space below every used one instead of above it, which is
-        // what a bare `DESC` would do.
-        let mut stmt = conn.prepare(
-            "SELECT id, path, name, created_at, pinned, last_used_at FROM workspaces
-             ORDER BY pinned DESC, last_used_at DESC NULLS LAST, created_at, id",
-        )?;
-        let rows = stmt
-            .query_map([], workspace_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(order_workspaces(workspace_rows(&conn)?))
     }
 
-    /// S8: pins or unpins one workspace. Returns whether a row changed, so the
-    /// command layer can tell an unknown id from a successful update.
+    /// S8/v7: pins or unpins one workspace. Pinning freezes the workspace at the
+    /// slot it already occupies instead of moving it above earlier pins; unpinned
+    /// rows fill the remaining slots by recency. Unpinning clears `pin_order`.
+    /// Returns whether a row changed.
     pub fn set_workspace_pinned(&self, id: i64, pinned: bool) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let affected = conn.execute(
-            "UPDATE workspaces SET pinned = ?2 WHERE id = ?1",
-            rusqlite::params![id, pinned as i64],
-        )?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let ordered = order_workspaces(workspace_rows(&tx)?);
+        let Some(current_index) = ordered.iter().position(|workspace| workspace.id == id) else {
+            return Ok(false);
+        };
+
+        // Write back the slots the pinned rows occupy right now, so the stored
+        // order stays valid even after a removal shrank the list. Unpinned rows
+        // keep `pin_order = NULL`.
+        {
+            let mut update =
+                tx.prepare("UPDATE workspaces SET pin_order = ?1 WHERE id = ?2 AND pinned != 0")?;
+            for (index, workspace) in ordered.iter().enumerate() {
+                if workspace.pinned {
+                    update.execute(rusqlite::params![index as i64, workspace.id])?;
+                }
+            }
+        }
+
+        let affected = if pinned {
+            tx.execute(
+                "UPDATE workspaces SET pinned = 1, pin_order = ?2 WHERE id = ?1",
+                rusqlite::params![id, current_index as i64],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE workspaces SET pinned = 0, pin_order = NULL WHERE id = ?1",
+                rusqlite::params![id],
+            )?
+        };
+        tx.commit()?;
         Ok(affected > 0)
+    }
+
+    /// v7: persists an explicit order for pinned workspaces. Only currently
+    /// pinned rows are updated; any pinned rows omitted from `ordered_ids` stay
+    /// appended in their existing relative order, and unpinned or unknown IDs
+    /// are ignored. The target slots are the ones the pinned rows already
+    /// occupy, so reordering them never moves an unpinned row.
+    pub fn reorder_pinned_workspaces(&self, ordered_ids: &[i64]) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let ordered = order_workspaces(workspace_rows(&tx)?);
+        let pinned: Vec<(i64, i64)> = ordered
+            .iter()
+            .enumerate()
+            .filter(|(_, workspace)| workspace.pinned)
+            .map(|(index, workspace)| (workspace.id, index as i64))
+            .collect();
+        let pinned_ids: Vec<i64> = pinned.iter().map(|(id, _)| *id).collect();
+        let slots: Vec<i64> = pinned.iter().map(|(_, slot)| *slot).collect();
+
+        let pinned_set: std::collections::HashSet<i64> = pinned_ids.iter().copied().collect();
+        let mut seen = std::collections::HashSet::with_capacity(pinned_ids.len());
+        let mut final_order = Vec::with_capacity(pinned_ids.len());
+
+        for &id in ordered_ids {
+            if pinned_set.contains(&id) && seen.insert(id) {
+                final_order.push(id);
+            }
+        }
+        for id in pinned_ids {
+            if seen.insert(id) {
+                final_order.push(id);
+            }
+        }
+
+        {
+            let mut update = tx.prepare(
+                "UPDATE workspaces SET pin_order = ?1 WHERE id = ?2 AND pinned != 0",
+            )?;
+            for (id, slot) in final_order.into_iter().zip(slots) {
+                update.execute(rusqlite::params![slot, id])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
     }
 
     /// S8: records that the workspace was just used. Returns whether a row
@@ -408,7 +531,7 @@ impl Store {
             return Ok(None);
         }
         let row = conn.query_row(
-            "SELECT id, path, name, created_at, pinned, last_used_at FROM workspaces WHERE id = ?1",
+            "SELECT id, path, name, created_at, pinned, last_used_at, pin_order FROM workspaces WHERE id = ?1",
             [id],
             workspace_from_row,
         )?;
@@ -587,6 +710,85 @@ impl Store {
         Ok(row)
     }
 
+    /// v8: the persisted provider/model of one session, or `None` when this is a
+    /// legacy row that has never been resolved. Answers by the session id alone,
+    /// so a stopped or spawning session has an exact answer without touching a
+    /// process or the global settings.
+    pub fn session_model(&self, session_id: i64) -> StoreResult<Option<SessionModelPair>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT provider, model FROM session_models WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok(SessionModelPair {
+                        provider: row.get(0)?,
+                        model: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// v8: writes one session's provider/model, replacing a previous choice for
+    /// that same id and touching no other session. Returns whether the session is
+    /// indexed, so an unknown id is never reported as a successful switch.
+    pub fn set_session_model(
+        &self,
+        session_id: i64,
+        provider: &str,
+        model: &str,
+    ) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        // Insert only when the session exists, then update that same row. Two
+        // statements instead of an upsert with `SELECT`: the foreign key can
+        // never create a pair for an unindexed id, and the caller learns whether
+        // the session was there.
+        conn.execute(
+            "INSERT OR IGNORE INTO session_models (session_id, provider, model)
+             SELECT ?1, ?2, ?3 FROM sessions WHERE id = ?1",
+            rusqlite::params![session_id, provider, model],
+        )?;
+        let affected = conn.execute(
+            "UPDATE session_models SET provider = ?2, model = ?3 WHERE session_id = ?1",
+            rusqlite::params![session_id, provider, model],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// v8: fixes a legacy session's model once. An existing row always wins, so
+    /// a concurrent explicit choice is never overwritten by an older JSONL or by
+    /// the settings fallback. Returns the row that is stored afterwards.
+    pub fn ensure_session_model(
+        &self,
+        session_id: i64,
+        provider: &str,
+        model: &str,
+    ) -> StoreResult<Option<SessionModelPair>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO session_models (session_id, provider, model)
+             SELECT ?1, ?2, ?3 FROM sessions WHERE id = ?1",
+            rusqlite::params![session_id, provider, model],
+        )?;
+        let row = conn
+            .query_row(
+                "SELECT provider, model FROM session_models WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok(SessionModelPair {
+                        provider: row.get(0)?,
+                        model: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Removes one session from the index. Metadata only: the transcript file
     /// belongs to pi, and the command layer archives it before calling this, so
     /// no file operation happens here. Returns whether a row changed, so an id
@@ -738,6 +940,72 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
+/// v7: pinned rows keep their stored slot while unpinned rows fill the gaps by
+/// recency. The manual order is deliberately not a "pinned first" group:
+/// pinning a row must not change where it already sits in the list.
+fn workspace_rows(conn: &rusqlite::Connection) -> StoreResult<Vec<Workspace>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, path, name, created_at, pinned, last_used_at, pin_order FROM workspaces",
+    )?;
+    let rows = stmt
+        .query_map([], workspace_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn order_workspaces(rows: Vec<Workspace>) -> Vec<Workspace> {
+    let mut pinned: Vec<Workspace> = Vec::new();
+    let mut unpinned: Vec<Workspace> = Vec::new();
+    for row in rows {
+        if row.pinned {
+            pinned.push(row);
+        } else {
+            unpinned.push(row);
+        }
+    }
+
+    pinned.sort_by(|a, b| {
+        a.pin_order
+            .unwrap_or(i64::MAX)
+            .cmp(&b.pin_order.unwrap_or(i64::MAX))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    unpinned.sort_by(|a, b| {
+        b.last_used_at
+            .cmp(&a.last_used_at)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let total = pinned.len() + unpinned.len();
+    let pinned_len = pinned.len();
+    let mut ordered: Vec<Option<Workspace>> = vec![None; total];
+    let mut next_min = 0usize;
+    for (index, mut workspace) in pinned.into_iter().enumerate() {
+        // Every pinned row still needs one slot after this one, so its own slot
+        // cannot pass `total - remaining_pinned`; `next_min` keeps the stored
+        // order stable when two rows claim the same or an out-of-range slot.
+        let max_slot = total - pinned_len + index;
+        let desired = workspace.pin_order.unwrap_or(max_slot as i64).max(0) as usize;
+        let slot = desired.clamp(next_min, max_slot);
+        workspace.pin_order = Some(slot as i64);
+        ordered[slot] = Some(workspace);
+        next_min = slot + 1;
+    }
+
+    let mut unpinned = unpinned.into_iter();
+    for slot in &mut ordered {
+        if slot.is_none() {
+            if let Some(workspace) = unpinned.next() {
+                *slot = Some(workspace);
+            }
+        }
+    }
+
+    ordered.into_iter().flatten().collect()
+}
+
 /// Maps one `workspaces` row into its payload. Every workspace SELECT shares
 /// this, so the column order lives in exactly one place.
 fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
@@ -748,6 +1016,7 @@ fn workspace_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         created_at: row.get(3)?,
         pinned: row.get::<_, i64>(4)? != 0,
         last_used_at: row.get(5)?,
+        pin_order: row.get(6)?,
     })
 }
 
@@ -920,10 +1189,10 @@ mod tests {
             .upsert_session(&session_new(all[0].id, "/sessions/v1.jsonl"))
             .expect("sessions still work after the upgrade");
         assert!(session.id > 0);
-        // The migration chain runs to its head, so a v1 file leaves at v5 (the
-        // parent link joined in v5) and every earlier table is present along the
-        // way.
-        assert_eq!(user_version(&store), 6);
+        // The migration chain runs to its head, so a v1 file leaves at v8 (the
+        // session model table joined in v8) and every earlier table is present
+        // along the way.
+        assert_eq!(user_version(&store), 8);
         assert!(
             store
                 .list_provider_status()
@@ -1005,7 +1274,7 @@ mod tests {
             .expect("the cache accepts a row after the upgrade");
         assert_eq!(store.list_provider_status().expect("list").len(), 1);
 
-        assert_eq!(user_version(&store), 6, "v6 is the migration contract");
+        assert_eq!(user_version(&store), 8, "v8 is the migration contract");
     }
 
     // H4 of `subagent-helpers.md`: a child is not a top-level session. Listing the
@@ -1089,7 +1358,7 @@ mod tests {
 
         let store = Store::open(&db.0).expect("upgrade v3 -> v4");
 
-        assert_eq!(user_version(&store), 6);
+        assert_eq!(user_version(&store), 8);
         let workspaces = store.list_workspaces().expect("list workspaces");
         assert_eq!(workspaces.len(), 1, "the v3 workspace must survive");
         assert!(workspaces[0].pinned);
@@ -1126,7 +1395,7 @@ mod tests {
         // Reopening an already-migrated database re-runs nothing.
         drop(store);
         let reopened = Store::open(&db.0).expect("reopen");
-        assert_eq!(user_version(&reopened), 6);
+        assert_eq!(user_version(&reopened), 8);
         assert!(
             reopened
                 .session_preview(sessions[0].id)
@@ -1257,10 +1526,10 @@ mod tests {
             .expect("insert");
         drop(store);
 
-        let reopened = Store::open(&db.0).expect("reopen a v6 database");
+        let reopened = Store::open(&db.0).expect("reopen a v8 database");
         assert_eq!(
             user_version(&reopened),
-            6,
+            8,
             "reopening must not change the schema version"
         );
         let rows = reopened.list_provider_status().expect("list");
@@ -1461,10 +1730,11 @@ mod tests {
         );
     }
 
-    // S8: the default list order is pinned first, then most recently used,
-    // with never-used rows last and created_at/id as the stable tie-break.
+    // S8/v7: pinning freezes a row at the slot it already occupies; unpinned
+    // rows fill the remaining slots by recency, with never-used rows last and
+    // created_at/id as the stable tie-break.
     #[test]
-    fn list_workspaces_orders_pinned_first_then_most_recently_used() {
+    fn list_workspaces_keeps_pins_in_their_current_slot_then_most_recently_used() {
         let db = TempDb::new("ws_order");
         let store = Store::open(&db.0).expect("open");
         let never_pinned = ws_new(&store, "/tmp/w-never-pinned");
@@ -1497,25 +1767,104 @@ mod tests {
             .set_workspace_pinned(never_used_pinned.id, true)
             .expect("pin never used");
 
-        let order: Vec<String> = store
+        let listed = store.list_workspaces().expect("list");
+        let order: Vec<String> = listed.iter().map(|workspace| workspace.path.clone()).collect();
+        assert_eq!(
+            order,
+            vec![
+                // Pinning `used_pinned` and then `never_used_pinned` left both
+                // exactly where they were; unpinned rows keep recency order.
+                "/tmp/w-never-pinned".to_string(),
+                "/tmp/w-never-pinned-old-used".to_string(),
+                "/tmp/w-used-pinned".to_string(),
+                "/tmp/w-never-pinned-old".to_string(),
+                "/tmp/w-never-used-pinned".to_string(),
+            ]
+        );
+        let slots: Vec<(&str, Option<i64>)> = listed
+            .iter()
+            .map(|workspace| (workspace.path.as_str(), workspace.pin_order))
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                ("/tmp/w-never-pinned", None),
+                ("/tmp/w-never-pinned-old-used", None),
+                ("/tmp/w-used-pinned", Some(2)),
+                ("/tmp/w-never-pinned-old", None),
+                ("/tmp/w-never-used-pinned", Some(4)),
+            ],
+            "a pinned row reports the slot it occupies and unpinned rows report none"
+        );
+    }
+
+    // v7: the literal complaint — a workspace pinned below an unpinned row must
+    // not jump above it, and later touches of other rows must not displace it.
+    #[test]
+    fn pinning_below_an_unpinned_workspace_keeps_the_visible_slot() {
+        let db = TempDb::new("ws_pin_slot");
+        let store = Store::open(&db.0).expect("open");
+        let a = ws_new(&store, "/tmp/ws-a");
+        let b = ws_new(&store, "/tmp/ws-b");
+        let c = ws_new(&store, "/tmp/ws-c");
+
+        {
+            let conn = store.conn().expect("conn");
+            let set_used = |id: i64, at: &str| {
+                conn.execute(
+                    "UPDATE workspaces SET last_used_at = ?1 WHERE id = ?2",
+                    rusqlite::params![at, id],
+                )
+                .expect("set last_used_at");
+            };
+            set_used(a.id, "2026-11-14T12:00:00Z");
+            set_used(b.id, "2026-11-14T11:00:00Z");
+            set_used(c.id, "2026-11-14T10:00:00Z");
+        }
+
+        let before: Vec<String> = store
             .list_workspaces()
             .expect("list")
             .into_iter()
             .map(|workspace| workspace.path)
             .collect();
+        assert_eq!(before, vec!["/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-c"]);
+
+        store.set_workspace_pinned(b.id, true).expect("pin b");
+        let after_pin = store.list_workspaces().expect("list");
         assert_eq!(
-            order,
-            vec![
-                // Pinned first, and within them the most recently used.
-                "/tmp/w-used-pinned".to_string(),
-                "/tmp/w-never-used-pinned".to_string(),
-                // Unpinned next, most recent use first.
-                "/tmp/w-never-pinned".to_string(),
-                "/tmp/w-never-pinned-old-used".to_string(),
-                // Never used last.
-                "/tmp/w-never-pinned-old".to_string(),
-            ]
+            after_pin
+                .iter()
+                .map(|workspace| workspace.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-c"],
+            "pinning b must keep it below the unpinned a"
         );
+        assert_eq!(
+            after_pin
+                .iter()
+                .find(|workspace| workspace.id == b.id)
+                .and_then(|workspace| workspace.pin_order),
+            Some(1)
+        );
+
+        // A newer unpinned row may move ahead of the other unpinned rows, but
+        // the pinned b stays at index 1.
+        {
+            let conn = store.conn().expect("conn");
+            conn.execute(
+                "UPDATE workspaces SET last_used_at = '2026-11-14T13:00:00Z' WHERE id = ?1",
+                [c.id],
+            )
+            .expect("bump c");
+        }
+        let after_touch: Vec<String> = store
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .map(|workspace| workspace.path)
+            .collect();
+        assert_eq!(after_touch, vec!["/tmp/ws-c", "/tmp/ws-b", "/tmp/ws-a"]);
     }
 
     #[test]
@@ -1668,6 +2017,168 @@ mod tests {
         assert_eq!(store.session_by_id(0).expect("lookup"), None);
     }
 
+    // v8: the model is metadata of one session, not a global preference. Two
+    // sessions keep two different pairs, and an explicit write moves only its own.
+    #[test]
+    fn session_model_round_trips_per_session() {
+        let db = TempDb::new("session_model_rows");
+        let store = Store::open(&db.0).expect("open");
+        let ws = ws_new(&store, "/tmp/proj-models");
+        let first = store
+            .upsert_session(&session_new(ws.id, "/sessions/m1.jsonl"))
+            .expect("insert first");
+        let second = store
+            .upsert_session(&session_new(ws.id, "/sessions/m2.jsonl"))
+            .expect("insert second");
+
+        assert_eq!(store.session_model(first.id).expect("read"), None);
+        assert!(
+            store
+                .set_session_model(first.id, "openai", "gpt-6.1-sol")
+                .expect("set first")
+        );
+        assert!(
+            store
+                .set_session_model(second.id, "nan", "glm5.3")
+                .expect("set second")
+        );
+        assert_eq!(
+            store.session_model(first.id).expect("read first"),
+            Some(SessionModelPair {
+                provider: "openai".to_string(),
+                model: "gpt-6.1-sol".to_string(),
+            })
+        );
+        assert_eq!(
+            store.session_model(second.id).expect("read second"),
+            Some(SessionModelPair {
+                provider: "nan".to_string(),
+                model: "glm5.3".to_string(),
+            })
+        );
+
+        // Replacing one choice leaves the sibling untouched.
+        store
+            .set_session_model(first.id, "anthropic", "claude-sonnet-4-5")
+            .expect("replace first");
+        assert_eq!(
+            store.session_model(first.id).expect("read first").unwrap().model,
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            store.session_model(second.id).expect("read second").unwrap().model,
+            "glm5.3"
+        );
+
+        assert!(
+            !store
+                .set_session_model(9_999, "openai", "ghost")
+                .expect("unknown id"),
+            "an unindexed session changes no row"
+        );
+    }
+
+    // v8: resolving a legacy session fixes its model once. A later explicit pick
+    // must win over an older resolution, and deleting either row cascades.
+    #[test]
+    fn ensure_session_model_is_write_once_and_cascades() {
+        let db = TempDb::new("session_model_ensure");
+        let store = Store::open(&db.0).expect("open");
+        let ws = ws_new(&store, "/tmp/proj-ensure");
+        let row = store
+            .upsert_session(&session_new(ws.id, "/sessions/legacy.jsonl"))
+            .expect("insert");
+
+        let resolved = store
+            .ensure_session_model(row.id, "openai", "gpt-6.1-sol")
+            .expect("resolve")
+            .expect("indexed session");
+        assert_eq!(resolved.provider, "openai");
+        // A later legacy resolution does not overwrite the fixed choice.
+        let again = store
+            .ensure_session_model(row.id, "nan", "glm5.3")
+            .expect("resolve again")
+            .expect("indexed session");
+        assert_eq!(again, resolved);
+
+        // An explicit switch still replaces it.
+        store
+            .set_session_model(row.id, "anthropic", "claude-opus-4-1")
+            .expect("explicit switch");
+        assert_eq!(
+            store.session_model(row.id).expect("read").unwrap(),
+            SessionModelPair {
+                provider: "anthropic".to_string(),
+                model: "claude-opus-4-1".to_string(),
+            }
+        );
+
+        assert!(
+            store.delete_session(row.id).expect("delete session"),
+            "the session row is removed"
+        );
+        assert_eq!(
+            store.session_model(row.id).expect("read after delete"),
+            None,
+            "the session model must not outlive its session"
+        );
+    }
+
+    // v8: a v7 database upgrades in place, keeping every indexed session and
+    // adding the metadata table without inventing a model for legacy rows.
+    #[test]
+    fn open_upgrades_a_v7_database_to_v8_keeping_sessions() {
+        let db = TempDb::new("migrate_v7_v8");
+        {
+            let conn = rusqlite::Connection::open(&db.0).expect("create v7 db");
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   path TEXT NOT NULL UNIQUE,
+                   name TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   pinned INTEGER NOT NULL DEFAULT 0,
+                   last_used_at TEXT,
+                   pin_order INTEGER
+                 );
+                 CREATE TABLE sessions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                   pi_session_path TEXT NOT NULL UNIQUE,
+                   title TEXT,
+                   model TEXT,
+                   started_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   parent_session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE
+                 );
+                 INSERT INTO workspaces
+                   (path, name, created_at, pinned, last_used_at, pin_order)
+                   VALUES ('/tmp/v7-proj', 'v7-proj', '2026-01-01T00:00:00Z', 0, NULL, NULL);
+                 INSERT INTO sessions
+                   (workspace_id, pi_session_path, title, model, started_at, updated_at)
+                   VALUES (1, '/sessions/v7.jsonl', 'kept', NULL,
+                           '2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z');
+                 PRAGMA user_version = 7;",
+            )
+            .expect("seed v7 schema");
+        }
+
+        let store = Store::open(&db.0).expect("upgrade v7 -> v8");
+        assert_eq!(user_version(&store), 8);
+        let row = store.session_by_id(1).expect("by id").expect("row");
+        assert_eq!(row.pi_session_path, "/sessions/v7.jsonl");
+        assert_eq!(
+            store.session_model(row.id).expect("read model"),
+            None,
+            "a legacy row is resolved later, never invented by the migration"
+        );
+        assert!(
+            store
+                .set_session_model(row.id, "openai", "gpt-6.1-sol")
+                .expect("usable after upgrade")
+        );
+    }
+
     #[test]
     fn sessions_order_by_updated_at_desc() {
         let db = TempDb::new("session_order");
@@ -1800,7 +2311,7 @@ mod tests {
 
         let store = Store::open(&db.0).expect("upgrade v4 -> v5");
 
-        assert_eq!(user_version(&store), 6, "the chain reaches v6");
+        assert_eq!(user_version(&store), 8, "the chain reaches v8");
         let sessions = store.list_sessions(1).expect("list");
         assert_eq!(sessions.len(), 1, "the v4 session must survive");
         assert_eq!(sessions[0].pi_session_path, "/sessions/v4.jsonl");
@@ -1829,7 +2340,7 @@ mod tests {
         // Reopening an already-migrated database re-runs nothing.
         drop(store);
         let reopened = Store::open(&db.0).expect("reopen");
-        assert_eq!(user_version(&reopened), 6);
+        assert_eq!(user_version(&reopened), 8);
     }
 
     // v5: a child dies with the chat that started it. An orphan row would be a
@@ -1983,6 +2494,240 @@ mod tests {
         assert!(
             store.child_sessions(other.id).expect("list").len() == 1,
             "a sibling chat keeps its own child"
+        );
+    }
+
+    // v7/v8: upgrading a v6 database preserves the previous display order of
+    // already-pinned workspaces as explicit `pin_order` values, then reaches the
+    // v8 head.
+    #[test]
+    fn open_upgrades_a_v6_database_to_v7_preserving_pinned_order() {
+        let db = TempDb::new("migrate_v6_v7");
+        {
+            let conn = rusqlite::Connection::open(&db.0).expect("create v6 db");
+            conn.execute_batch(
+                "CREATE TABLE workspaces (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   path TEXT NOT NULL UNIQUE,
+                   name TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   pinned INTEGER NOT NULL DEFAULT 0,
+                   last_used_at TEXT
+                 );
+                 CREATE TABLE sessions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                   pi_session_path TEXT NOT NULL UNIQUE,
+                   title TEXT,
+                   model TEXT,
+                   started_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL,
+                   parent_session_id INTEGER REFERENCES sessions(id) ON DELETE CASCADE
+                 );
+                 CREATE TABLE provider_status (
+                   provider TEXT PRIMARY KEY,
+                   state TEXT NOT NULL,
+                   credential INTEGER NOT NULL,
+                   checked_at TEXT NOT NULL
+                 );
+                 CREATE TABLE session_preview (
+                   session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                   preview TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE session_search_fts USING fts5(
+                   session_id UNINDEXED,
+                   workspace_id UNINDEXED,
+                   content
+                 );
+                 CREATE TABLE session_search_meta (
+                   session_id INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                   mtime_secs INTEGER NOT NULL
+                 );
+                 INSERT INTO workspaces (path, name, created_at, pinned, last_used_at)
+                   VALUES
+                     ('/tmp/p-old', 'p-old', '2026-01-01T00:00:00Z', 1, '2026-01-02T00:00:00Z'),
+                     ('/tmp/p-new', 'p-new', '2026-01-01T00:01:00Z', 1, '2026-01-05T00:00:00Z'),
+                     ('/tmp/p-never', 'p-never', '2026-01-01T00:02:00Z', 1, NULL),
+                     ('/tmp/unpinned', 'unpinned', '2026-01-01T00:03:00Z', 0, '2026-01-10T00:00:00Z');
+                 PRAGMA user_version = 6;",
+            )
+            .expect("seed v6 schema");
+        }
+
+        let store = Store::open(&db.0).expect("upgrade v6 -> v8");
+        assert_eq!(user_version(&store), 8);
+        let list = store.list_workspaces().expect("list");
+        let summary: Vec<(&str, bool, Option<i64>)> = list
+            .iter()
+            .map(|w| (w.path.as_str(), w.pinned, w.pin_order))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("/tmp/p-new", true, Some(0)),
+                ("/tmp/p-old", true, Some(1)),
+                ("/tmp/p-never", true, Some(2)),
+                ("/tmp/unpinned", false, None),
+            ],
+            "v6 pinned workspaces inherit their prior display order as 0..N"
+        );
+    }
+
+    // v7: touching/selecting a pinned workspace does not move it, and pinning
+    // a new workspace keeps the slot it already occupied instead of jumping
+    // ahead of earlier pins by recency.
+    #[test]
+    fn pinned_workspaces_stay_in_place_when_touched_and_new_pins_keep_their_slot() {
+        let db = TempDb::new("ws_pin_stable");
+        let store = Store::open(&db.0).expect("open");
+        let a = ws_new(&store, "/tmp/ws-a");
+        let b = ws_new(&store, "/tmp/ws-b");
+        let c = ws_new(&store, "/tmp/ws-c");
+
+        store.set_workspace_pinned(a.id, true).expect("pin a");
+        store.set_workspace_pinned(b.id, true).expect("pin b");
+
+        // Touching `b` gives it a newer `last_used_at` than `a`, yet `a` must
+        // stay first and `b` second.
+        store.touch_workspace(b.id).expect("touch b");
+        let list_after_touch = store.list_workspaces().expect("list");
+        let paths_after_touch: Vec<&str> = list_after_touch.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(paths_after_touch, vec!["/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-c"]);
+
+        // Touching `c` (so it is the most recent workspace overall) and then
+        // pinning it keeps `c` at its slot below `b` rather than jumping above `a`.
+        store.touch_workspace(c.id).expect("touch c");
+        store.set_workspace_pinned(c.id, true).expect("pin c");
+        let list_after_pin_c = store.list_workspaces().expect("list");
+        let paths_after_pin_c: Vec<&str> = list_after_pin_c.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(paths_after_pin_c, vec!["/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-c"]);
+
+        // Re-pinning an already pinned workspace preserves its slot.
+        store.set_workspace_pinned(a.id, true).expect("re-pin a");
+        let list_after_repin = store.list_workspaces().expect("list");
+        let paths_after_repin: Vec<&str> = list_after_repin.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(paths_after_repin, vec!["/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-c"]);
+    }
+
+    // v7: pinned workspaces can be reordered manually, the order survives
+    // restarts and touches, and unpinning/repinning resets the slot cleanly.
+    #[test]
+    fn reorder_pinned_workspaces_persists_and_ignores_unpinned() {
+        let db = TempDb::new("ws_pin_reorder");
+        let store = Store::open(&db.0).expect("open");
+        let a = ws_new(&store, "/tmp/ws-a");
+        let b = ws_new(&store, "/tmp/ws-b");
+        let c = ws_new(&store, "/tmp/ws-c");
+        let u = ws_new(&store, "/tmp/ws-unpinned");
+
+        store.set_workspace_pinned(a.id, true).expect("pin a");
+        store.set_workspace_pinned(b.id, true).expect("pin b");
+        store.set_workspace_pinned(c.id, true).expect("pin c");
+
+        // Pass an unpinned id and a duplicate too: both are safely ignored.
+        store
+            .reorder_pinned_workspaces(&[c.id, u.id, a.id, c.id, 99999])
+            .expect("reorder");
+
+        let ordered: Vec<(String, Option<i64>)> = store
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .map(|w| (w.path, w.pin_order))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("/tmp/ws-c".to_string(), Some(0)),
+                ("/tmp/ws-a".to_string(), Some(1)),
+                ("/tmp/ws-b".to_string(), Some(2)),
+                ("/tmp/ws-unpinned".to_string(), None),
+            ]
+        );
+
+        // Persists across reopen and resists touching.
+        drop(store);
+        let reopened = Store::open(&db.0).expect("reopen");
+        reopened.touch_workspace(b.id).expect("touch b");
+        let after_reopen: Vec<String> = reopened
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .map(|w| w.path)
+            .collect();
+        assert_eq!(
+            after_reopen,
+            vec!["/tmp/ws-c", "/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-unpinned"]
+        );
+
+        // Unpinning `c` clears its `pin_order`; re-pinning freezes the slot it
+        // occupies at that moment.
+        reopened.set_workspace_pinned(c.id, false).expect("unpin c");
+        let unpinned_c = reopened
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .find(|w| w.id == c.id)
+            .expect("c exists");
+        assert!(!unpinned_c.pinned);
+        assert_eq!(unpinned_c.pin_order, None);
+
+        reopened.set_workspace_pinned(c.id, true).expect("re-pin c");
+        let final_paths: Vec<String> = reopened
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .map(|w| w.path)
+            .collect();
+        assert_eq!(
+            final_paths,
+            vec!["/tmp/ws-c", "/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-unpinned"],
+            "re-pinning c keeps the slot it occupies when it is pinned again"
+        );
+    }
+
+    // v7: swapping two pinned rows keeps every unpinned row in its slot.
+    #[test]
+    fn reorder_pinned_workspaces_does_not_move_unpinned_rows() {
+        let db = TempDb::new("ws_pin_reorder_unpinned");
+        let store = Store::open(&db.0).expect("open");
+        let u = ws_new(&store, "/tmp/ws-u");
+        let a = ws_new(&store, "/tmp/ws-a");
+        let b = ws_new(&store, "/tmp/ws-b");
+        let c = ws_new(&store, "/tmp/ws-c");
+
+        // u is the most recently used unpinned row, so it starts above a/b/c.
+        store.touch_workspace(u.id).expect("touch u");
+        for workspace in [&a, &b, &c] {
+            store
+                .set_workspace_pinned(workspace.id, true)
+                .expect("pin");
+        }
+        let before: Vec<String> = store
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .map(|workspace| workspace.path)
+            .collect();
+        assert_eq!(
+            before,
+            vec!["/tmp/ws-u", "/tmp/ws-a", "/tmp/ws-b", "/tmp/ws-c"]
+        );
+
+        store
+            .reorder_pinned_workspaces(&[c.id, a.id, b.id])
+            .expect("reorder");
+        let after: Vec<String> = store
+            .list_workspaces()
+            .expect("list")
+            .into_iter()
+            .map(|workspace| workspace.path)
+            .collect();
+        assert_eq!(
+            after,
+            vec!["/tmp/ws-u", "/tmp/ws-c", "/tmp/ws-a", "/tmp/ws-b"],
+            "only the pinned slots change; u stays at index 0"
         );
     }
 }

@@ -59,6 +59,10 @@ in the local `.docs/04-arquitectura-base.md`; treat it as provisional until vers
 
 - **List workspaces:** `src/App.vue` `onMounted` → `listWorkspaces()` in `src/contracts/commands.ts` →
   `commands::list_workspaces` → `Store::list_workspaces` → SQLite.
+- **Pin and reorder workspaces:** pinning keeps the workspace's slot in the full list. Unpinned rows
+  fill the remaining slots by recency. Dragging or using the move commands in the sidebar persists
+  a new order across the existing pinned slots without moving unpinned rows. Reordering is disabled
+  while filtering the list.
 - **Add workspace:** view trims input → `addWorkspace(path, name)` → command rejects a path that is
   not an existing directory → store insert (unique path) → view refreshes the list.
 - **Settings round trip:** `getSettings()` / `saveSettings()` → `settings.rs` load/save whole with an
@@ -69,6 +73,11 @@ in the local `.docs/04-arquitectura-base.md`; treat it as provisional until vers
   asks whether the active model declares image input (`get_state` of the live child, else pi's
   catalogue) and refuses with an explanation instead of switching models. The prompt line carries
   pi's own `ImageContent`; the transcript and the stored preview keep only the image count.
+- **Images returned by tools:** Nabla's Pi RPC sessions load `resources/nabla-tool-image-context.ts`.
+  Before a model call it keeps tool-result images within an 8 MiB base64 budget, preferring recent
+  images. Omitted blocks get a text placeholder; user attachments, tool text and the on-disk Pi
+  session are unmodified. Separately, `src-tauri/src/rpc/mod.rs` strips unused tool images from
+  live chat events before forwarding them to the webview. This is not a token or total request limit.
 - **Prompt with a PDF and/or a tool request:** the same draft holds the PDFs and the per-turn tool
   requests. The PDF entry (or a dropped `*.pdf`) goes to `read_pdf_attachment` → `pdf_input.rs`, which
   runs `pdftotext` as an argv-only child and answers the selectable text of every page, bounded in

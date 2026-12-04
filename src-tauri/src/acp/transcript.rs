@@ -9,6 +9,7 @@
 //!   turns are extracted from the same JSONL file for handoff context, and the
 //!   `session_context` MCP tool exposes the complete history on demand.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -275,6 +276,145 @@ pub fn read_session_messages(path: &Path) -> Vec<SessionTurn> {
     turns
 }
 
+/// One branch entry, reduced to what model resolution needs. The whole line is
+/// never retained: a transcript can be large, and only the tree links and the
+/// two model signals matter here.
+struct ModelBranchEntry {
+    id: Option<String>,
+    parent_id: Option<String>,
+    signal: Option<(String, String)>,
+}
+
+/// The provider/model signal of one line, if it is one.
+///
+/// `model_change` is pi's own selection record. An assistant message written by
+/// ACP also names the provider/model it answered with, which is the only signal
+/// an ACP turn leaves in the JSONL. An `error`/`aborted` assistant message is
+/// never treated as a successful selection: it says the turn failed, not which
+/// model the session should keep.
+fn model_signal_of(value: &Value) -> Option<(String, String)> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind == "model_change" {
+        let provider = value.get("provider")?.as_str()?.trim();
+        let model = value.get("modelId")?.as_str()?.trim();
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        return Some((provider.to_string(), model.to_string()));
+    }
+
+    let message = if kind == "message" {
+        value.get("message")?
+    } else if value.get("role").is_some() {
+        value
+    } else {
+        return None;
+    };
+    if message
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+        != Some("assistant")
+    {
+        return None;
+    }
+    let provider = message.get("provider")?.as_str()?.trim();
+    let model = message.get("model")?.as_str()?.trim();
+    // Only ACP metadata is a fallback here: a core assistant message always has
+    // its `model_change`, and accepting arbitrary messages would make a stale
+    // turn look like a later selection.
+    if !provider.starts_with(crate::acp::catalog::ACP_RUNTIME_PREFIX)
+        || provider.len() == crate::acp::catalog::ACP_RUNTIME_PREFIX.len()
+        || model.is_empty()
+    {
+        return None;
+    }
+    if let Some(stop) = message.get("stopReason").and_then(Value::as_str) {
+        let stop = stop.trim().to_ascii_lowercase();
+        if matches!(
+            stop.as_str(),
+            "error" | "aborted" | "abort" | "cancelled" | "canceled"
+        ) {
+            return None;
+        }
+    }
+    Some((provider.to_string(), model.to_string()))
+}
+
+/// The provider/model a legacy session last selected on its ACTIVE branch.
+///
+/// Pi sessions are a tree; the last entry written is the current leaf, and the
+/// branch that ends there is the history the next request uses. Walking that
+/// branch backwards (leaf -> root) and taking the first signal avoids adopting
+/// an abandoned branch. Both signals are considered and the latest one wins, so
+/// an ACP turn made after a core `model_change` is not replaced by the older
+/// selection. `None` means the file has no signal at all; the caller decides the
+/// fallback and never invents a pair here.
+pub fn latest_model_signal(path: &Path) -> Option<(String, String)> {
+    let file = fs::File::open(path).ok()?;
+    let mut entries = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let parent_id = value
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let index = entries.len();
+        if let Some(ref id) = id {
+            by_id.insert(id.clone(), index);
+        }
+        entries.push(ModelBranchEntry {
+            id,
+            parent_id,
+            signal: model_signal_of(&value),
+        });
+    }
+
+    // The current entry is the last one carrying an id. Its ancestors are the
+    // active branch; a missing parent means the file is partial, so the walk
+    // stops instead of guessing.
+    let mut current = entries
+        .iter()
+        .rposition(|entry| entry.id.is_some())?;
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(current) {
+            break;
+        }
+        if let Some(signal) = &entries[current].signal {
+            return Some(signal.clone());
+        }
+        let Some(parent_id) = entries[current].parent_id.as_ref() else {
+            break;
+        };
+        let Some(parent) = by_id.get(parent_id) else {
+            break;
+        };
+        current = *parent;
+    }
+    None
+}
+
 /// Builds a compact `<conversation_history>` handoff block from the tail of a
 /// session's transcript so an ACP agent joining mid-conversation has immediate
 /// continuity (and knows it can call `session_context` for older turns).
@@ -361,6 +501,81 @@ mod tests {
         assert!(handoff.contains("Hola mundo"));
         assert!(handoff.contains("Hola, ¿en qué te ayudo?"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_jsonl(dir: &Path, lines: &[Value]) -> std::path::PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let mut body = String::new();
+        for line in lines {
+            body.push_str(&serde_json::to_string(line).unwrap());
+            body.push('\n');
+        }
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn latest_model_signal_follows_the_active_branch_and_latest_selection() {
+        let dir = std::env::temp_dir().join(format!("nabla-model-signal-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"model_change","id":"a","parentId":null,"provider":"openai","modelId":"gpt-a"}),
+                // A sibling branch abandoned below `a`: it must not win.
+                json!({"type":"model_change","id":"abandoned","parentId":"a","provider":"openai","modelId":"gpt-abandoned"}),
+                json!({"type":"model_change","id":"b","parentId":"a","provider":"openai","modelId":"gpt-b"}),
+                // The active leaf's ancestry is a -> b -> user -> assistant.
+                json!({"type":"message","id":"u","parentId":"b","message":{"role":"user","content":"hi"}}),
+                json!({"type":"message","id":"acp","parentId":"u","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"provider":"acp:claude-code","model":"sonnet","stopReason":"stop"}}),
+                // A later failed turn is not a successful selection.
+                json!({"type":"message","id":"failed","parentId":"acp","message":{"role":"assistant","content":[],"provider":"acp:claude-code","model":"broken","stopReason":"error"}}),
+            ],
+        );
+
+        assert_eq!(
+            latest_model_signal(&path),
+            Some(("acp:claude-code".to_string(), "sonnet".to_string())),
+            "the latest valid signal on the active branch wins, not the abandoned branch or a failed turn"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_model_signal_prefers_a_later_model_change_over_an_older_acp_turn() {
+        let dir = std::env::temp_dir().join(format!("nabla-model-signal-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"message","id":"m","parentId":null,"message":{"role":"assistant","content":"old","provider":"acp:gemini-cli","model":"gemini","stopReason":"stop"}}),
+                json!({"type":"model_change","id":"c","parentId":"m","provider":"nan","modelId":"glm5.3"}),
+            ],
+        );
+
+        assert_eq!(
+            latest_model_signal(&path),
+            Some(("nan".to_string(), "glm5.3".to_string())),
+            "a later explicit model change is not replaced by an older ACP turn"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_model_signal_is_absent_without_a_real_signal() {
+        let dir = std::env::temp_dir().join(format!("nabla-model-signal-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"hi"}}),
+                json!({"type":"message","id":"e","parentId":"u","message":{"role":"assistant","content":[],"provider":"acp:antigravity","model":"m","stopReason":"aborted"}}),
+            ],
+        );
+        assert_eq!(latest_model_signal(&path), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
