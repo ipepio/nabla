@@ -10,6 +10,8 @@ import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatPanel from "./components/ChatPanel.vue";
 import ResizableAside from "./components/ResizableAside.vue";
+import { computed, provide } from 'vue';
+import FilePreview from './components/tools/FilePreview.vue';
 import ToolTabs from "./components/tools/ToolTabs.vue";
 import { openDocumentInDrawer, openDrawer, openTool } from "./components/tools/dock";
 import { Button } from "./components/ui/button";
@@ -69,6 +71,37 @@ const activeWorkspace = ref<WorkspaceInfo | null>(null);
 // Right tools drawer (S6): collapsed by default; the chat header and the empty
 // state both expose the toggle, so it is reachable in every state.
 const toolsOpen = ref(false);
+
+const workspaceRoot = computed(() => activeWorkspace.value?.path ?? '');
+provide('artifactRoot', workspaceRoot);
+
+let artifactsEnabled: ReturnType<typeof ref<boolean>>;
+try {
+  const stored = localStorage.getItem('artifacts-enabled');
+  artifactsEnabled = ref(stored === 'true');
+} catch {
+  artifactsEnabled = ref(false);
+}
+watch(artifactsEnabled, value => {
+  try { localStorage.setItem('artifacts-enabled', String(value)); } catch { /* storage unavailable */ }
+});
+
+provide('artifactsEnabled', artifactsEnabled);
+
+const selectedArtifact = ref<{ rootPath: string; relPath: string } | null>(null);
+
+function openArtifact(root: string, rel: string) {
+  if (!artifactsEnabled.value || !root || root !== workspaceRoot.value) return;
+  const segments = rel.split('/');
+  if (segments.some((s) => s.startsWith('/') || s.includes('..') || s.length === 0)) return;
+  selectedArtifact.value = { rootPath: root, relPath: rel };
+  toolsOpen.value = true;
+}
+provide('openArtifact', openArtifact);
+
+watch([workspaceRoot, artifactsEnabled], () => {
+  selectedArtifact.value = null;
+});
 
 /**
  * S1 of `odd/tasks/drawer-responsiveness-oauth.md`: opening the drawer is the
@@ -355,7 +388,18 @@ onBeforeUnmount(() => {
             </Tooltip>
           </div>
 
-          <ToolTabs :workspace="activeWorkspace" :visible="toolsOpen && !paletteOpen" />
+          <label class="artifact-toggle">
+  <input type="checkbox" v-model="artifactsEnabled" aria-label="Enable file previews" />
+  Enable previews
+</label>
+<FilePreview
+  v-if="selectedArtifact"
+  :root-path="selectedArtifact.rootPath"
+  :rel-path="selectedArtifact.relPath"
+  :expanded="true"
+  @close="selectedArtifact = null"
+/>
+<ToolTabs :workspace="activeWorkspace" :visible="toolsOpen && !paletteOpen && !selectedArtifact" :style="selectedArtifact ? { display: 'none' } : undefined" />
         </ResizableAside>
       </div>
     </SidebarInset>

@@ -11,6 +11,8 @@
 // instead of per message.
 import { computed, ref } from "vue";
 import { CheckIcon, CopyIcon, Loader2Icon, SquareIcon, Volume2Icon } from "@lucide/vue";
+import { inject, type Ref } from "vue";
+import ArtifactPreviews from './ArtifactPreviews.vue';
 import AssistantText from "@/components/chat/AssistantText.vue";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
@@ -22,6 +24,14 @@ const props = defineProps<{
   /** `HH:MM`, user turns only. */
   at?: string;
 }>();
+
+const artifactsEnabled = inject<Ref<boolean>>("artifactsEnabled", ref(false));
+
+const userHasMermaid = computed(() =>
+  props.role === "user" &&
+  /```mermaid\b/.test(props.text) &&
+  artifactsEnabled.value,
+);
 
 const copied = ref(false);
 let resetHandle: number | null = null;
@@ -57,11 +67,19 @@ async function copyText() {
 <template>
   <div v-if="role === 'user'" class="nabla-enter flex flex-col items-end gap-1">
     <div
+      v-if="!userHasMermaid"
       class="max-w-[80%] rounded-2xl rounded-br-sm border border-border bg-secondary px-4 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-secondary-foreground"
     >
       {{ text }}
     </div>
-    <div class="flex items-center gap-1 font-mono text-[10px] text-muted-foreground">
+    <AssistantText
+      v-else
+      :text="text"
+      chat-mermaid
+      class="max-w-[80%] rounded-2xl rounded-br-sm border border-border bg-secondary px-4 py-2.5 text-[13px] leading-relaxed text-secondary-foreground"
+    />
+    <ArtifactPreviews :text="text" />
+<div class="flex items-center gap-1 font-mono text-[10px] text-muted-foreground">
       <span v-if="at">{{ at }}</span>
       <Button
         variant="ghost"
@@ -77,7 +95,8 @@ async function copyText() {
   </div>
 
   <div v-else class="group/assistant-msg nabla-enter flex flex-col gap-1.5 text-[13px] leading-relaxed text-foreground">
-    <AssistantText v-if="text !== ''" :text="text" />
+    <AssistantText v-if="text !== ''" :text="text" chat-mermaid />
+    <ArtifactPreviews :text="text" />
     <div
       v-if="text !== ''"
       class="flex items-center gap-1 transition-opacity"
