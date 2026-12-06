@@ -44,6 +44,14 @@ export const showReasoning = ref(true);
  */
 export const showToolDetails = ref(false);
 
+/**
+ * S2 of `odd/tasks/chat-artifact-previews.md`: inline previews of the local
+ * artifacts an answer mentions (images, PDFs, Mermaid diagrams). Default `true`,
+ * matching the Rust default for a fresh install and for a settings file written
+ * before the preference existed.
+ */
+export const showChatPreviews = ref(true);
+
 /** Default behavior controls for external ACP CLIs. */
 export const DEFAULT_ACP_PREFERENCES: AcpPreferences = {
   orchestrateViaNabla: true,
@@ -225,6 +233,7 @@ function normalizeEnabledTools(value: readonly string[] | undefined): string[] {
 export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
   showToolDetails.value = settings?.showToolDetails ?? false;
+  showChatPreviews.value = settings?.showChatPreviews ?? true;
   queueMessages.value = settings?.queueMessages ?? true;
   acpPreferences.value = normalizeAcpPreferences(settings?.acp);
   enabledTools.value = normalizeEnabledTools(settings?.enabledTools);
@@ -269,6 +278,16 @@ export async function setShowReasoning(next: boolean): Promise<void> {
 export async function setShowToolDetails(next: boolean): Promise<void> {
   showToolDetails.value = next;
   await persist({ showToolDetails: next });
+}
+
+/**
+ * S2 of `chat-artifact-previews.md`: turns the inline artifact previews on or
+ * off and persists the choice. The live ref changes first, so the transcript
+ * reacts without waiting for the file write.
+ */
+export async function setShowChatPreviews(next: boolean): Promise<void> {
+  showChatPreviews.value = next;
+  await persist({ showChatPreviews: next });
 }
 
 /** Updates ACP behavior preferences and persists them to `settings.json`. */
@@ -441,6 +460,7 @@ export function usePreferences() {
   return {
     showReasoning,
     showToolDetails,
+    showChatPreviews,
     queueMessages,
     acpPreferences,
     enabledTools,

@@ -47,6 +47,7 @@ import {
   MAX_DEPTH,
   MAX_PANES,
   setContextPath,
+  setFilePreviewPath,
   splitPane,
   tabById,
   tabPanes,
@@ -109,7 +110,14 @@ const binding = computed(() => {
       return {
         rootPath: instance.context.rootPath,
         workspace: props.workspace,
+        // S3 of `chat-artifact-previews.md`: the file the chat asked to preview.
+        // The dock owns it, so selecting a file in the tree (or closing the
+        // preview) is a request back to the model and never a local flag the next
+        // click cannot observe.
+        previewPath: instance.context.previewPath ?? null,
         onBrowse: browse,
+        onPreviewChange: (path: string | null) =>
+          setFilePreviewPath(props.tabId, instance.id, path),
       };
     case "terminal":
       return { cwd: instance.context.cwd };

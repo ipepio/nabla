@@ -62,7 +62,7 @@ const DocumentTool = defineAsyncComponent(() => import("./DocumentTool.vue"));
  * read-only views need no context of their own (they read the active workspace).
  */
 export interface ToolContexts {
-  files: { rootPath: string };
+  files: { rootPath: string; previewPath?: string | null };
   terminal: { cwd: string };
   changes: Record<string, never>;
   document: { path: string };
@@ -131,9 +131,12 @@ export const TOOLS: readonly ToolDefinition[] = [
     icon: FilesIcon,
     component: FilesTool,
     // One pane, one folder. Splitting a Files pane copies its root and the human
-    // then points the new pane somewhere else.
+    // then points the new pane somewhere else. `previewPath` is the file the
+    // chat asked to preview (S3 of `chat-artifact-previews.md`): a fresh pane
+    // has none, and the dock is the only thing that writes it.
     defaultContext: (workspace: WorkspaceInfo | null): ToolContext => ({
       rootPath: workspace?.path ?? "",
+      previewPath: null,
     }),
   },
   {

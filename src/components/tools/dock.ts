@@ -599,6 +599,126 @@ export function openDocumentInDrawer(
 }
 
 /**
+ * S3 of `chat-artifact-previews.md`: opens (or reveals) the Files pane that shows
+ * one artifact of `rootPath`.
+ *
+ * It is the drawer half of a click in the chat, so it must never take the drawer
+ * over: the tool strip stays where it is and the artifact is drawn by a `Files`
+ * pane, beside whatever the human already had open. Three cases, the same shape
+ * `openDocumentInDrawer` uses:
+ *
+ *  1. a `Files` pane on `rootPath` is already previewing `relPath` — reveal it;
+ *  2. a `Files` pane on `rootPath` (or one with no root yet) exists — point it at
+ *     the new file and reveal it, so previews do not pile up panes;
+ *  3. there is none — open the tool and point the new pane at the file.
+ *
+ * `null` when the tool is off (`enabledTools`): the inline previews still render
+ * (S2), only the click-to-open does nothing. A blank root or path is refused for
+ * the same reason — a pane pointed at nothing is a pane nobody asked for.
+ */
+export function openFileInDrawer(
+  rootPath: string,
+  relPath: string,
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+): string | null {
+  applyDock(workspace, enabled);
+  if (!enabled.includes("files")) return null;
+  const root = rootPath.trim();
+  const rel = relPath.trim();
+  if (root === "" || rel === "") return null;
+
+  let reusable: { tabId: string; paneId: string; rootPath: string } | null = null;
+  for (const tab of tabs.value) {
+    if (tab.layout === null) continue;
+    for (const slot of leafSlots(tab.layout)) {
+      if (slot.instance.toolId !== "files") continue;
+      const context = slot.instance.context;
+      if (context.rootPath !== root && context.rootPath !== "") continue;
+      if (context.rootPath === root && context.previewPath === rel) {
+        // Case 1: the same file is already on screen. Reveal, never duplicate.
+        activeTabId.value = tab.id;
+        focusedId.value = slot.instance.id;
+        syncActiveDockSnapshot();
+        return tab.id;
+      }
+      // Case 2: this pane can be re-pointed at the file. The first candidate
+      // wins, so the leftmost pane of the drawer keeps the role.
+      if (reusable === null) {
+        reusable = {
+          tabId: tab.id,
+          paneId: slot.instance.id,
+          rootPath: context.rootPath,
+        };
+      }
+    }
+  }
+
+  if (reusable !== null) {
+    // A pane with no root yet (the drawer opened before a workspace settled)
+    // adopts this one first: `setContextPath` drops the preview, so the file is
+    // written onto the root that just landed.
+    if (reusable.rootPath !== root) {
+      setContextPath(reusable.tabId, reusable.paneId, root);
+    }
+    setFilePreviewPath(reusable.tabId, reusable.paneId, rel);
+    const updated = tabById(reusable.tabId);
+    if (updated !== undefined) {
+      activeTabId.value = updated.id;
+      focusedId.value = reusable.paneId;
+      syncActiveDockSnapshot();
+      return updated.id;
+    }
+  }
+
+  const tabId = openTool("files", workspace, enabled);
+  if (tabId === null) return null;
+  const tab = tabById(tabId);
+  const pane = tab === undefined ? undefined : tabPanes(tab)[0];
+  if (pane === undefined || pane.toolId !== "files") return tabId;
+  // `openTool` points a fresh Files pane at the ACTIVE workspace, which is the
+  // root the caller asked for in almost every case. When it is not (a pane that
+  // was already open on another folder), the folder is written first: a preview
+  // path only means something relative to the root it was resolved against.
+  if (pane.context.rootPath !== root) {
+    setContextPath(tabId, pane.id, root);
+  }
+  setFilePreviewPath(tabId, pane.id, rel);
+  return tabId;
+}
+
+/**
+ * S3: points one `Files` pane's preview at another file, or clears it. The only
+ * writer of `context.previewPath`, so a pane can be re-pointed but never
+ * half-re-pointed — the same rule `setContextPath` enforces for the folder.
+ *
+ * `null` closes the preview; `FilesTool` calls this on its own close button so a
+ * second click on the same artifact in the chat opens it again instead of finding
+ * an identical preview already recorded.
+ */
+export function setFilePreviewPath(
+  tabId: string,
+  instanceId: string,
+  relPath: string | null,
+): void {
+  const tab = tabById(tabId);
+  if (tab === undefined || tab.layout === null) return;
+  const layout = mapLeaves(tab.layout, (leaf) => {
+    if (leaf.instance.id !== instanceId) return leaf;
+    const instance = leaf.instance;
+    if (instance.toolId !== "files") return leaf;
+    return {
+      kind: "leaf",
+      instance: {
+        ...instance,
+        context: { ...instance.context, previewPath: relPath },
+      },
+    };
+  });
+  replaceTab(tab.id, { ...tab, layout });
+}
+
+/**
  * Splits one pane in two inside its tab. The new pane shows the same tool with the
  * same context, which is the useful starting point: a second Files pane on the same
  * folder, one "Browse" away from a different one; a second shell in the same
@@ -623,7 +743,13 @@ export function splitPane(
   const twin = {
     ...slot.instance,
     id: nextInstanceId(),
-    context: { ...slot.instance.context },
+    // A cloned Files pane starts on the same folder but with no preview: the file
+    // the first pane shows is already on screen there, and copying the preview
+    // would make the new pane look like a second copy of it (S3).
+    context:
+      slot.instance.toolId === "files"
+        ? { ...slot.instance.context, previewPath: null }
+        : { ...slot.instance.context },
   } as ToolInstance;
   const layout = splitAt(tab.layout, instanceId, direction, twin);
   if (layout === null) return;
@@ -681,11 +807,14 @@ export function setContextPath(
     if (leaf.instance.id !== instanceId) return leaf;
     const instance = leaf.instance;
     if (instance.toolId === "files") {
+      // A different folder is a different file tree: the preview of the previous
+      // root cannot survive it, so the context drops it (S3 of
+      // `chat-artifact-previews.md`).
       return {
         kind: "leaf",
         instance: {
           ...instance,
-          context: { ...instance.context, rootPath: trimmed },
+          context: { ...instance.context, rootPath: trimmed, previewPath: null },
         },
       };
     }

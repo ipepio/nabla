@@ -145,12 +145,14 @@ import {
   setNotificationPreferences,
   setQueueMessages,
   setShowReasoning,
+  setShowChatPreviews,
   setShowToolDetails,
   setToolEnabled,
   setWebSearchCredentials,
   setWebSearchEnabled,
   setWebSearchInstance,
   showReasoning,
+  showChatPreviews,
   showToolDetails,
   webSearchCredentials,
   webSearchEnabled,
@@ -608,6 +610,11 @@ function handleShowToolDetails(next: boolean) {
   void setShowToolDetails(next);
 }
 
+/** S2 of `chat-artifact-previews.md`: the "Show chat previews" switch. */
+function handleShowChatPreviews(next: boolean) {
+  void setShowChatPreviews(next);
+}
+
 /** S3: the "Queue messages" switch, same pattern as the reasoning one. */
 function handleQueueMessages(next: boolean) {
   void setQueueMessages(next);
@@ -972,6 +979,7 @@ async function handleSaveAll(): Promise<void> {
       language: locale.value,
       showReasoning: showReasoning.value,
       showToolDetails: showToolDetails.value,
+      showChatPreviews: showChatPreviews.value,
       queueMessages: queueMessages.value,
       acp: { ...acpPreferences.value },
       enabledTools: [...enabledTools.value],
@@ -1336,6 +1344,42 @@ watch(open, (isOpen) => {
                       :class="[
                         'size-3.5 rounded-full transition-transform',
                         showToolDetails
+                          ? 'translate-x-4.5 bg-primary'
+                          : 'translate-x-0.5 bg-muted-foreground',
+                      ]"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                <!-- S2 of `chat-artifact-previews.md`: inline previews of the
+                     local artifacts an answer mentions, same switch as above. -->
+                <div class="flex items-start justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                  <div class="min-w-0">
+                    <p class="text-xs font-medium text-foreground">
+                      {{ t("settings.general.showChatPreviews") }}
+                    </p>
+                    <p class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ t("settings.general.showChatPreviews.description") }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="showChatPreviews"
+                    :aria-label="t('settings.general.showChatPreviews')"
+                    :class="[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                      showChatPreviews
+                        ? 'border-primary/40 bg-primary/15'
+                        : 'border-border bg-accent',
+                    ]"
+                    @click="handleShowChatPreviews(!showChatPreviews)"
+                  >
+                    <span
+                      :class="[
+                        'size-3.5 rounded-full transition-transform',
+                        showChatPreviews
                           ? 'translate-x-4.5 bg-primary'
                           : 'translate-x-0.5 bg-muted-foreground',
                       ]"

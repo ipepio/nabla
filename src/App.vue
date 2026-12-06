@@ -4,16 +4,19 @@
 //
 // The drawer owns the workspace and settings data; this component owns only the
 // active selection, so ChatPanel receives one workspace instead of the list.
-import { defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { PanelRightCloseIcon, RotateCcwIcon } from "@lucide/vue";
 import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatPanel from "./components/ChatPanel.vue";
 import ResizableAside from "./components/ResizableAside.vue";
-import { computed, provide } from 'vue';
-import FilePreview from './components/tools/FilePreview.vue';
 import ToolTabs from "./components/tools/ToolTabs.vue";
-import { openDocumentInDrawer, openDrawer, openTool } from "./components/tools/dock";
+import {
+  openDocumentInDrawer,
+  openDrawer,
+  openFileInDrawer,
+  openTool,
+} from "./components/tools/dock";
 import { Button } from "./components/ui/button";
 import { SidebarInset, SidebarProvider } from "./components/ui/sidebar";
 import {
@@ -30,7 +33,7 @@ import {
 import type { SessionSummary, WorkspaceInfo } from "./contracts/types";
 import { setWebviewZoom } from "./contracts/window";
 import { t } from "./lib/i18n";
-import { enabledTools, isToolEnabled } from "./lib/preferences";
+import { enabledTools, isToolEnabled, showChatPreviews } from "./lib/preferences";
 import { selectSession } from "./lib/session-store";
 import {
   applyDocumentZoom,
@@ -75,33 +78,39 @@ const toolsOpen = ref(false);
 const workspaceRoot = computed(() => activeWorkspace.value?.path ?? '');
 provide('artifactRoot', workspaceRoot);
 
-let artifactsEnabled: ReturnType<typeof ref<boolean>>;
-try {
-  const stored = localStorage.getItem('artifacts-enabled');
-  artifactsEnabled = ref(stored === 'true');
-} catch {
-  artifactsEnabled = ref(false);
-}
-watch(artifactsEnabled, value => {
-  try { localStorage.setItem('artifacts-enabled', String(value)); } catch { /* storage unavailable */ }
-});
-
-provide('artifactsEnabled', artifactsEnabled);
-
-const selectedArtifact = ref<{ rootPath: string; relPath: string } | null>(null);
-
+/**
+ * S3 of `odd/tasks/chat-artifact-previews.md`: a click on an artifact in the chat
+ * opens it in the drawer's Files pane, and does nothing else.
+ *
+ * The drawer is shown (`toolsOpen`), but the tool strip is never hidden and no
+ * pane is stolen: `openFileInDrawer` reuses or creates a Files pane and points it
+ * at the file. The refusals are deliberate and cheap — the preference off, a root
+ * that is not the active workspace, and any path that is not a plain POSIX
+ * relative path (an absolute path, a `\`, or a `.`/`..`/empty segment) never reach
+ * the dock. Windows separators are rejected on purpose (S4): this is a security
+ * boundary, not a formatting one.
+ */
 function openArtifact(root: string, rel: string) {
-  if (!artifactsEnabled.value || !root || root !== workspaceRoot.value) return;
-  const segments = rel.split('/');
-  if (segments.some((s) => s.startsWith('/') || s.includes('..') || s.length === 0)) return;
-  selectedArtifact.value = { rootPath: root, relPath: rel };
-  toolsOpen.value = true;
+  if (!showChatPreviews.value) return;
+  if (root === "" || root !== workspaceRoot.value) return;
+  if (rel.includes("\\")) return;
+  const segments = rel.split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) return;
+  // A disabled tool has nowhere to open the file, so the drawer must not move at
+  // all: revealing an empty strip for a click that did nothing is worse than
+  // ignoring the click (S3).
+  if (!isToolEnabled("files")) return;
+  const tabId = openFileInDrawer(
+    root,
+    rel,
+    activeWorkspace.value,
+    enabledTools.value,
+  );
+  // Opening the drawer is the RESULT of the dock accepting the request, never a
+  // side effect of asking.
+  if (tabId !== null) toolsOpen.value = true;
 }
 provide('openArtifact', openArtifact);
-
-watch([workspaceRoot, artifactsEnabled], () => {
-  selectedArtifact.value = null;
-});
 
 /**
  * S1 of `odd/tasks/drawer-responsiveness-oauth.md`: opening the drawer is the
@@ -388,18 +397,7 @@ onBeforeUnmount(() => {
             </Tooltip>
           </div>
 
-          <label class="artifact-toggle">
-  <input type="checkbox" v-model="artifactsEnabled" aria-label="Enable file previews" />
-  Enable previews
-</label>
-<FilePreview
-  v-if="selectedArtifact"
-  :root-path="selectedArtifact.rootPath"
-  :rel-path="selectedArtifact.relPath"
-  :expanded="true"
-  @close="selectedArtifact = null"
-/>
-<ToolTabs :workspace="activeWorkspace" :visible="toolsOpen && !paletteOpen && !selectedArtifact" :style="selectedArtifact ? { display: 'none' } : undefined" />
+          <ToolTabs :workspace="activeWorkspace" :visible="toolsOpen && !paletteOpen" />
         </ResizableAside>
       </div>
     </SidebarInset>

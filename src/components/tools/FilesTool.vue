@@ -25,7 +25,7 @@
 // Layout: the tree fills the pane; selecting a file gives it 60% of the height
 // (`flex-[3]` against the tree's `flex-[2]`) and the X in the preview header
 // restores the tree to full height.
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   ArchiveIcon,
   ChevronRightIcon,
@@ -60,11 +60,24 @@ const props = defineProps<{
    */
   rootPath: string;
   workspace?: WorkspaceInfo | null;
+  /**
+   * S3 of `chat-artifact-previews.md`: the file the chat asked to preview, or
+   * `null`. The dock owns it, so this pane only reacts to it.
+   */
+  previewPath?: string | null;
 }>();
 
 const emit = defineEmits<{
   /** The path bar's Browse button: the dock opens the dialog and writes the root. */
   (e: "browse"): void;
+  /**
+   * The preview changed HERE — a file picked in the tree, or the preview closed
+   * (`null`). The dock is the single owner of `previewPath`, so this pane reports
+   * the intent instead of keeping a private copy: a second click on the same
+   * artifact in the chat has to see what this pane did (S3 of
+   * `chat-artifact-previews.md`).
+   */
+  (e: "previewChange", path: string | null): void;
 }>();
 
 /** The pane's root as `fs_list_dir` takes it: an empty relative path. */
@@ -91,6 +104,26 @@ const previewExpanded = ref(false);
 const treeRatio = ref(35);
 const splitContainer = ref<HTMLElement | null>(null);
 const draggingSplit = ref(false);
+
+// S3 of `chat-artifact-previews.md`: the artifact the chat asked for is shown
+// whole and selected. A remount carries the dock's `previewPath` back in
+// (`immediate`), so collapsing and reopening the drawer keeps the file the
+// human just clicked, and a different file simply replaces the selection.
+//
+// The early return is what keeps the two directions apart: a selection made in
+// the tree travels up to the dock and comes back down as this same value, and
+// re-applying it would expand a preview the human deliberately left collapsed
+// next to the tree.
+watch(
+  () => props.previewPath,
+  (next) => {
+    if (next && next.trim() !== "" && next !== selectedPath.value) {
+      selectedPath.value = next;
+      previewExpanded.value = true;
+    }
+  },
+  { immediate: true },
+);
 
 let disposed = false;
 
@@ -147,6 +180,7 @@ function handleSplitPointerDown(event: PointerEvent): void {
 function closePreview(): void {
   selectedPath.value = null;
   previewExpanded.value = false;
+  emit("previewChange", null);
 }
 
 function openInDocumentTool(entry: FsEntry): void {
@@ -267,6 +301,9 @@ function activate(entry: FsEntry): void {
     return;
   }
   selectedPath.value = entry.path;
+  // Up to the dock, which owns `previewPath`. The value comes straight back as a
+  // prop and the watch above ignores it — the split view the human chose stays.
+  emit("previewChange", entry.path);
 }
 
 onMounted(() => {

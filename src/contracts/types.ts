@@ -286,6 +286,13 @@ export interface AppSettings {
   browserSearchEngine?: string;
   /** Opt-in live bash/tool command & streaming output view in chat turns. */
   showToolDetails?: boolean;
+  /**
+   * S2 of `odd/tasks/chat-artifact-previews.md`: the "Show chat previews"
+   * toggle. On, an assistant answer that mentions a local image, PDF or Mermaid
+   * diagram renders the preview inline. Rust defaults the field to `true`, so a
+   * settings file written before this preference existed keeps showing them.
+   */
+  showChatPreviews?: boolean;
   /** Behavior controls for external ACP CLI sessions. */
   acp?: AcpPreferences;
 }

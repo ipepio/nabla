@@ -12,17 +12,15 @@
 // mid-stream is therefore painted exactly as it will be once the turn is
 // committed.
 import { computed, Fragment, h, type FunctionalComponent, type VNodeChild } from "vue";
-import { inject, ref, type Ref } from "vue";
 import CodeBlock from "@/components/chat/CodeBlock.vue";
 import MermaidPreview from "@/components/chat/MermaidPreview.vue";
 import { canPreviewMermaid } from "./mermaid-policy";
 import { createSegmentCache, type InlinePart } from "@/components/chat/code-segments";
+import { showChatPreviews } from "@/lib/preferences";
 
 const props = withDefaults(defineProps<{ text: string; chatMermaid?: boolean }>(), {
   chatMermaid: false,
 });
-
-const artifactsEnabled = inject<Ref<boolean>>("artifactsEnabled", ref(false));
 
 /** One cache per bubble: the text it is asked about only ever belongs to itself. */
 const segmentsCache = createSegmentCache();
@@ -97,7 +95,7 @@ function headingClass(level: number): string {
   <div class="flex flex-col gap-2">
     <template v-for="(segment, index) in segments" :key="index">
       <MermaidPreview
-        v-if="segment.type === 'code' && chatMermaid && canPreviewMermaid(segment.language, segment.source, segment.closed, artifactsEnabled)"
+        v-if="segment.type === 'code' && chatMermaid && canPreviewMermaid(segment.language, segment.source, segment.closed, showChatPreviews)"
         :source="segment.source"
       />
       <CodeBlock

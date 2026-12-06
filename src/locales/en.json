@@ -31,6 +31,8 @@
   "settings.general.showReasoning.description": "Show the reasoning the agent produces above each answer. When off, it is never rendered.",
   "settings.general.showToolDetails": "Show live command and tool output",
   "settings.general.showToolDetails.description": "Show the command being run and streaming output under bash and tool chips (works for both Nabla and ACP agents).",
+  "settings.general.showChatPreviews": "Show chat previews",
+  "settings.general.showChatPreviews.description": "Preview the local images, PDFs and Mermaid diagrams an answer mentions, and open any of them in the Files tab of the drawer.",
   "settings.general.queueMessages": "Queue messages",
   "settings.general.queueMessages.description": "While the agent is working, sending keeps the prompt in a queue for this session and it is sent when the current turn ends.",
   "settings.general.configurationFile.open": "Open configuration file",

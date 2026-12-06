@@ -194,6 +194,13 @@ pub struct Settings {
     /// execution stays compact chips until explicitly enabled in Settings.
     #[serde(default)]
     pub show_tool_details: bool,
+    /// S2 of `chat-artifact-previews.md`: the "Show chat previews" toggle. On,
+    /// an assistant answer that mentions a local image, PDF or Mermaid diagram
+    /// renders the preview inline. An absent field (a file written before this
+    /// preference existed) means `true`, like `show_reasoning` and a fresh
+    /// install.
+    #[serde(default = "default_true")]
+    pub show_chat_previews: bool,
     /// Behavior controls for external ACP CLI sessions.
     #[serde(default)]
     pub acp: AcpPreferences,
@@ -295,6 +302,7 @@ impl Default for Settings {
             voice: VoicePreferences::default(),
             browser_search_engine: default_browser_search_engine(),
             show_tool_details: false,
+            show_chat_previews: default_true(),
             acp: AcpPreferences::default(),
         }
     }
@@ -1409,6 +1417,57 @@ mod tests {
         assert!(!loaded_legacy.show_tool_details);
         assert!(loaded_legacy.acp.orchestrate_via_nabla);
         assert!(loaded_legacy.acp.inject_mcp_tools);
+    }
+
+    // S2 of `chat-artifact-previews.md`: the previews ship on, like the other
+    // chat toggles — an upgrade must not silently hide what a session produced.
+    #[test]
+    fn show_chat_previews_defaults_to_true() {
+        let def = Settings::default();
+        assert!(
+            def.show_chat_previews,
+            "S2: inline previews are on by default"
+        );
+
+        // camelCase on the wire, so `preferences.ts` mirrors this key.
+        let json = serde_json::to_value(&def).expect("serialize");
+        assert_eq!(json["showChatPreviews"], serde_json::json!(true));
+    }
+
+    // S2: `false` is a real choice, so it survives save then load — the toggle
+    // would otherwise flip back on every relaunch.
+    #[test]
+    fn show_chat_previews_round_trips_as_false() {
+        let cfg = TempCfg::new("chat_previews_roundtrip");
+        let s = Settings {
+            show_chat_previews: false,
+            ..Settings::default()
+        };
+        save(&cfg.0, &s).expect("save");
+
+        let loaded = load(&cfg.0).expect("load");
+        assert!(!loaded.show_chat_previews, "previews stay hidden");
+
+        let json = serde_json::to_value(&loaded).expect("serialize");
+        assert_eq!(json["showChatPreviews"], serde_json::json!(false));
+    }
+
+    // Settings header rule + S2: a file written before this preference existed
+    // loads it on, and keeps every other key it holds.
+    #[test]
+    fn settings_file_without_show_chat_previews_reads_true() {
+        let cfg = TempCfg::new("pre_show_chat_previews");
+        std::fs::write(
+            &cfg.0,
+            r#"{"theme":"light","piBinary":"pi","showReasoning":false}"#,
+        )
+        .expect("write fixture");
+        let s = load(&cfg.0).expect("an older settings file must load");
+        assert!(
+            s.show_chat_previews,
+            "an absent preference means previews on"
+        );
+        assert!(!s.show_reasoning, "the present preference is preserved");
     }
 
     #[test]
