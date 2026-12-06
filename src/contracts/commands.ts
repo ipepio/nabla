@@ -20,6 +20,7 @@ import type {
   FileAttachment,
   FsEntry,
   FsPreview,
+  FsResolvedEntry,
   GitEntry,
   HostHardwareInfo,
   ImageAttachment,
@@ -1222,6 +1223,29 @@ export function fsCopyImageToClipboard(
   relPath: string,
 ): Promise<void> {
   return invoke<void>("fs_copy_image_to_clipboard", { workspace, relPath });
+}
+
+/**
+ * Writes UTF-8 text back to an existing workspace-contained file (inline Files
+ * editor) and returns its updated byte size.
+ */
+export function fsWriteFile(
+  workspace: string,
+  relPath: string,
+  content: string,
+): Promise<number> {
+  return invoke<number>("fs_write_file", { workspace, relPath, content });
+}
+
+/**
+ * Resolves a candidate relative or workspace-contained absolute path and
+ * answers its normalized workspace-relative path and entry kind.
+ */
+export function fsResolveEntry(
+  workspace: string,
+  candidate: string,
+): Promise<FsResolvedEntry> {
+  return invoke<FsResolvedEntry>("fs_resolve_entry", { workspace, candidate });
 }
 
 /**

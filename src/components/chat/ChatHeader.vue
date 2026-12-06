@@ -38,6 +38,10 @@ defineProps<{
   contextHigh?: boolean;
   /** Active provider id for the current session (e.g. `anthropic`, `openai`, `acp:claude`). */
   activeProvider?: string | null;
+  /** Human-readable model label for the active session, shown left of Search. */
+  modelLabel?: string | null;
+  /** Full `provider · id` string for the model chip tooltip. */
+  modelPair?: string | null;
   /** Brief feedback state after copying the conversation as Markdown. */
   exported?: boolean;
   /** Right tools drawer visibility, so the control reflects the real state. */
@@ -76,6 +80,21 @@ const emit = defineEmits<{
         {{ sessionTitle || title }}
       </h1>
     </div>
+
+    <Tooltip v-if="modelLabel">
+      <TooltipTrigger as-child>
+        <span
+          class="hidden max-w-44 shrink-0 truncate rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-muted-foreground sm:inline-flex"
+          :aria-label="t('sidebar.currentModel')"
+          :title="modelPair || modelLabel"
+        >
+          {{ modelLabel }}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">
+        {{ t("sidebar.currentModel") }}: {{ modelPair || modelLabel }}
+      </TooltipContent>
+    </Tooltip>
 
     <button
       type="button"

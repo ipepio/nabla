@@ -847,6 +847,15 @@ export interface FsPreview {
   truncated: boolean;
 }
 
+/**
+ * Answer of `fs_resolve_entry`: normalized workspace-relative path and kind.
+ * Mirrors `FsResolvedEntry` in `src-tauri/src/workspace.rs`.
+ */
+export interface FsResolvedEntry {
+  relPath: string;
+  kind: FsEntryKind;
+}
+
 // ── workspace changes (F1 of `odd/tasks/tool-drawer-and-mcp.md`) ────────────
 
 /**

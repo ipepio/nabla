@@ -24,6 +24,9 @@ use crate::pdf_input;
 /// preview their leading slice with `truncated: true`.
 pub const TEXT_PREVIEW_LIMIT: u64 = 512 * 1024;
 
+/// Maximum UTF-8 byte length accepted by inline text editing (`fs_write_file`).
+pub const TEXT_WRITE_LIMIT: usize = 2 * 1024 * 1024;
+
 /// Largest image the frontend is handed for rendering (16 MiB).
 pub const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -86,6 +89,14 @@ pub struct FsPreview {
     pub content: Option<String>,
     /// `true` when `content` is a leading slice or capped summary of a larger file.
     pub truncated: bool,
+}
+
+/// Answer of `fs_resolve_entry`: canonical workspace-relative path and kind.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsResolvedEntry {
+    pub rel_path: String,
+    pub kind: EntryKind,
 }
 
 /// One file as `git status` reports it.
@@ -824,6 +835,135 @@ function run(argv) {
 fn copy_file_to_system_clipboard(file: &Path) -> Result<(), String> {
     let _ = file;
     Err("native image clipboard is only supported on macOS".to_string())
+}
+
+/// Writes UTF-8 text to an existing file confined to the workspace root,
+/// atomically (temp file in the same directory + rename) while preserving
+/// existing permissions when available. Returns the written byte length.
+pub fn write_text_file(workspace: &str, rel_path: &str, content: &str) -> Result<u64, String> {
+    let name = label(rel_path);
+    if content.len() > TEXT_WRITE_LIMIT {
+        return Err(format!(
+            "{name} exceeds the {} MiB inline edit limit",
+            TEXT_WRITE_LIMIT / (1024 * 1024)
+        ));
+    }
+    let file = resolve(workspace, rel_path)?;
+    if file.is_dir() {
+        return Err(format!("cannot edit a directory: {name}"));
+    }
+    let parent = file
+        .parent()
+        .ok_or_else(|| format!("cannot determine parent directory for {name}"))?;
+    let existing_perms = std::fs::metadata(&file).ok().map(|m| m.permissions());
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".nabla-edit-{}-{stamp}.tmp", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    std::fs::write(&tmp_path, content.as_bytes())
+        .map_err(|err| format!("cannot write {name}: {err}"))?;
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp_path, perms);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &file) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("cannot save {name}: {err}"));
+    }
+    Ok(content.len() as u64)
+}
+
+/// Bounded breadth-first lookup for a bare filename (no `/`) inside `root`,
+/// skipping heavy/internal directories so Ctrl+clicking `brand.ts` or `index.css`
+/// finds the file even when it lives in a subdirectory.
+fn find_by_basename(root: &Path, target_name: &str) -> Option<PathBuf> {
+    const MAX_VISITED: usize = 3000;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root.to_path_buf());
+    let mut visited = 0usize;
+
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_VISITED {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let path = entry.path();
+            if name_str == target_name {
+                if let Ok(canon) = path.canonicalize()
+                    && canon.starts_with(root)
+                {
+                    return Some(canon);
+                }
+            }
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && !matches!(
+                    name_str.as_ref(),
+                    ".git" | "node_modules" | "target" | "dist" | ".next" | ".nuxt"
+                )
+            {
+                subdirs.push(path);
+            }
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            queue.push_back(sub);
+        }
+    }
+    None
+}
+
+/// Resolves a candidate path (workspace-relative, absolute inside the
+/// workspace, or a bare filename located inside the workspace) and returns its
+/// normalized workspace-relative path and kind.
+pub fn resolve_entry(workspace: &str, candidate: &str) -> Result<FsResolvedEntry, String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return Err("path is empty".to_string());
+    }
+    let root = root_of(workspace)?;
+    let resolved = if Path::new(trimmed).is_absolute() {
+        let canon = PathBuf::from(trimmed)
+            .canonicalize()
+            .map_err(|err| format!("cannot read {trimmed}: {err}"))?;
+        inside(&root, &canon, trimmed)?;
+        canon
+    } else {
+        match resolve(workspace, trimmed) {
+            Ok(found) => found,
+            Err(err) => {
+                if !trimmed.contains('/') && !trimmed.contains('\\') {
+                    find_by_basename(&root, trimmed).ok_or(err)?
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+    let relative = resolved
+        .strip_prefix(&root)
+        .map_err(|_| format!("path resolves outside the workspace root: {trimmed}"))?;
+    let rel_path = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let kind = if resolved.is_dir() {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    Ok(FsResolvedEntry { rel_path, kind })
 }
 
 // ── git ─────────────────────────────────────────────────────────────────────
@@ -1722,6 +1862,60 @@ mod tests {
 
         let err = git_diff(&tree.ws_str(), "../secret.txt").expect_err("traversal");
         assert!(err.contains(".."), "{err}");
+    }
+
+    #[test]
+    fn write_text_file_updates_existing_file_atomically() {
+        let tree = TempTree::new("write_text_ok");
+        tree.file("notes/todo.txt", b"old line\n");
+
+        let size = write_text_file(&tree.ws_str(), "notes/todo.txt", "new line\n")
+            .expect("write text file");
+
+        assert_eq!(size, 9);
+        let body = std::fs::read_to_string(tree.ws().join("notes/todo.txt")).expect("read");
+        assert_eq!(body, "new line\n");
+    }
+
+    #[test]
+    fn write_text_file_rejects_traversal_and_directories() {
+        let tree = TempTree::new("write_text_guards");
+        tree.file("sub/file.txt", b"ok");
+        tree.outside("secret.txt", b"secret");
+
+        let err = write_text_file(&tree.ws_str(), "../secret.txt", "hacked")
+            .expect_err("traversal must fail");
+        assert!(err.contains(".."), "{err}");
+
+        let dir_err = write_text_file(&tree.ws_str(), "sub", "nope")
+            .expect_err("directory write must fail");
+        assert!(dir_err.contains("directory"), "{dir_err}");
+    }
+
+    #[test]
+    fn resolve_entry_handles_relative_and_contained_absolute_paths() {
+        let tree = TempTree::new("resolve_entry");
+        let file_path = tree.file("src/App.vue", b"<template />");
+        let outside_abs = tree.outside("outside.txt", b"nope");
+
+        let rel = resolve_entry(&tree.ws_str(), "./src/App.vue").expect("relative");
+        assert_eq!(rel.rel_path, "src/App.vue");
+        assert_eq!(rel.kind, EntryKind::File);
+
+        let dir = resolve_entry(&tree.ws_str(), "src").expect("dir");
+        assert_eq!(dir.rel_path, "src");
+        assert_eq!(dir.kind, EntryKind::Dir);
+
+        let abs = resolve_entry(&tree.ws_str(), file_path.to_str().unwrap()).expect("absolute");
+        assert_eq!(abs.rel_path, "src/App.vue");
+        assert_eq!(abs.kind, EntryKind::File);
+
+        let bare = resolve_entry(&tree.ws_str(), "App.vue").expect("bare filename fallback");
+        assert_eq!(bare.rel_path, "src/App.vue");
+        assert_eq!(bare.kind, EntryKind::File);
+
+        resolve_entry(&tree.ws_str(), outside_abs.to_str().unwrap())
+            .expect_err("outside absolute path must fail");
     }
 
     // ── git helpers of the tests ─────────────────────────────────────────────

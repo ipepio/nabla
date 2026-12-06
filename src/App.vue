@@ -12,6 +12,7 @@ import ChatPanel from "./components/ChatPanel.vue";
 import ResizableAside from "./components/ResizableAside.vue";
 import ToolTabs from "./components/tools/ToolTabs.vue";
 import {
+  openDirectoryInDrawer,
   openDocumentInDrawer,
   openDrawer,
   openFileInDrawer,
@@ -26,6 +27,7 @@ import {
 } from "./components/ui/tooltip";
 import {
   docCreateTemp,
+  fsResolveEntry,
   subscribeDocOpen,
   subscribeDrawerOpenTool,
   subscribeEmbedNeedView,
@@ -33,6 +35,7 @@ import {
 import type { SessionSummary, WorkspaceInfo } from "./contracts/types";
 import { setWebviewZoom } from "./contracts/window";
 import { t } from "./lib/i18n";
+import { pendingOpenFileRequest } from "./lib/open-file-request";
 import { enabledTools, isToolEnabled, showChatPreviews } from "./lib/preferences";
 import { selectSession } from "./lib/session-store";
 import {
@@ -177,6 +180,42 @@ async function openDocumentPane(path: string): Promise<void> {
   await nextTick();
   openDocumentInDrawer(path, activeWorkspace.value, enabledTools.value);
 }
+
+/** Opens a clicked file/folder path in the right Files drawer (opening the drawer if closed). */
+async function openPathInFilesDrawer(
+  candidate: string,
+  rootOverride?: string | null,
+): Promise<void> {
+  if (!isToolEnabled("files")) return;
+  const rootPath = rootOverride || activeWorkspace.value?.path || "";
+  if (rootPath === "") return;
+  try {
+    const resolved = await fsResolveEntry(rootPath, candidate);
+    const tabId =
+      resolved.kind === "dir"
+        ? openDirectoryInDrawer(
+            rootPath,
+            resolved.relPath,
+            activeWorkspace.value,
+            enabledTools.value,
+          )
+        : openFileInDrawer(
+            rootPath,
+            resolved.relPath,
+            activeWorkspace.value,
+            enabledTools.value,
+          );
+    if (tabId !== null) toolsOpen.value = true;
+  } catch {
+    // Non-existent or out-of-workspace path: stay quiet instead of opening a blank drawer.
+  }
+}
+
+watch(pendingOpenFileRequest, (req) => {
+  if (req === null) return;
+  pendingOpenFileRequest.value = null;
+  void openPathInFilesDrawer(req.path, req.rootPath);
+});
 
 /** Auto-opens/focuses any enabled tool tab in the right drawer on agent request. */
 async function openDrawerTool(tool: string, path?: string | null): Promise<void> {

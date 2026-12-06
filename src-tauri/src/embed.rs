@@ -225,7 +225,9 @@ pub enum EmbedError {
     InvalidUrl(String),
     /// The window or the webview could not be built.
     Create(String),
-    /// Position or size was refused by the platform.
+    /// Position or size was refused by the platform. On Linux, placement goes
+    /// through the GTK overlay rather than `Webview::set_bounds`.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Bounds(String),
     /// The platform refused to show or hide the view.
     Visibility(String),

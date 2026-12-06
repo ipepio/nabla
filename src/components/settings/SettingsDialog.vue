@@ -1083,9 +1083,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'general' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'general'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'general'"
@@ -1101,9 +1101,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'providers' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'providers'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'providers'"
@@ -1119,9 +1119,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'acp' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'acp'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'acp'"
@@ -1137,9 +1137,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'mcp' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'mcp'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'mcp'"
@@ -1155,9 +1155,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'subagents' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'subagents'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'subagents'"
@@ -1173,9 +1173,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'memory' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'memory'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'memory'"
@@ -1191,9 +1191,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'skills' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'skills'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'skills'"
@@ -1209,9 +1209,9 @@ watch(open, (isOpen) => {
             type="button"
             :aria-current="section === 'voice' ? 'page' : undefined"
             :class="[
-              'flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+              'relative flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left text-xs outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
               section === 'voice'
-                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground'
+                ? 'border-border bg-sidebar-accent font-semibold text-sidebar-accent-foreground before:absolute before:inset-y-2 before:-left-1.5 before:w-0.5 before:rounded-full before:bg-primary'
                 : 'border-transparent text-muted-foreground hover:bg-secondary hover:text-foreground',
             ]"
             @click="section = 'voice'"

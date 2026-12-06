@@ -346,7 +346,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <SidebarMenuSub class="mx-0 gap-0.5 border-l-0 px-1.5 pt-0.5 pb-1.5">
+  <SidebarMenuSub class="mx-0 translate-x-0 gap-0.5 border-l-0 px-1.5 pt-0.5 pb-1.5">
     <SidebarMenuSubItem
       v-for="session in sessions"
       :key="session.id"
@@ -357,7 +357,7 @@ onUnmounted(() => {
         type="button"
         size="sm"
         :is-active="String(session.id) === activeSessionId"
-        class="relative h-auto w-full items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-2 pr-7 text-left text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground data-[active=true]:border-border data-[active=true]:bg-sidebar-accent data-[active=true]:text-foreground data-[active=true]:before:absolute data-[active=true]:before:inset-y-2 data-[active=true]:before:-left-1 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-primary"
+        class="relative h-auto w-full translate-x-0 items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-2 pr-7 text-left text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground data-[active=true]:border-border data-[active=true]:bg-sidebar-accent data-[active=true]:text-foreground data-[active=true]:before:absolute data-[active=true]:before:inset-y-2 data-[active=true]:before:-left-1 data-[active=true]:before:w-0.5 data-[active=true]:before:rounded-full data-[active=true]:before:bg-primary"
         @click="emit('select', session)"
         @contextmenu="openSessionContextMenu($event, session)"
       >

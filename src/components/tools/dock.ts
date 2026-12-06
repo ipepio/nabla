@@ -599,6 +599,20 @@ export function openDocumentInDrawer(
 }
 
 /**
+ * One-shot target handed to a `FilesTool` pane when a chat link or artifact
+ * asks to expand ancestor directories and reveal a specific file or directory.
+ */
+export interface FilesOpenTarget {
+  rootPath: string;
+  relPath: string;
+  kind: "file" | "dir";
+  seq: number;
+}
+
+let filesTargetSeq = 0;
+export const filesOpenTarget = ref<FilesOpenTarget | null>(null);
+
+/**
  * S3 of `chat-artifact-previews.md`: opens (or reveals) the Files pane that shows
  * one artifact of `rootPath`.
  *
@@ -627,6 +641,14 @@ export function openFileInDrawer(
   const root = rootPath.trim();
   const rel = relPath.trim();
   if (root === "" || rel === "") return null;
+
+  filesTargetSeq += 1;
+  filesOpenTarget.value = {
+    rootPath: root,
+    relPath: rel,
+    kind: "file",
+    seq: filesTargetSeq,
+  };
 
   let reusable: { tabId: string; paneId: string; rootPath: string } | null = null;
   for (const tab of tabs.value) {
@@ -684,6 +706,55 @@ export function openFileInDrawer(
     setContextPath(tabId, pane.id, root);
   }
   setFilePreviewPath(tabId, pane.id, rel);
+  return tabId;
+}
+
+/**
+ * Opens or focuses a Files pane for `rootPath` and expands `relPath` in the
+ * Explorer tree (used when Cmd/Ctrl+clicking a directory path in chat).
+ */
+export function openDirectoryInDrawer(
+  rootPath: string,
+  relPath: string,
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+): string | null {
+  applyDock(workspace, enabled);
+  if (!enabled.includes("files")) return null;
+  const root = rootPath.trim();
+  const rel = relPath.trim();
+  if (root === "") return null;
+
+  filesTargetSeq += 1;
+  filesOpenTarget.value = {
+    rootPath: root,
+    relPath: rel,
+    kind: "dir",
+    seq: filesTargetSeq,
+  };
+
+  for (const tab of tabs.value) {
+    if (tab.layout === null) continue;
+    for (const slot of leafSlots(tab.layout)) {
+      if (
+        slot.instance.toolId === "files" &&
+        slot.instance.context.rootPath === root
+      ) {
+        activeTabId.value = tab.id;
+        focusedId.value = slot.instance.id;
+        syncActiveDockSnapshot();
+        return tab.id;
+      }
+    }
+  }
+
+  const tabId = openTool("files", workspace, enabled);
+  if (tabId === null) return null;
+  const tab = tabById(tabId);
+  const pane = tab === undefined ? undefined : tabPanes(tab)[0];
+  if (pane !== undefined && pane.toolId === "files" && pane.context.rootPath !== root) {
+    setContextPath(tabId, pane.id, root);
+  }
   return tabId;
 }
 

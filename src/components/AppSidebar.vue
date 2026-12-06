@@ -89,7 +89,6 @@ import {
   syncWorkspaceSubagents,
 } from "@/lib/subagent-store";
 import { forgetWorkspaceDock } from "@/components/tools/dock";
-import { sessionModelStore } from "@/lib/session-model";
 import {
   addWorkspace,
   checkForUpdate,
@@ -134,33 +133,6 @@ const pinPendingId = ref<number | null>(null);
 const reorderingPinned = ref(false);
 // The pinned row currently being dragged, for the row's visual state.
 const draggingWorkspaceId = ref<number | null>(null);
-
-/**
- * The model of the session on screen, read from the same per-session store the
- * composer selector uses. `null` when there is no session or its pair is still
- * loading/unknown — the chip then hides instead of guessing settings, a previous
- * session or the first catalogue row.
- */
-const activeModelInfo = computed(() => {
-  const session = activeSession.value;
-  if (session === null) return null;
-  return sessionModelStore.entry({
-    workspaceId: session.workspaceId,
-    sessionId: session.sessionId,
-  })?.info ?? null;
-});
-/** The human-readable model name for the chip; `""` hides the chip. */
-const activeModelLabel = computed(() => {
-  const info = activeModelInfo.value;
-  if (info === null) return "";
-  return (info.name ?? "").trim() || info.id;
-});
-/** The full provider · id pair, for the chip's tooltip. */
-const activeModelPair = computed(() => {
-  const info = activeModelInfo.value;
-  if (info === null) return "";
-  return `${info.provider} · ${info.id}`;
-});
 const adding = ref(false);
 /** A `start_session` call is in flight, so the button cannot spawn two pis. */
 const creating = ref(false);
@@ -318,15 +290,39 @@ async function handleSelectWorkspace(workspace: WorkspaceInfo) {
 }
 
 /**
- * S5: a row click selects the workspace (the existing path) and toggles its
- * session list. Clicking the already-selected row only toggles: re-touching it
- * would rewrite recency for an action that changed nothing.
+ * S5: a row click selects the workspace and opens its most recent session when
+ * it has one (preferring a live session if any, else the newest by `updatedAt`);
+ * when the workspace has no sessions yet, no session is selected so the chat
+ * lands on the New Session screen.
  */
+async function openMostRecentSessionIfAny(workspace: WorkspaceInfo) {
+  const cached = sessionsFor(workspace.id);
+  const fetched = await loadSessions(workspace.id);
+  // Guard against switching to another workspace while `listSessions` was in flight.
+  if (props.activeWorkspaceId !== workspace.id) return;
+  const list = fetched !== null ? sessionsFor(workspace.id) : cached;
+  if (list.length === 0) return;
+  const target =
+    list.find((session) => liveIds.value.includes(String(session.id))) ??
+    list[0];
+  if (activeSession.value?.sessionId === String(target.id)) return;
+  await selectSession(target);
+}
+
 async function handleActivateWorkspace(workspace: WorkspaceInfo) {
   if (consumeSuppressedActivation()) return;
-  toggleExpanded(workspace.id);
-  if (workspace.id !== props.activeWorkspaceId) {
+  const switching = workspace.id !== props.activeWorkspaceId;
+  if (switching) {
+    if (!isExpanded(workspace.id)) {
+      expandedIds.value = [...expandedIds.value, workspace.id];
+    }
     await handleSelectWorkspace(workspace);
+    await openMostRecentSessionIfAny(workspace);
+    return;
+  }
+  toggleExpanded(workspace.id);
+  if (isExpanded(workspace.id) && activeSession.value?.workspaceId !== workspace.id) {
+    await openMostRecentSessionIfAny(workspace);
   }
 }
 
@@ -423,17 +419,17 @@ function sameSessionList(current: SessionSummary[], next: SessionSummary[]): boo
  * workspace, so the older, slower answer (the one carrying the pre-send order)
  * is discarded instead of overwriting it.
  */
-async function loadSessions(workspaceId: number) {
+async function loadSessions(workspaceId: number): Promise<SessionSummary[] | null> {
   const sequence = (sessionRequestSequence.get(workspaceId) ?? 0) + 1;
   sessionRequestSequence.set(workspaceId, sequence);
   markSessionRequestStarted(workspaceId);
   try {
     const list = await listSessions(workspaceId);
     // Late answer of a superseded request: the newer one already decided.
-    if (!isLatestSessionRequest(workspaceId, sequence)) return;
+    if (!isLatestSessionRequest(workspaceId, sequence)) return null;
     // The cache of a collapsed (or removed) workspace was already dropped; a
     // leftover response must not refill it.
-    if (!isExpanded(workspaceId)) return;
+    if (!isExpanded(workspaceId)) return null;
     // The cache is only replaced once the answer is known, and only when it
     // differs: the list never empties while a fetch is in flight, and a poll
     // that returns the same index leaves the state (and the rendered rows) as
@@ -454,13 +450,15 @@ async function loadSessions(workspaceId: number) {
       delete settledErrors[workspaceId];
       sessionsErrors.value = settledErrors;
     }
+    return list;
   } catch (cause) {
-    if (!isLatestSessionRequest(workspaceId, sequence)) return;
-    if (!isExpanded(workspaceId)) return;
+    if (!isLatestSessionRequest(workspaceId, sequence)) return null;
+    if (!isExpanded(workspaceId)) return null;
     sessionsErrors.value = {
       ...sessionsErrors.value,
       [workspaceId]: commandErrorMessage(cause),
     };
+    return null;
   } finally {
     // Only the last settled request turns the indicator off.
     markSessionRequestSettled(workspaceId);
@@ -473,7 +471,10 @@ async function loadSessions(workspaceId: number) {
  * cache: a session may have started while the row was closed.
  */
 function syncSessions(ids: number[]) {
-  for (const id of ids) void loadSessions(id);
+  for (const id of ids) {
+    if (sessionsLoadingFor(id)) continue;
+    void loadSessions(id);
+  }
   // Collapsed rows drop their cache so a later expand cannot show a stale list.
   const keep = new Set(ids);
   sessionsByWorkspace.value = Object.fromEntries(
@@ -1109,7 +1110,7 @@ onUnmounted(() => {
 
 <template>
   <Sidebar collapsible="icon">
-    <SidebarHeader class="gap-3 px-3 py-3">
+    <SidebarHeader class="gap-3 overflow-x-hidden px-3 py-3">
       <div class="flex items-center gap-2">
         <!-- Expanded header, one row: [mark] [wordmark] [collapse control].
              The drawer is still the only place with a collapse control (S8). -->
@@ -1185,17 +1186,17 @@ onUnmounted(() => {
            chat follows it; collapsed, the label gives way to the icon. -->
       <Button
         variant="secondary"
-        class="h-9 w-full justify-start gap-2.5 rounded-lg border border-border bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:border-primary/40 hover:bg-accent group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:self-center group-data-[collapsible=icon]:p-0"
+        class="h-9 w-full min-w-0 justify-start gap-2 rounded-lg border border-border bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:border-primary/40 hover:bg-accent group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:self-center group-data-[collapsible=icon]:p-0"
         :disabled="activeWorkspaceId === null || creating"
         :aria-label="t('sidebar.newSession')"
         @click="handleNewSession"
       >
         <CirclePlusIcon class="size-4 shrink-0 text-primary" aria-hidden="true" />
-        <span class="group-data-[collapsible=icon]:hidden">
+        <span class="min-w-0 truncate group-data-[collapsible=icon]:hidden">
           {{ t("sidebar.newSession") }}
         </span>
         <kbd
-          class="ms-auto rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
+          class="ms-auto shrink-0 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
         >
           {{ newSessionShortcut }}
         </kbd>
@@ -1206,29 +1207,12 @@ onUnmounted(() => {
     <SidebarContent class="px-2 py-2">
       <!-- S3: section title on the left, the three actions on the right. -->
       <div
-        class="flex items-center justify-between gap-1 px-1.5 pt-2 pb-1.5 group-data-[collapsible=icon]:hidden"
+        class="flex min-w-0 items-center justify-between gap-1 px-1.5 pt-2 pb-1.5 group-data-[collapsible=icon]:hidden"
       >
-        <span class="text-[10px] font-bold tracking-widest text-muted-foreground uppercase">
+        <span class="min-w-0 truncate text-[10px] font-bold tracking-widest text-muted-foreground uppercase">
           {{ t("sidebar.workspaces") }}
         </span>
-        <div class="flex items-center gap-0.5">
-          <!-- Current model of the session being viewed, beside the search
-               control so it stays visible while the drawer is expanded. Hides
-               with no session or while the pair is unknown. -->
-          <Tooltip v-if="activeModelLabel !== ''">
-            <TooltipTrigger as-child>
-              <span
-                class="max-w-28 truncate rounded border border-border bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                :aria-label="t('sidebar.currentModel')"
-                :title="activeModelPair"
-              >
-                {{ activeModelLabel }}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>
-              {{ t("sidebar.currentModel") }}: {{ activeModelPair }}
-            </TooltipContent>
-          </Tooltip>
+        <div class="flex shrink-0 items-center gap-0.5">
           <!-- Search: toggles the field below instead of it always taking room. -->
           <Button
             variant="ghost"
@@ -1355,11 +1339,11 @@ onUnmounted(() => {
       </Alert>
     </SidebarContent>
 
-    <SidebarFooter class="px-2.5 py-2.5">
+    <SidebarFooter class="overflow-x-hidden px-2.5 py-2.5">
       <!-- S1 of `settings-dialog.md`: the gear opens the two-pane settings
            dialog; the icon-only update button sits on the right (hidden when
            collapsed, where a dot on the Settings icon signals an available update). -->
-      <div class="flex items-center gap-1">
+      <div class="flex min-w-0 items-center gap-1">
         <Button
           variant="ghost"
           class="h-8 min-w-0 flex-1 justify-start gap-2 rounded-lg text-xs text-muted-foreground hover:bg-secondary hover:text-foreground"
@@ -1374,7 +1358,7 @@ onUnmounted(() => {
               aria-hidden="true"
             />
           </span>
-          <span class="group-data-[collapsible=icon]:hidden">
+          <span class="min-w-0 truncate group-data-[collapsible=icon]:hidden">
             {{ t("sidebar.settings") }}
           </span>
         </Button>

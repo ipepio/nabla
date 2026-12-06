@@ -4250,6 +4250,21 @@ pub fn fs_copy_image_to_clipboard(workspace: String, rel_path: String) -> Result
     crate::workspace::copy_image_to_clipboard(&workspace, &rel_path)
 }
 
+/// Writes UTF-8 text to an existing workspace-contained file (inline editor in Files).
+#[tauri::command]
+pub fn fs_write_file(workspace: String, rel_path: String, content: String) -> Result<u64, String> {
+    crate::workspace::write_text_file(&workspace, &rel_path, &content)
+}
+
+/// Resolves a candidate file or folder path against a workspace root.
+#[tauri::command]
+pub fn fs_resolve_entry(
+    workspace: String,
+    candidate: String,
+) -> Result<crate::workspace::FsResolvedEntry, String> {
+    crate::workspace::resolve_entry(&workspace, &candidate)
+}
+
 /// F1: the Changes tab's list, from `git status --porcelain=v1 -z`. A folder
 /// that is not a repository answers an empty list.
 #[tauri::command]

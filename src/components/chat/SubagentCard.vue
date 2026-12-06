@@ -14,7 +14,12 @@
 // has `agent_cancel` for a single one: a Stop here would need a channel that does
 // not exist yet. The card shows the status and "Abrir" only.
 import { computed, onMounted } from "vue";
-import { BotIcon } from "@lucide/vue";
+import {
+  BotIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  LoaderCircleIcon,
+} from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
 import type { ToolEntry } from "@/lib/session-store";
@@ -57,6 +62,45 @@ const status = computed<SubagentStatus>(() => {
 const statusLabel = computed(() => subagentStatusLabel(status.value));
 const dotClass = computed(() => subagentStatusDot(status.value));
 
+const cardBorderClass = computed(() => {
+  switch (status.value) {
+    case "running":
+      return "border-primary/30";
+    case "done":
+      return "border-tertiary/30";
+    case "failed":
+      return "border-destructive/35";
+    default:
+      return "border-border";
+  }
+});
+
+const iconBoxClass = computed(() => {
+  switch (status.value) {
+    case "running":
+      return "border-primary/30 bg-primary/10 text-primary";
+    case "done":
+      return "border-tertiary/30 bg-tertiary/10 text-tertiary";
+    case "failed":
+      return "border-destructive/35 bg-destructive/10 text-destructive";
+    default:
+      return "border-border bg-muted/40 text-muted-foreground";
+  }
+});
+
+const statusTextClass = computed(() => {
+  switch (status.value) {
+    case "running":
+      return "text-primary";
+    case "done":
+      return "text-tertiary";
+    case "failed":
+      return "text-destructive";
+    default:
+      return "text-muted-foreground";
+  }
+});
+
 /**
  * The child this call started, matched against the parent's known children.
  *
@@ -97,13 +141,26 @@ onMounted(() => {
 
 <template>
   <div
-    class="flex min-w-0 items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-2 py-1.5"
+    class="flex min-w-0 items-center gap-2.5 rounded-lg border bg-card px-2.5 py-2 transition-colors"
+    :class="cardBorderClass"
   >
-    <BotIcon class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-    <div class="flex min-w-0 flex-col">
-      <span class="truncate text-xs font-medium">{{ agentName }}</span>
+    <div
+      class="flex size-6 shrink-0 items-center justify-center rounded-md border"
+      :class="iconBoxClass"
+      aria-hidden="true"
+    >
+      <LoaderCircleIcon v-if="status === 'running'" class="size-3.5 animate-spin" />
+      <CheckIcon v-else-if="status === 'done'" class="size-3.5" />
+      <CircleAlertIcon v-else-if="status === 'failed'" class="size-3.5" />
+      <BotIcon v-else class="size-3.5" />
+    </div>
+    <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+      <span class="truncate text-xs font-semibold text-foreground">
+        {{ agentName }}
+      </span>
       <span
-        class="flex items-center gap-1 text-[10px] text-muted-foreground"
+        class="flex items-center gap-1.5 font-mono text-[10px]"
+        :class="statusTextClass"
         :title="statusLabel"
       >
         <span

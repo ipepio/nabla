@@ -223,6 +223,14 @@
   ::selection {
     background-color: color-mix(in oklab, var(--primary) 24%, transparent);
   }
+  /* Hide scrollbar chrome on elements that explicitly opt in (e.g. sidebar list)
+     while keeping wheel/touch scrolling intact when content exceeds the height. */
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
   /* Standard scrollbar theming with >= 3:1 thumb contrast against the canvas.
      Never transition scrollbar-color (WebKit flicker bug). */
   :root {

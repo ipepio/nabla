@@ -4,7 +4,7 @@
 // Classification and bounds stay in Rust (`fsReadPreview` + `fsReadPreviewBytes`):
 // the webview never touches the filesystem directly and revokes every blob URL
 // on path change or unmount. All colors come from semantic Tailwind tokens.
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   ArchiveIcon,
   BookOpenIcon,
@@ -22,6 +22,8 @@ import {
   Link2Icon,
   Maximize2Icon,
   Minimize2Icon,
+  PencilIcon,
+  SaveIcon,
   WrapTextIcon,
   XIcon,
   ZoomInIcon,
@@ -33,6 +35,7 @@ import {
   commandErrorMessage,
   fsReadPreview,
   fsReadPreviewBytes,
+  fsWriteFile,
   revealFileInFileManager,
 } from "@/contracts/commands";
 import type { FsPreview } from "@/contracts/types";
@@ -68,6 +71,8 @@ const props = defineProps<{
   relPath: string;
   /** Whether the preview currently occupies the full height of the Files pane. */
   expanded?: boolean;
+  /** True when rendered beside the Explorer tree in horizontal split mode. */
+  sideBySide?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -94,8 +99,16 @@ const imageDimensions = ref<{ width: number; height: number } | null>(null);
 const copied = ref(false);
 const pathCopied = ref(false);
 
+const editing = ref(false);
+const editDraft = ref("");
+const saving = ref(false);
+const saveError = ref<string | null>(null);
+const savedFlash = ref(false);
+const editorRef = ref<HTMLTextAreaElement | null>(null);
+
 let copyResetHandle: number | null = null;
 let pathCopyResetHandle: number | null = null;
+let savedResetHandle: number | null = null;
 let requestId = 0;
 let disposed = false;
 
@@ -114,6 +127,18 @@ const isMarkdownFile = computed(
 
 const canOpenInDocument = computed(
   () => isMarkdownFile.value && isToolEnabled("document"),
+);
+
+const canEdit = computed(() => {
+  const p = preview.value;
+  if (!p) return false;
+  if (p.kind !== "text") return false;
+  if (p.truncated) return false;
+  return (p.content?.length ?? 0) <= MAX_TEXT_CHARS;
+});
+
+const isDirty = computed(
+  () => editing.value && editDraft.value !== (preview.value?.content ?? ""),
 );
 
 const textSubMode = computed(() =>
@@ -263,15 +288,15 @@ function tokenClass(kind: CodeTokenKind): string {
     case "comment":
       return "text-muted-foreground italic";
     case "string":
-      return "text-success";
+      return "text-tertiary";
     case "keyword":
-      return "text-primary font-medium";
+      return "text-primary/90 font-medium";
     case "number":
       return "text-warning";
     case "property":
       return "text-foreground font-medium";
     default:
-      return "";
+      return "text-foreground/90";
   }
 }
 
@@ -342,6 +367,80 @@ function handleOpenDocument(): void {
   openDocumentInDrawer(fullPath.value, null, enabledTools.value);
 }
 
+function startEditing(): void {
+  if (!canEdit.value) return;
+  editDraft.value = preview.value?.content ?? "";
+  saveError.value = null;
+  savedFlash.value = false;
+  editing.value = true;
+  void nextTick(() => {
+    editorRef.value?.focus();
+  });
+}
+
+function cancelEditing(): void {
+  editing.value = false;
+  saveError.value = null;
+}
+
+async function saveEditing(exitAfterSave: boolean): Promise<void> {
+  if (!editing.value || saving.value) return;
+  saving.value = true;
+  saveError.value = null;
+  const content = editDraft.value;
+  try {
+    const sizeBytes = await fsWriteFile(props.rootPath, props.relPath, content);
+    if (disposed) return;
+    if (preview.value) {
+      preview.value = {
+        ...preview.value,
+        content,
+        sizeBytes,
+        truncated: false,
+      };
+    }
+    savedFlash.value = true;
+    if (savedResetHandle !== null) window.clearTimeout(savedResetHandle);
+    savedResetHandle = window.setTimeout(() => {
+      savedFlash.value = false;
+      savedResetHandle = null;
+    }, 1500);
+    if (exitAfterSave) {
+      editing.value = false;
+    }
+  } catch (error) {
+    if (disposed) return;
+    saveError.value = commandErrorMessage(error);
+  } finally {
+    if (!disposed) saving.value = false;
+  }
+}
+
+function handleEditorKeydown(event: KeyboardEvent): void {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    void saveEditing(false);
+    return;
+  }
+  if (event.key === "Escape" && !isDirty.value) {
+    event.preventDefault();
+    cancelEditing();
+    return;
+  }
+  if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault();
+    const target = event.currentTarget as HTMLTextAreaElement;
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    const next = `${editDraft.value.slice(0, start)}  ${editDraft.value.slice(end)}`;
+    editDraft.value = next;
+    void nextTick(() => {
+      target.selectionStart = start + 2;
+      target.selectionEnd = start + 2;
+    });
+  }
+}
+
 async function load(): Promise<void> {
   const id = (requestId += 1);
   loading.value = true;
@@ -349,6 +448,9 @@ async function load(): Promise<void> {
   preview.value = null;
   imageDimensions.value = null;
   zoomActual.value = false;
+  editing.value = false;
+  saveError.value = null;
+  savedFlash.value = false;
   releaseMedia();
 
   // Default HTML to Raw (code) and everything else with rich view to Rendered.
@@ -385,36 +487,96 @@ onBeforeUnmount(() => {
   releaseMedia();
   if (copyResetHandle !== null) window.clearTimeout(copyResetHandle);
   if (pathCopyResetHandle !== null) window.clearTimeout(pathCopyResetHandle);
+  if (savedResetHandle !== null) window.clearTimeout(savedResetHandle);
 });
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-1 flex-col border-t bg-background" aria-live="polite">
+  <section
+    class="@container/preview flex min-h-0 flex-1 flex-col bg-background"
+    :class="sideBySide ? '' : 'border-t'"
+    aria-live="polite"
+  >
     <!-- Header: file identity, type badge, size/dimensions and preview controls. -->
-    <div class="flex shrink-0 items-center gap-1.5 border-b px-2 py-1.5">
-      <span class="min-w-0 flex-1 truncate text-xs font-medium" :title="relPath">
+    <div
+      class="flex min-h-8 shrink-0 items-center gap-1.5 border-b border-sidebar-border/80 px-2.5 py-1"
+    >
+      <CodeIcon
+        v-if="showingCodeView"
+        class="size-3 shrink-0 text-tertiary"
+        aria-hidden="true"
+      />
+      <ImageIcon
+        v-else-if="preview?.kind === 'image'"
+        class="size-3 shrink-0 text-primary"
+        aria-hidden="true"
+      />
+      <FileTextIcon
+        v-else
+        class="size-3 shrink-0 text-muted-foreground"
+        aria-hidden="true"
+      />
+      <span
+        class="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground"
+        :title="relPath"
+      >
         {{ relPath }}
       </span>
       <span
-        v-if="languageLabel"
-        class="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground sm:inline-block"
+        v-if="isDirty"
+        class="size-1.5 shrink-0 rounded-full bg-warning"
+        :title="t('tools.preview.unsaved')"
+        :aria-label="t('tools.preview.unsaved')"
+      />
+      <span
+        v-else-if="savedFlash"
+        class="shrink-0 text-[10px] font-medium text-success"
+      >
+        {{ t("tools.preview.saved") }}
+      </span>
+      <span
+        v-if="languageLabel && !editing"
+        class="hidden shrink-0 font-mono text-[10px] font-medium text-muted-foreground @[250px]/preview:inline-block"
       >
         {{ languageLabel }}
       </span>
       <span
         v-if="imageDimensions"
-        class="hidden shrink-0 font-mono text-[10px] text-muted-foreground sm:inline-block"
+        class="hidden shrink-0 font-mono text-[10px] text-muted-foreground @[340px]/preview:inline-block"
       >
         {{ imageDimensions.width }}×{{ imageDimensions.height }}
       </span>
       <span
-        v-if="preview"
-        class="shrink-0 text-[11px] tabular-nums text-muted-foreground"
+        v-if="preview && !editing"
+        class="hidden shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80 @[380px]/preview:inline-block"
       >{{ formatBytes(preview.sizeBytes) }}</span>
+
+      <!-- Edit mode actions: Save / Cancel -->
+      <template v-if="editing">
+        <Button
+          variant="ghost"
+          size="xs"
+          class="h-6 shrink-0 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+          :disabled="saving"
+          @click="cancelEditing"
+        >
+          {{ t("common.cancel") }}
+        </Button>
+        <Button
+          variant="default"
+          size="xs"
+          class="h-6 shrink-0 gap-1 px-2 text-[11px]"
+          :disabled="saving || !isDirty"
+          @click="void saveEditing(true)"
+        >
+          <SaveIcon class="size-3" aria-hidden="true" />
+          {{ saving ? t("tools.preview.saving") : t("tools.preview.save") }}
+        </Button>
+      </template>
 
       <!-- Rendered / Raw toggle for rich formats -->
       <div
-        v-if="hasModeToggle"
+        v-else-if="hasModeToggle"
         class="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/40 p-0.5"
       >
         <button
@@ -445,9 +607,22 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <!-- Inline text editor toggle -->
+      <Button
+        v-if="canEdit && !editing"
+        variant="ghost"
+        size="icon-xs"
+        class="shrink-0"
+        :aria-label="t('tools.preview.edit')"
+        :title="t('tools.preview.edit')"
+        @click="startEditing"
+      >
+        <PencilIcon />
+      </Button>
+
       <!-- Open Markdown in Document editor -->
       <Button
-        v-if="canOpenInDocument"
+        v-if="canOpenInDocument && !editing"
         variant="ghost"
         size="icon-xs"
         class="shrink-0"
@@ -474,7 +649,7 @@ onBeforeUnmount(() => {
 
       <!-- Word wrap toggle for code/text -->
       <Button
-        v-if="showingCodeView"
+        v-if="showingCodeView || editing"
         variant="ghost"
         size="icon-xs"
         class="shrink-0"
@@ -490,7 +665,7 @@ onBeforeUnmount(() => {
       <!-- Copy content, or the image itself when the preview is a picture.
            Hidden when there is nothing to copy, so the control never lies. -->
       <Button
-        v-if="copyAction !== null"
+        v-if="!editing && copyAction !== null"
         variant="ghost"
         size="icon-xs"
         class="shrink-0"
@@ -552,7 +727,10 @@ onBeforeUnmount(() => {
       </Button>
     </div>
 
-    <div class="min-h-0 flex-1 overflow-auto">
+    <div
+      class="min-h-0 flex-1"
+      :class="editing ? 'flex flex-col overflow-hidden' : 'overflow-auto'"
+    >
       <p v-if="loading" class="p-3 text-xs text-muted-foreground">
         {{ t("common.loading") }}
       </p>
@@ -568,7 +746,28 @@ onBeforeUnmount(() => {
       <template v-else-if="preview">
         <!-- ── TEXT / MARKDOWN / CSV / JSON / HTML / CODE ──────────────────── -->
         <template v-if="preview.kind === 'text'">
-          <p v-if="textBody.content === ''" class="p-3 text-xs text-muted-foreground">
+          <div v-if="editing" class="flex h-full min-h-0 flex-col">
+            <p
+              v-if="saveError"
+              class="shrink-0 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+            >
+              {{ saveError }}
+            </p>
+            <textarea
+              ref="editorRef"
+              v-model="editDraft"
+              spellcheck="false"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              :placeholder="t('tools.preview.editPlaceholder')"
+              :aria-label="relPath"
+              class="min-h-0 w-full flex-1 resize-none border-0 bg-[color-mix(in_oklab,var(--background)_82%,var(--card))] p-3 font-mono text-xs leading-[1.65] text-foreground outline-hidden"
+              :class="wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'"
+              @keydown="handleEditorKeydown"
+            />
+          </div>
+          <p v-else-if="textBody.content === ''" class="p-3 text-xs text-muted-foreground">
             {{ t("tools.preview.empty") }}
           </p>
           <template v-else>
@@ -664,14 +863,17 @@ onBeforeUnmount(() => {
             />
 
             <!-- Code / JSON / Raw text with line numbers & semantic highlighting -->
-            <div v-else-if="shouldHighlightLines" class="py-2 font-mono text-xs leading-5">
+            <div
+              v-else-if="shouldHighlightLines"
+              class="min-h-full bg-[color-mix(in_oklab,var(--background)_82%,var(--card))] py-2.5 font-mono text-xs leading-[1.65]"
+            >
               <div
                 v-for="(tokens, lineIdx) in highlightedLines"
                 :key="lineIdx"
-                class="flex hover:bg-muted/30"
+                class="flex hover:bg-muted/25"
               >
                 <span
-                  class="w-11 shrink-0 select-none pr-3 text-right text-[11px] tabular-nums text-muted-foreground/70"
+                  class="w-10 shrink-0 select-none pr-3 text-right text-[11px] tabular-nums text-muted-foreground/45"
                   aria-hidden="true"
                 >
                   {{ lineIdx + 1 }}
@@ -690,7 +892,7 @@ onBeforeUnmount(() => {
             <!-- Large or plain text fallback -->
             <pre
               v-else
-              class="m-0 p-3 font-mono text-xs leading-5 text-foreground"
+              class="m-0 min-h-full bg-[color-mix(in_oklab,var(--background)_82%,var(--card))] p-3 font-mono text-xs leading-[1.65] text-foreground/90"
               :class="wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'"
             >{{ codeSourceText }}</pre>
           </template>
@@ -700,15 +902,15 @@ onBeforeUnmount(() => {
         <template v-else-if="preview.kind === 'image'">
           <div
             v-if="isSvgImage && viewMode === 'raw'"
-            class="py-2 font-mono text-xs leading-5"
+            class="min-h-full bg-[color-mix(in_oklab,var(--background)_82%,var(--card))] py-2.5 font-mono text-xs leading-[1.65]"
           >
             <div
               v-for="(tokens, lineIdx) in highlightedLines"
               :key="lineIdx"
-              class="flex hover:bg-muted/30"
+              class="flex hover:bg-muted/25"
             >
               <span
-                class="w-11 shrink-0 select-none pr-3 text-right text-[11px] tabular-nums text-muted-foreground/70"
+                class="w-10 shrink-0 select-none pr-3 text-right text-[11px] tabular-nums text-muted-foreground/45"
                 aria-hidden="true"
               >
                 {{ lineIdx + 1 }}

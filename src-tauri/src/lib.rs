@@ -458,6 +458,8 @@ pub fn run() {
             // S6 of `chat-artifact-previews.md`: the drawer's preview can be
             // copied as an image, through the OS clipboard.
             commands::fs_copy_image_to_clipboard,
+            commands::fs_write_file,
+            commands::fs_resolve_entry,
             commands::git_status,
             commands::git_diff,
             // F2 of `tool-drawer-and-mcp.md`: the workspace terminal, one pty per

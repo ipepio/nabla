@@ -774,6 +774,18 @@ const currentModelEntry = computed(() =>
 );
 /** The confirmed pair of THIS session; `null` while loading or after an error. */
 const currentModelInfo = computed(() => currentModelEntry.value?.info ?? null);
+/** The human-readable model name for the header chip; `""` hides the chip. */
+const activeModelLabel = computed(() => {
+  const info = currentModelInfo.value;
+  if (info === null) return "";
+  return (info.name ?? "").trim() || info.id;
+});
+/** The full `provider · id` pair, for the header chip's tooltip. */
+const activeModelPair = computed(() => {
+  const info = currentModelInfo.value;
+  if (info === null) return "";
+  return `${info.provider} · ${info.id}`;
+});
 
 watch(
   () =>
@@ -2129,6 +2141,8 @@ onUnmounted(() => {
         :context-label="contextLabel"
         :context-high="contextHigh"
         :active-provider="providerId"
+        :model-label="activeModelLabel"
+        :model-pair="activeModelPair"
         :exported="exportedMarkdown"
         :tools-open="toolsOpen"
         :is-dark="isDark"

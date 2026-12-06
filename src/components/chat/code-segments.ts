@@ -19,6 +19,8 @@
 // A fence that never closes is not an error: a stream mid-token has an open
 // fence all the time, so it renders as a code block holding what exists so far.
 
+import { parseFenceInfo } from "./code-block.ts";
+
 /** A run of prose, with its inline code and emphasis already marked. */
 export type InlinePart =
   | { type: "plain"; text: string }
@@ -66,6 +68,8 @@ export type TextSegment =
       type: "code";
       /** The fence's language tag, `""` when the fence carries none. */
       language: string;
+      /** Optional file path after the language tag (e.g. ```ts src/app.ts). */
+      filename?: string;
       /** The block's exact source: no fences, no language line. */
       source: string;
       /** `false` while a stream has opened the fence and not closed it yet. */
@@ -173,12 +177,6 @@ function linesOf(text: string): Line[] {
     lines.push({ text: text.slice(start, newline), start, next: newline + 1 });
     start = newline + 1;
   }
-}
-
-/** The language tag of a fence: its first word, lowercased nowhere, trimmed. */
-function languageOf(info: string): string {
-  const [first = ""] = info.trim().split(/\s+/);
-  return first;
 }
 
 /** Only http(s) targets render as links; anything else stays inert text. */
@@ -394,7 +392,7 @@ export function segmentsOf(text: string): TextSegment[] {
       ...proseSegments(trimTrailingNewline(text.slice(proseStart, line.start))),
     );
 
-    const language = languageOf(open[1]);
+    const { language, filename } = parseFenceInfo(open[1]);
     const sourceStart = line.next;
     let closeIndex = -1;
     for (let probe = index + 1; probe < lines.length; probe += 1) {
@@ -409,6 +407,7 @@ export function segmentsOf(text: string): TextSegment[] {
       segments.push({
         type: "code",
         language,
+        ...(filename !== null ? { filename } : {}),
         source: text.slice(sourceStart),
         closed: false,
       });
@@ -418,6 +417,7 @@ export function segmentsOf(text: string): TextSegment[] {
     segments.push({
       type: "code",
       language,
+      ...(filename !== null ? { filename } : {}),
       source: trimTrailingNewline(
         text.slice(sourceStart, lines[closeIndex].start),
       ),

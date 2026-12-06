@@ -2,30 +2,11 @@
 // Files pane (S3 of `odd/tasks/tool-drawer-and-mcp.md`): a lazy tree of ONE
 // folder, and the preview of the selected file in the SAME pane.
 //
-// The folder is `rootPath`, not the active workspace: a pane is an instance
-// pointed at a directory, and the drawer shows as many Files panes as the dock has
-// room for, each with its own root ("¿y si quiero abrir otro path porque quiero
-// abrir otro archivo?"). The pane starts on the workspace and the path bar below
-// re-points it at any other directory through the native folder dialog; the dock
-// owns that value, so `browse` is an event and never a local state.
-//
-// REMOUNT, NOT WATCH: re-pointing a pane changes its dock context, and `DockPane`
-// keys this component by it. The tree, the open folders and the selection are
-// therefore dropped and re-read for the new root, which is exactly what a
-// different folder means.
-//
-// Laziness: one `fsListDir` call reads the root, and every expansion reads
-// exactly that one folder. Nothing recurses, so opening a folder costs one
-// request whatever its depth, and a directory the user never opens is never read.
-//
-// Ownership: this component owns the tree state (children per relative path,
-// which folders are open, which failed) and the selected path. The preview itself
-// is `FilePreview`, which owns its request and its blob URL.
-//
-// Layout: the tree fills the pane; selecting a file gives it 60% of the height
-// (`flex-[3]` against the tree's `flex-[2]`) and the X in the preview header
-// restores the tree to full height.
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+// Layout adapts to the pane's own width: when the pane is at least 420px wide
+// and a file is selected, the Explorer tree and FilePreview sit side-by-side
+// with a vertical draggable splitter; on narrower panes they stack vertically
+// with a horizontal splitter. Both splitters support pointer drag and arrow keys.
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type CSSProperties } from "vue";
 import {
   ArchiveIcon,
   ChevronRightIcon,
@@ -42,13 +23,15 @@ import {
   FolderSearchIcon,
   ImageIcon,
   LinkIcon,
+  SearchIcon,
+  XIcon,
 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { commandErrorMessage, fsListDir } from "@/contracts/commands";
 import type { FsEntry, WorkspaceInfo } from "@/contracts/types";
 import { t } from "@/lib/i18n";
 import { enabledTools, isToolEnabled } from "@/lib/preferences";
-import { openDocumentInDrawer } from "./dock";
+import { filesOpenTarget, openDocumentInDrawer, type FilesOpenTarget } from "./dock";
 import { fileCategoryOf } from "./file-preview";
 import FilePreview from "./FilePreview.vue";
 import { formatBytes } from "./format";
@@ -82,6 +65,10 @@ const emit = defineEmits<{
 
 /** The pane's root as `fs_list_dir` takes it: an empty relative path. */
 const ROOT = "";
+/** Minimum pane width (px) to lay out Explorer and Preview side-by-side. */
+const SIDE_BY_SIDE_MIN_WIDTH = 420;
+const MIN_EXPLORER_WIDTH = 132;
+const DEFAULT_EXPLORER_WIDTH = 168;
 
 /** Directories first, then names: the order a file manager uses. */
 function sortEntries(entries: FsEntry[]): FsEntry[] {
@@ -100,8 +87,18 @@ const pendingPaths = ref<Set<string>>(new Set());
 const errorsByPath = ref<Record<string, string>>({});
 const selectedPath = ref<string | null>(null);
 const previewExpanded = ref(false);
-/** Percentage of the pane height given to the tree when split with a preview. */
+
+/** Quick inline filter over loaded tree entries. */
+const filterOpen = ref(false);
+const filterQuery = ref("");
+const filterInput = ref<HTMLInputElement | null>(null);
+
+/** Percentage of the pane height given to the tree when stacked vertically. */
 const treeRatio = ref(35);
+/** Width in px given to the Explorer sidebar when laid out side-by-side. */
+const explorerWidth = ref(DEFAULT_EXPLORER_WIDTH);
+/** Live inline size of the split container for side-by-side switching. */
+const paneWidth = ref(0);
 const splitContainer = ref<HTMLElement | null>(null);
 const draggingSplit = ref(false);
 
@@ -125,7 +122,65 @@ watch(
   { immediate: true },
 );
 
+let resizeObserver: ResizeObserver | null = null;
 let disposed = false;
+let lastHandledTargetSeq = 0;
+
+/**
+ * Expands every ancestor folder along `relPath`, loads any unread directory
+ * along the chain, and either selects the file for preview or reveals the folder.
+ */
+async function revealOpenTarget(target: FilesOpenTarget): Promise<void> {
+  if (target.rootPath !== props.rootPath || target.seq <= lastHandledTargetSeq) {
+    return;
+  }
+  lastHandledTargetSeq = target.seq;
+  if (childrenByPath.value[ROOT] === undefined) {
+    await loadDir(ROOT);
+    if (disposed) return;
+  }
+  const cleanRel = target.relPath.replace(/^\/+|\/+$/g, "");
+  if (cleanRel === "") return;
+
+  const segments = cleanRel.split("/").filter((seg) => seg !== "");
+  const dirsToExpand =
+    target.kind === "dir" ? segments : segments.slice(0, -1);
+
+  let prefix = "";
+  for (const seg of dirsToExpand) {
+    prefix = prefix === "" ? seg : `${prefix}/${seg}`;
+    expandedPaths.value.add(prefix);
+    if (childrenByPath.value[prefix] === undefined) {
+      await loadDir(prefix);
+      if (disposed) return;
+    }
+  }
+
+  if (target.kind === "file") {
+    selectedPath.value = cleanRel;
+  } else {
+    previewExpanded.value = false;
+  }
+}
+
+watch(
+  filesOpenTarget,
+  (target) => {
+    if (target !== null) void revealOpenTarget(target);
+  },
+);
+
+const isSideBySide = computed(
+  () => selectedPath.value !== null && !previewExpanded.value && paneWidth.value >= SIDE_BY_SIDE_MIN_WIDTH,
+);
+
+const maxExplorerWidth = computed(() =>
+  Math.max(MIN_EXPLORER_WIDTH, Math.min(340, Math.round(paneWidth.value * 0.55))),
+);
+
+const clampedExplorerWidth = computed(() =>
+  Math.min(maxExplorerWidth.value, Math.max(MIN_EXPLORER_WIDTH, explorerWidth.value)),
+);
 
 function iconForFile(name: string) {
   switch (fileCategoryOf(name)) {
@@ -154,17 +209,60 @@ function iconForFile(name: string) {
   }
 }
 
+function fileIconTone(name: string, selected: boolean): string {
+  if (selected) return "text-primary";
+  switch (fileCategoryOf(name)) {
+    case "code":
+      return "text-tertiary";
+    case "data":
+    case "database":
+      return "text-warning";
+    case "markdown":
+    case "document":
+      return "text-tertiary/80";
+    case "image":
+    case "video":
+    case "audio":
+      return "text-primary/80";
+    default:
+      return "text-muted-foreground";
+  }
+}
+
+function toggleFilter(): void {
+  filterOpen.value = !filterOpen.value;
+  if (!filterOpen.value) {
+    filterQuery.value = "";
+    return;
+  }
+  void nextTick(() => {
+    filterInput.value?.focus();
+  });
+}
+
+function clearFilter(): void {
+  filterQuery.value = "";
+  filterOpen.value = false;
+}
+
 function handleSplitPointerDown(event: PointerEvent): void {
   if (event.button !== 0 || previewExpanded.value) return;
   event.preventDefault();
   draggingSplit.value = true;
+  const horizontal = isSideBySide.value;
   const move = (e: PointerEvent) => {
     const container = splitContainer.value;
     if (!container) return;
     const rect = container.getBoundingClientRect();
-    if (rect.height <= 0) return;
-    const pct = ((e.clientY - rect.top) / rect.height) * 100;
-    treeRatio.value = Math.min(80, Math.max(15, Math.round(pct)));
+    if (horizontal) {
+      if (rect.width <= 0) return;
+      const nextWidth = Math.round(e.clientX - rect.left);
+      explorerWidth.value = Math.min(maxExplorerWidth.value, Math.max(MIN_EXPLORER_WIDTH, nextWidth));
+    } else {
+      if (rect.height <= 0) return;
+      const pct = ((e.clientY - rect.top) / rect.height) * 100;
+      treeRatio.value = Math.min(80, Math.max(15, Math.round(pct)));
+    }
   };
   const up = () => {
     draggingSplit.value = false;
@@ -175,6 +273,26 @@ function handleSplitPointerDown(event: PointerEvent): void {
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up);
   window.addEventListener("pointercancel", up);
+}
+
+function handleSplitKeydown(event: KeyboardEvent): void {
+  if (isSideBySide.value) {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      explorerWidth.value = Math.max(MIN_EXPLORER_WIDTH, clampedExplorerWidth.value - 16);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      explorerWidth.value = Math.min(maxExplorerWidth.value, clampedExplorerWidth.value + 16);
+    }
+  } else {
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      treeRatio.value = Math.max(15, treeRatio.value - 5);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      treeRatio.value = Math.min(80, treeRatio.value + 5);
+    }
+  }
 }
 
 function closePreview(): void {
@@ -264,6 +382,19 @@ const rows = computed<Row[]>(() => {
   return out;
 });
 
+const trimmedFilter = computed(() => filterQuery.value.trim().toLowerCase());
+
+const visibleRows = computed<Row[]>(() => {
+  const q = trimmedFilter.value;
+  if (q === "") return rows.value;
+  return rows.value.filter(
+    (row) =>
+      row.kind === "entry" &&
+      (row.entry.name.toLowerCase().includes(q) ||
+        row.entry.path.toLowerCase().includes(q)),
+  );
+});
+
 /** Whether the root itself is still being read, for the empty face. */
 const rootPending = computed(
   () =>
@@ -277,7 +408,8 @@ function rowKey(row: Row): string {
 }
 
 function rowPadding(depth: number): string {
-  return `${8 + depth * 12}px`;
+  const step = isSideBySide.value ? 10 : 12;
+  return `${6 + depth * step}px`;
 }
 
 /**
@@ -306,12 +438,35 @@ function activate(entry: FsEntry): void {
   emit("previewChange", entry.path);
 }
 
+const treePaneStyle = computed<CSSProperties | undefined>(() => {
+  if (selectedPath.value === null) return undefined;
+  if (isSideBySide.value) {
+    return { width: `${clampedExplorerWidth.value}px` };
+  }
+  return { flexBasis: `${treeRatio.value}%` };
+});
+
 onMounted(() => {
-  void loadDir(ROOT);
+  void loadDir(ROOT).then(() => {
+    if (!disposed && filesOpenTarget.value !== null) {
+      void revealOpenTarget(filesOpenTarget.value);
+    }
+  });
+  const el = splitContainer.value;
+  if (el && typeof ResizeObserver !== "undefined") {
+    paneWidth.value = el.clientWidth;
+    resizeObserver = new ResizeObserver((entries) => {
+      const first = entries[0];
+      if (first) paneWidth.value = Math.round(first.contentRect.width);
+    });
+    resizeObserver.observe(el);
+  }
 });
 
 onBeforeUnmount(() => {
   disposed = true;
+  resizeObserver?.disconnect();
+  resizeObserver = null;
 });
 </script>
 
@@ -327,156 +482,236 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
-      <!--
-        Path bar: which folder this pane is showing, and the one action that
-        makes a second Files pane useful — point it somewhere else.
-      -->
+      <!-- Tree + resizable preview split (side-by-side when >= 420px, stacked when narrower) -->
       <div
-        class="flex shrink-0 items-center gap-1.5 border-b px-2 py-1"
-        :title="t('tools.files.root', { path: rootPath })"
+        ref="splitContainer"
+        class="@container/files flex min-h-0 flex-1"
+        :class="isSideBySide ? 'flex-row' : 'flex-col'"
       >
-        <FolderOpenIcon
-          class="size-3.5 shrink-0 text-muted-foreground"
-          aria-hidden="true"
-        />
-        <span class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
-          {{ rootPath }}
-        </span>
-        <Button variant="ghost" size="xs" class="shrink-0" @click="emit('browse')">
-          <FolderSearchIcon />
-          {{ t("tools.files.browse") }}
-        </Button>
-      </div>
-      <!-- Tree + resizable preview split -->
-      <div ref="splitContainer" class="flex min-h-0 flex-1 flex-col">
+        <!-- Explorer sidebar / tree column -->
         <div
           v-show="!previewExpanded || selectedPath === null"
-          class="min-h-0 overflow-auto py-1"
-          :class="selectedPath === null ? 'flex-1' : 'shrink-0'"
-          :style="selectedPath !== null ? { flexBasis: `${treeRatio}%` } : undefined"
+          class="@container/tree flex min-h-0 flex-col bg-sidebar/60"
+          :class="[
+            selectedPath === null ? 'flex-1' : 'shrink-0',
+            isSideBySide ? 'border-r border-sidebar-border' : '',
+          ]"
+          :style="treePaneStyle"
         >
+          <!-- Compact Explorer header with search toggle and browse folder action -->
           <div
-            v-for="row in rows"
-            :key="rowKey(row)"
-            class="min-w-0"
+            class="flex min-h-8 shrink-0 items-center gap-1.5 border-b border-sidebar-border/80 px-2.5 py-1"
+            :title="t('tools.files.root', { path: rootPath })"
           >
-            <button
-              v-if="row.kind === 'entry'"
-              type="button"
-              class="flex w-full min-w-0 items-center gap-1.5 rounded-sm py-1 pe-2 text-left text-xs outline-hidden hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-              :class="
-                row.entry.path === selectedPath
-                  ? 'bg-muted text-foreground'
-                  : 'text-sidebar-foreground'
-              "
-              :style="{ paddingLeft: rowPadding(row.depth) }"
-              :aria-expanded="
-                row.entry.kind === 'dir'
-                  ? expandedPaths.has(row.entry.path)
-                  : undefined
-              "
-              :title="row.entry.path"
-              @click="activate(row.entry)"
-              @dblclick="openInDocumentTool(row.entry)"
+            <span
+              class="shrink-0 text-[10px] font-bold tracking-[0.13em] text-muted-foreground uppercase"
             >
-              <template v-if="row.entry.kind === 'dir'">
-                <ChevronRightIcon
-                  class="size-3 shrink-0 text-muted-foreground transition-transform"
-                  :class="expandedPaths.has(row.entry.path) ? 'rotate-90' : ''"
-                  aria-hidden="true"
-                />
-                <component
-                  :is="expandedPaths.has(row.entry.path) ? FolderOpenIcon : FolderIcon"
-                  class="size-3.5 shrink-0 text-muted-foreground"
-                  aria-hidden="true"
-                />
-              </template>
-              <LinkIcon
-                v-else-if="row.entry.kind === 'symlink'"
-                class="size-3.5 shrink-0 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <component
-                :is="iconForFile(row.entry.name)"
-                v-else
-                class="size-3.5 shrink-0 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <span class="min-w-0 flex-1 truncate">{{ row.entry.name }}</span>
-              <span
-                v-if="row.entry.kind !== 'dir'"
-                class="shrink-0 text-muted-foreground"
-              >{{ formatBytes(row.entry.sizeBytes) }}</span>
-            </button>
-
-            <p
-              v-else-if="row.kind === 'loading'"
-              class="py-1 pe-2 text-xs text-muted-foreground"
-              :style="{ paddingLeft: rowPadding(row.depth) }"
+              {{ t("tools.files.explorer") }}
+            </span>
+            <span
+              v-if="!isSideBySide"
+              class="hidden min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground/80 @[260px]/tree:inline"
             >
-              {{ t("common.loading") }}
-            </p>
-
-            <p
-              v-else-if="row.kind === 'empty'"
-              class="py-1 pe-2 text-xs text-muted-foreground"
-              :style="{ paddingLeft: rowPadding(row.depth) }"
-            >
-              {{ t("tools.files.emptyDir") }}
-            </p>
-
-            <!-- A folder that could not be read says why, in place, and offers one
-                 retry for that folder only. -->
-            <div
-              v-else
-              class="flex flex-col items-start gap-1 py-1 pe-2"
-              :style="{ paddingLeft: rowPadding(row.depth) }"
-            >
-              <p class="text-xs text-destructive">
-                {{ t("tools.files.loadError", { message: row.message }) }}
-              </p>
-              <Button variant="outline" size="xs" @click="loadDir(row.path)">
-                {{ t("tools.files.retry") }}
+              {{ rootPath }}
+            </span>
+            <div class="ms-auto flex shrink-0 items-center gap-0.5">
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                class="text-muted-foreground hover:text-foreground"
+                :class="filterOpen ? 'bg-accent text-foreground' : ''"
+                :aria-label="t('tools.files.filterToggle')"
+                :title="t('tools.files.filterToggle')"
+                :aria-pressed="filterOpen"
+                @click="toggleFilter"
+              >
+                <SearchIcon class="size-3" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                class="text-muted-foreground hover:text-foreground"
+                :aria-label="t('tools.files.browse')"
+                :title="t('tools.files.root', { path: rootPath })"
+                @click="emit('browse')"
+              >
+                <FolderSearchIcon class="size-3" />
               </Button>
             </div>
           </div>
 
-          <p
-            v-if="rows.length === 0 && rootPending"
-            class="p-3 text-xs text-muted-foreground"
+          <!-- Inline quick filter -->
+          <div
+            v-if="filterOpen"
+            class="flex shrink-0 items-center gap-1 border-b border-sidebar-border/80 px-2 py-1"
           >
-            {{ t("common.loading") }}
-          </p>
-          <p
-            v-else-if="rows.length === 0"
-            class="p-3 text-xs text-muted-foreground"
-          >
-            {{ t("tools.files.emptyDir") }}
-          </p>
+            <input
+              ref="filterInput"
+              v-model="filterQuery"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              :placeholder="t('tools.files.filterPlaceholder')"
+              :aria-label="t('tools.files.filterPlaceholder')"
+              class="min-w-0 flex-1 rounded bg-background/80 px-2 py-0.5 text-[11px] text-foreground placeholder:text-muted-foreground/70 outline-hidden ring-1 ring-border focus:ring-primary/50"
+              @keydown.escape.prevent="clearFilter"
+            >
+            <Button
+              v-if="filterQuery !== ''"
+              variant="ghost"
+              size="icon-xs"
+              class="shrink-0 text-muted-foreground hover:text-foreground"
+              :aria-label="t('tools.files.filterToggle')"
+              @click="filterQuery = ''"
+            >
+              <XIcon class="size-3" />
+            </Button>
+          </div>
+
+          <!-- Tree rows -->
+          <div class="min-h-0 flex-1 overflow-auto p-1">
+            <div
+              v-for="row in visibleRows"
+              :key="rowKey(row)"
+              class="min-w-0"
+            >
+              <button
+                v-if="row.kind === 'entry'"
+                type="button"
+                class="flex min-h-6 w-full min-w-0 items-center gap-1.5 rounded-[5px] py-0.5 pe-2 text-left text-[11.5px] leading-snug transition-colors outline-hidden hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring"
+                :class="
+                  row.entry.path === selectedPath
+                    ? 'bg-accent font-medium text-foreground'
+                    : 'text-sidebar-foreground/85 hover:text-foreground'
+                "
+                :style="{ paddingLeft: rowPadding(trimmedFilter ? 0 : row.depth) }"
+                :aria-expanded="
+                  row.entry.kind === 'dir'
+                    ? expandedPaths.has(row.entry.path)
+                    : undefined
+                "
+                :title="row.entry.path"
+                @click="activate(row.entry)"
+                @dblclick="openInDocumentTool(row.entry)"
+              >
+                <template v-if="row.entry.kind === 'dir'">
+                  <ChevronRightIcon
+                    class="size-3 shrink-0 text-muted-foreground transition-transform"
+                    :class="expandedPaths.has(row.entry.path) ? 'rotate-90' : ''"
+                    aria-hidden="true"
+                  />
+                  <component
+                    :is="expandedPaths.has(row.entry.path) ? FolderOpenIcon : FolderIcon"
+                    class="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                </template>
+                <template v-else>
+                  <span class="w-3 shrink-0" aria-hidden="true" />
+                  <LinkIcon
+                    v-if="row.entry.kind === 'symlink'"
+                    class="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <component
+                    :is="iconForFile(row.entry.name)"
+                    v-else
+                    class="size-3.5 shrink-0"
+                    :class="fileIconTone(row.entry.name, row.entry.path === selectedPath)"
+                    aria-hidden="true"
+                  />
+                </template>
+                <span class="min-w-0 flex-1 truncate">{{ row.entry.name }}</span>
+                <span
+                  v-if="row.entry.kind !== 'dir'"
+                  class="hidden shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/80 @[240px]/tree:inline"
+                >{{ formatBytes(row.entry.sizeBytes) }}</span>
+              </button>
+
+              <p
+                v-else-if="row.kind === 'loading'"
+                class="py-1 pe-2 text-xs text-muted-foreground"
+                :style="{ paddingLeft: rowPadding(row.depth) }"
+              >
+                {{ t("common.loading") }}
+              </p>
+
+              <p
+                v-else-if="row.kind === 'empty'"
+                class="py-1 pe-2 text-xs text-muted-foreground"
+                :style="{ paddingLeft: rowPadding(row.depth) }"
+              >
+                {{ t("tools.files.emptyDir") }}
+              </p>
+
+              <!-- A folder that could not be read says why, in place, and offers one
+                   retry for that folder only. -->
+              <div
+                v-else
+                class="flex flex-col items-start gap-1 py-1 pe-2"
+                :style="{ paddingLeft: rowPadding(row.depth) }"
+              >
+                <p class="text-xs text-destructive">
+                  {{ t("tools.files.loadError", { message: row.message }) }}
+                </p>
+                <Button variant="outline" size="xs" @click="loadDir(row.path)">
+                  {{ t("tools.files.retry") }}
+                </Button>
+              </div>
+            </div>
+
+            <p
+              v-if="rows.length === 0 && rootPending"
+              class="p-3 text-xs text-muted-foreground"
+            >
+              {{ t("common.loading") }}
+            </p>
+            <p
+              v-else-if="rows.length === 0"
+              class="p-3 text-xs text-muted-foreground"
+            >
+              {{ t("tools.files.emptyDir") }}
+            </p>
+            <p
+              v-else-if="visibleRows.length === 0 && trimmedFilter !== ''"
+              class="p-3 text-xs text-muted-foreground"
+            >
+              {{ t("tools.files.noMatches") }}
+            </p>
+          </div>
         </div>
 
-        <!-- Draggable split handle between tree and preview -->
+        <!-- Draggable & keyboard-accessible split handle between tree and preview -->
         <div
           v-if="selectedPath !== null && !previewExpanded"
           role="separator"
-          aria-orientation="horizontal"
+          tabindex="0"
+          :aria-orientation="isSideBySide ? 'vertical' : 'horizontal'"
           :aria-label="t('tools.preview.resize')"
-          class="group relative h-1.5 shrink-0 cursor-row-resize select-none border-t border-border/60 bg-muted/20 transition-colors hover:bg-primary/20"
-          :class="draggingSplit ? 'bg-primary/30' : ''"
+          class="group relative shrink-0 select-none transition-colors outline-hidden focus-visible:bg-primary/25 hover:bg-primary/20"
+          :class="[
+            isSideBySide
+              ? 'w-1 cursor-col-resize bg-transparent'
+              : 'h-1.5 cursor-row-resize border-t border-border/60 bg-muted/20',
+            draggingSplit ? 'bg-primary/30' : '',
+          ]"
           @pointerdown="handleSplitPointerDown"
+          @keydown="handleSplitKeydown"
         >
           <span
+            v-if="!isSideBySide"
             class="mx-auto mt-0.5 block h-0.5 w-8 rounded-full bg-border group-hover:bg-primary/60"
             aria-hidden="true"
           />
         </div>
 
         <!-- Preview pane -->
-        <div v-if="selectedPath !== null" class="flex min-h-0 flex-1 flex-col">
+        <div v-if="selectedPath !== null" class="flex min-h-0 min-w-0 flex-1 flex-col">
           <FilePreview
             :root-path="rootPath"
             :rel-path="selectedPath"
             :expanded="previewExpanded"
+            :side-by-side="isSideBySide"
             @close="closePreview"
             @toggle-expand="previewExpanded = !previewExpanded"
           />

@@ -23,7 +23,6 @@ import {
   TerminalIcon,
 } from "@lucide/vue";
 import SubagentCard from "@/components/chat/SubagentCard.vue";
-import { Badge } from "@/components/ui/badge";
 import { t } from "@/lib/i18n";
 import type { ToolEntry } from "@/lib/session-store";
 
@@ -92,16 +91,25 @@ function toolIcon(state: ToolEntry["state"]): Component {
   }
 }
 
-function toolBadgeVariant(
-  state: ToolEntry["state"],
-): "secondary" | "outline" | "destructive" {
+function toolChipClasses(state: ToolEntry["state"]): string {
   switch (state) {
     case "running":
-      return "secondary";
-    case "done":
-      return "outline";
+      return "border-primary/30 bg-primary/10 text-foreground";
     case "error":
-      return "destructive";
+      return "border-destructive/35 bg-destructive/10 text-destructive";
+    case "done":
+      return "border-border bg-muted/60 text-foreground";
+  }
+}
+
+function toolIconClasses(state: ToolEntry["state"]): string {
+  switch (state) {
+    case "running":
+      return "size-3 shrink-0 animate-spin text-primary";
+    case "error":
+      return "size-3 shrink-0 text-destructive";
+    case "done":
+      return "size-3 shrink-0 text-primary";
   }
 }
 
@@ -130,27 +138,50 @@ function toolStateLabel(state: ToolEntry["state"]): string {
         <button
           v-else-if="hasDetails(tool)"
           type="button"
-          class="inline-flex items-center rounded-md outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          class="inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] leading-tight transition-colors outline-hidden hover:border-foreground/25 focus-visible:ring-2 focus-visible:ring-ring"
+          :class="toolChipClasses(tool.state)"
           :aria-expanded="isExpanded(tool)"
           @click="toggleExpanded(tool)"
         >
-          <Badge :variant="toolBadgeVariant(tool.state)" class="cursor-pointer gap-1">
-            <component
-              :is="toolIcon(tool.state)"
-              :class="tool.state === 'running' ? 'animate-spin' : ''"
-            />
-            <span>{{ tool.toolName }} · {{ toolStateLabel(tool.state) }}</span>
-            <ChevronDownIcon v-if="isExpanded(tool)" class="size-3 opacity-70" />
-            <ChevronRightIcon v-else class="size-3 opacity-70" />
-          </Badge>
-        </button>
-        <Badge v-else :variant="toolBadgeVariant(tool.state)">
           <component
             :is="toolIcon(tool.state)"
-            :class="tool.state === 'running' ? 'animate-spin' : ''"
+            :class="toolIconClasses(tool.state)"
+            aria-hidden="true"
           />
-          {{ tool.toolName }} · {{ toolStateLabel(tool.state) }}
-        </Badge>
+          <span>{{ tool.toolName }}</span>
+          <span
+            :class="
+              tool.state === 'error'
+                ? 'text-destructive/80'
+                : tool.state === 'running'
+                  ? 'text-primary/80'
+                  : 'text-muted-foreground'
+            "
+          >· {{ toolStateLabel(tool.state) }}</span>
+          <ChevronDownIcon v-if="isExpanded(tool)" class="size-3 opacity-70" aria-hidden="true" />
+          <ChevronRightIcon v-else class="size-3 opacity-70" aria-hidden="true" />
+        </button>
+        <span
+          v-else
+          class="inline-flex min-h-6 items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] leading-tight"
+          :class="toolChipClasses(tool.state)"
+        >
+          <component
+            :is="toolIcon(tool.state)"
+            :class="toolIconClasses(tool.state)"
+            aria-hidden="true"
+          />
+          <span>{{ tool.toolName }}</span>
+          <span
+            :class="
+              tool.state === 'error'
+                ? 'text-destructive/80'
+                : tool.state === 'running'
+                  ? 'text-primary/80'
+                  : 'text-muted-foreground'
+            "
+          >· {{ toolStateLabel(tool.state) }}</span>
+        </span>
       </template>
     </div>
 
