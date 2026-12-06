@@ -35,6 +35,12 @@ function base64ToArrayBuffer(b64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+function suspendAudioContext(): void {
+  if (audioCtx && audioCtx.state === "running") {
+    void audioCtx.suspend().catch(() => {});
+  }
+}
+
 export function stopSpeaking(): void {
   activeRunId += 1;
   if (activeSource) {
@@ -48,6 +54,7 @@ export function stopSpeaking(): void {
   }
   speakingKey.value = null;
   speakingLoading.value = false;
+  suspendAudioContext();
 }
 
 export async function speakText(
@@ -107,6 +114,8 @@ export async function speakText(
           speed: options.speed ?? null,
           language: options.language ?? null,
         });
+        // Prevent an unhandled rejection if playback is cancelled before `await pendingNext`.
+        void pendingNext.catch(() => {});
       }
 
       const decoded = await ctx.decodeAudioData(base64ToArrayBuffer(result.wavBase64));
@@ -119,6 +128,11 @@ export async function speakText(
         source.connect(ctx.destination);
         activeSource = source;
         source.onended = () => {
+          try {
+            source.disconnect();
+          } catch {
+            // already disconnected
+          }
           if (activeSource === source) {
             activeSource = null;
           }
@@ -137,6 +151,7 @@ export async function speakText(
     if (runId === activeRunId) {
       speakingKey.value = null;
       speakingLoading.value = false;
+      suspendAudioContext();
     }
   }
 }

@@ -34,25 +34,17 @@ import {
 } from "@lucide/vue";
 import type { WorkspaceInfo } from "@/contracts/types";
 import type { MessageKey } from "@/lib/i18n";
-import BrowserTool from "./BrowserTool.vue";
-import ChangesTool from "./ChangesTool.vue";
 import FilesTool from "./FilesTool.vue";
 
 /**
- * The terminal is the one tool whose code is not in the drawer's startup bundle.
- *
- * `TerminalTool.vue` pulls in xterm and its fit addon, and Terminal is OFF by
- * default (S5): most sessions never open a shell, so the editor, the parser and
- * the fonts it carries were downloaded and evaluated on every start for a pane
- * nobody asked for. A dynamic import moves that work to the moment the first
- * terminal pane mounts (S2 of `odd/tasks/drawer-responsiveness-oauth.md`), and the
- * dock needed no change: `DockPane.vue` already mounts `component` through `<component
- * :is>`, which renders an async component as soon as its chunk arrives.
- *
- * The other three stay eager on purpose: Files and Changes are the panes a session
- * opens first, and Browser coordinates its child webview with the drawer's first
- * paint — neither may wait for a second round-trip.
+ * Only `FilesTool` stays in the startup bundle — it is the default first pane
+ * and the `drawer-startup` test verifies the registry's eager/lazy split against
+ * it. Terminal, Document, Changes and Browser are code-split so xterm, the
+ * markdown editor, git diffing and the embedded browser controller are fetched
+ * only when a pane of that tool actually mounts.
  */
+const BrowserTool = defineAsyncComponent(() => import("./BrowserTool.vue"));
+const ChangesTool = defineAsyncComponent(() => import("./ChangesTool.vue"));
 const TerminalTool = defineAsyncComponent(() => import("./TerminalTool.vue"));
 const DocumentTool = defineAsyncComponent(() => import("./DocumentTool.vue"));
 

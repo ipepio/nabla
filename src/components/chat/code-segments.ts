@@ -179,9 +179,9 @@ function linesOf(text: string): Line[] {
   }
 }
 
-/** Only http(s) targets render as links; anything else stays inert text. */
+/** http(s) and `file://` targets render as links; anything else (e.g. `javascript:`) stays inert text. */
 function safeHref(href: string): string | null {
-  return /^https?:\/\//i.test(href) ? href : null;
+  return /^(?:https?|file):\/\//i.test(href) ? href : null;
 }
 
 /** Turns one inline-markdown match into the part it describes. */

@@ -30,6 +30,7 @@ const installing = ref(false);
 const error = ref<string | null>(null);
 const progress = ref<UpdateProgressEvent | null>(null);
 let unlistenProgress: (() => void) | null = null;
+let disposed = false;
 
 const progressPercent = computed<number | null>(() => {
   const p = progress.value;
@@ -69,6 +70,9 @@ async function handleInstall(): Promise<void> {
   };
   try {
     await installUpdate(props.info);
+    // On Linux `.deb`, `xdg-open` hands off to the OS package installer without
+    // exiting Nabla; unlock the dialog so the user is never stuck in a spinner.
+    installing.value = false;
   } catch (err) {
     error.value = commandErrorMessage(err);
     installing.value = false;
@@ -77,17 +81,27 @@ async function handleInstall(): Promise<void> {
 
 function openReleaseNotes(): void {
   if (props.info?.releaseUrl) {
-    void openExternalUrl(props.info.releaseUrl);
+    void openExternalUrl(props.info.releaseUrl).catch(() => {});
   }
 }
 
 onMounted(async () => {
-  unlistenProgress = await subscribeUpdaterProgress((ev) => {
-    progress.value = ev;
-  });
+  try {
+    const off = await subscribeUpdaterProgress((ev) => {
+      progress.value = ev;
+    });
+    if (disposed) {
+      off();
+      return;
+    }
+    unlistenProgress = off;
+  } catch {
+    // Progress events are best-effort; install still reports completion/error.
+  }
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   unlistenProgress?.();
   unlistenProgress = null;
 });

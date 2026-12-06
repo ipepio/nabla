@@ -29,7 +29,7 @@ jobs:
           - platform: windows-latest
             args: '--config src-tauri/tauri.bundle.conf.json --bundles nsis'
           - platform: ubuntu-24.04
-            args: '--config src-tauri/tauri.bundle.conf.json --bundles deb'
+            args: '--config src-tauri/tauri.bundle.conf.json --bundles deb,appimage'
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
 
@@ -67,6 +67,8 @@ jobs:
           patchelf
           python3-pip
           dpkg
+          libfuse2t64
+          squashfs-tools
 
       - name: Install Tauri CLI
         run: pnpm dlx @tauri-apps/cli --version || true
@@ -88,6 +90,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'Nabla ${{ github.ref_name }}'
@@ -95,8 +99,8 @@ jobs:
             Standalone installers with embedded Node 22 and the pi runtime —
             no external pi installation required. Assets: macOS Apple silicon
             (.dmg, unsigned: right-click → Open the first time) built locally
-            on the tag, plus Windows (.exe, NSIS) and Linux (.deb, amd64) built
-            by this tag's workflow.
+            on the tag, plus Windows (.exe, NSIS) and Linux (.deb & .AppImage,
+            amd64) built by this tag's workflow.
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -111,5 +115,6 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 30

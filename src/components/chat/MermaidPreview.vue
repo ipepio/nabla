@@ -152,12 +152,14 @@ async function render(options?: { resetView?: boolean }): Promise<void> {
 
   try {
     const svg = await enqueueRender(async () => {
+      if (disposed || currentId !== renderId) return "";
       const module = await configureMermaid(isDark.value);
+      if (disposed || currentId !== renderId) return "";
       const uid = `nabla-mermaid-${(nextDiagramSeq += 1)}`;
       const result = await module.render(uid, props.source);
       return result.svg;
     });
-    if (disposed || currentId !== renderId) return;
+    if (disposed || currentId !== renderId || svg === "") return;
 
     const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
     // The render may have been superseded between the creation and here: the blob
@@ -262,7 +264,7 @@ onBeforeUnmount(() => {
           {{ t("chat.mermaid.rendering") }}
         </p>
       </div>
-      <div v-show="view === 'code'">
+      <div v-if="view === 'code'">
         <CodeBlock language="mermaid" :source="source" />
       </div>
     </template>

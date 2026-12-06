@@ -34,7 +34,7 @@ import { artifactPaths } from "./artifact-paths";
  */
 const PREVIEW_LIMIT = 6;
 
-const props = defineProps<{ text: string }>();
+const props = defineProps<{ text: string; streaming?: boolean }>();
 
 /** The active workspace, provided by `App.vue`; empty when none is selected. */
 const root = inject<Ref<string>>("artifactRoot");
@@ -247,6 +247,18 @@ watch(
     reconcile();
   },
   { immediate: true },
+);
+
+// Retry paths that failed while the agent was still writing them once the turn
+// settles (the signature itself does not change when a file finishes landing on
+// disk).
+watch(
+  () => props.streaming,
+  (isStreaming, wasStreaming) => {
+    if (wasStreaming === true && !isStreaming && signature.value !== "") {
+      reconcile();
+    }
+  },
 );
 
 onBeforeUnmount(() => {

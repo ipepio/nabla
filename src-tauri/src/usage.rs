@@ -1122,26 +1122,62 @@ async fn fetch_antigravity_quota(home_dir: &Path) -> Option<ProviderQuotaSnapsho
     let agy_bin = crate::acp::catalog::find_in_path("agy")?;
 
     // Official non-interactive quota report (`agy -p /usage --output-format json`),
-    // same strategy CodexBar uses for agy >= 1.2.2.
+    // same strategy CodexBar uses for agy >= 1.2.2. Enforce the deadline inside
+    // the blocking task so a hung `agy` child is actually killed instead of
+    // leaking an orphaned process and thread on timeout.
     let bin = agy_bin.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&bin)
-            .args(["-p", "/usage", "--output-format", "json"])
+    let stdout_opt = tokio::task::spawn_blocking(move || -> Option<String> {
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.args(["-p", "/usage", "--output-format", "json"])
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .current_dir(std::env::temp_dir())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-    });
-
-    if let Ok(Ok(Ok(out))) = tokio::time::timeout(AGY_CLI_TIMEOUT, task).await
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(snap) = parse_antigravity_quota_response(&stdout) {
-            return Some(snap);
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let stdout_pipe = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if let Some(p) = stdout_pipe {
+                let _ = p.take(256 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = std::time::Instant::now() + AGY_CLI_TIMEOUT;
+        let success = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let bytes = reader.join().unwrap_or_default();
+        if success {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
         }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(stdout) = stdout_opt
+        && let Some(snap) = parse_antigravity_quota_response(&stdout)
+    {
+        return Some(snap);
     }
 
     // Fallback when `agy` is not signed in or `/usage` timed out.

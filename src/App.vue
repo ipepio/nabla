@@ -75,8 +75,19 @@ async function handlePaletteSelectSession(payload: {
 
 const activeWorkspace = ref<WorkspaceInfo | null>(null);
 // Right tools drawer (S6): collapsed by default; the chat header and the empty
-// state both expose the toggle, so it is reachable in every state.
+// state both expose the toggle, so it is reachable in every state. `toolsLoaded`
+// defers mounting `ResizableAside` and `ToolTabs` until the first open, while
+// `v-show` keeps them mounted afterwards so collapsing preserves Terminal PTYs
+// and Browser views.
 const toolsOpen = ref(false);
+const toolsLoaded = ref(false);
+watch(
+  toolsOpen,
+  (open) => {
+    if (open) toolsLoaded.value = true;
+  },
+  { immediate: true },
+);
 
 const workspaceRoot = computed(() => activeWorkspace.value?.path ?? '');
 provide('artifactRoot', workspaceRoot);
@@ -390,6 +401,7 @@ onBeforeUnmount(() => {
           from CSS.
         -->
         <ResizableAside
+          v-if="toolsLoaded"
           v-show="toolsOpen"
           v-slot="{ width, resetWidth }"
           :aria-label="t('tools.title')"

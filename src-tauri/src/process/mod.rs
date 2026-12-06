@@ -521,10 +521,21 @@ impl ProcessManager {
         model: SessionModel<'_>,
         cwd: &Path,
     ) -> Result<SpawnReport, ProcessError> {
-        // S3: one process per session. Checked before spawning, not after, so a
-        // second caller can never orphan a live child.
-        if lock(&self.sessions).contains_key(key) {
-            return Err(ProcessError::AlreadyRunning(key.to_string()));
+        // S3: one live process per session. If a previous child already crashed
+        // or stopped, evict its stale snapshot so reopening recovers cleanly
+        // instead of failing forever with `AlreadyRunning`.
+        {
+            let mut sessions = lock(&self.sessions);
+            if let Some(existing) = sessions.get(key) {
+                let live = matches!(
+                    *lock(&existing.status),
+                    RuntimeStatus::Spawning | RuntimeStatus::Ready
+                );
+                if live {
+                    return Err(ProcessError::AlreadyRunning(key.to_string()));
+                }
+                sessions.remove(key);
+            }
         }
         let mut attempt = 1;
         loop {
@@ -987,11 +998,20 @@ impl ProcessManager {
         }
     }
 
-    /// Ids of the sessions that currently have a registered child, sorted so
-    /// the answer is stable across calls. Reads the registry only: this never
-    /// spawns or touches a process (S5, `live_session_ids`).
+    /// Ids of the sessions that currently have a live child (`Spawning` or
+    /// `Ready`), sorted so the answer is stable across calls. Reads the registry
+    /// only: this never spawns or touches a process (S5, `live_session_ids`).
     pub fn live_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = lock(&self.sessions).keys().cloned().collect();
+        let mut ids: Vec<String> = lock(&self.sessions)
+            .iter()
+            .filter(|(_, session)| {
+                matches!(
+                    *lock(&session.status),
+                    RuntimeStatus::Spawning | RuntimeStatus::Ready
+                )
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         ids.sort();
         ids
     }

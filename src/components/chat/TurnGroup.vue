@@ -240,11 +240,13 @@ const notice = computed<string | null>(() => {
       v-if="live && liveAnswerText !== ''"
       role="assistant"
       :text="liveAnswerText"
+      :streaming="true"
     />
     <MessageBubble
       v-else-if="answer !== null"
       role="assistant"
       :text="answer.text"
+      :streaming="false"
     />
 
     <!-- S3/S4 of `turn-continuity.md`: the turn did not end on its own, so it

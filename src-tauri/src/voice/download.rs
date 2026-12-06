@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use std::io::Write;
 
 use super::catalog::{VoiceFileSpec, VoiceModelSpec, model_dir};
@@ -206,7 +205,7 @@ async fn run_download(
         }
         let part = dest.with_extension("part");
 
-        let resp = client
+        let mut resp = client
             .get(&file.url)
             .send()
             .await
@@ -228,37 +227,43 @@ async fn run_download(
 
         let mut file_downloaded: u64 = 0;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut stream = resp.bytes_stream();
 
-        while let Some(chunk_res) = stream.next().await {
-            if cancel.load(Ordering::SeqCst) {
-                drop(out);
-                let _ = std::fs::remove_file(&part);
-                return Err(DownloadFailure::Cancelled);
-            }
-            let chunk = chunk_res
-                .map_err(|e| DownloadFailure::Error(format!("stream error for {}: {e}", file.rel_path)))?;
-            out.write_all(&chunk)
-                .map_err(|e| DownloadFailure::Error(format!("write error for {}: {e}", file.rel_path)))?;
-            file_downloaded += chunk.len() as u64;
+        let stream_res: Result<(), DownloadFailure> = async {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| DownloadFailure::Error(format!("stream error for {}: {e}", file.rel_path)))?
+            {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(DownloadFailure::Cancelled);
+                }
+                out.write_all(&chunk)
+                    .map_err(|e| DownloadFailure::Error(format!("write error for {}: {e}", file.rel_path)))?;
+                file_downloaded += chunk.len() as u64;
 
-            if last_emit.elapsed() >= Duration::from_millis(150) {
-                last_emit = Instant::now();
-                sink(&VoiceDownloadProgress {
-                    model_id: spec.id.clone(),
-                    voice_id: voice_id.clone(),
-                    file_name: file.rel_path.clone(),
-                    downloaded_bytes: completed_bytes + file_downloaded,
-                    total_bytes: effective_total,
-                    status: "downloading".to_string(),
-                    error: None,
-                });
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    last_emit = Instant::now();
+                    sink(&VoiceDownloadProgress {
+                        model_id: spec.id.clone(),
+                        voice_id: voice_id.clone(),
+                        file_name: file.rel_path.clone(),
+                        downloaded_bytes: completed_bytes + file_downloaded,
+                        total_bytes: effective_total,
+                        status: "downloading".to_string(),
+                        error: None,
+                    });
+                }
             }
+            out.flush()
+                .map_err(|e| DownloadFailure::Error(format!("flush error: {e}")))?;
+            Ok(())
         }
-
-        out.flush()
-            .map_err(|e| DownloadFailure::Error(format!("flush error: {e}")))?;
+        .await;
         drop(out);
+        if let Err(err) = stream_res {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
 
         std::fs::rename(&part, &dest)
             .map_err(|e| DownloadFailure::Error(format!("cannot commit {}: {e}", file.rel_path)))?;

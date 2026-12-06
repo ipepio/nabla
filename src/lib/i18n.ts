@@ -12,7 +12,7 @@
 // message-format layer.
 import { ref, type Ref } from "vue";
 import en from "@/locales/en.json";
-import es from "@/locales/es.json";
+import type es from "@/locales/es.json";
 
 /** The locales the selector offers, in the order it shows them. */
 export const SUPPORTED_LOCALES = ["en", "es"] as const;
@@ -34,8 +34,15 @@ type ExactKeySet<A extends string, B extends string> = [A] extends [B]
   : never;
 export const LOCALE_KEYS_IN_SYNC: ExactKeySet<MessageKey, keyof typeof es> = true;
 
-/** One table per locale; the annotation is the missing-translation guard. */
-const messages: Record<Locale, MessageTable> = { en, es };
+/**
+ * Loaded message tables. English stays eager as the synchronous fallback; other
+ * locales load dynamically on boot (before mount) or when switched in Settings.
+ */
+const messages: Partial<Record<Locale, MessageTable>> = { en };
+const localeLoaders: Record<Exclude<Locale, "en">, () => Promise<{ default: MessageTable }>> = {
+  es: () => import("@/locales/es.json"),
+};
+let localeRequestSeq = 0;
 
 /**
  * Module state, as the i18n contract fixes it: every `t()` call reads this ref,
@@ -52,8 +59,24 @@ function isLocale(value: string): value is Locale {
  * back to English: `settings.json` is human-editable, and a typo there must never
  * leave the UI with no strings at all.
  */
-export function setLocale(next: Locale | string): void {
-  locale.value = isLocale(next) ? next : "en";
+export async function setLocale(next: Locale | string): Promise<void> {
+  const target: Locale = isLocale(next) ? next : "en";
+  const seq = ++localeRequestSeq;
+  if (target !== "en" && messages[target] === undefined) {
+    try {
+      const mod = await localeLoaders[target]();
+      messages[target] = mod.default;
+    } catch {
+      if (seq !== localeRequestSeq) return;
+      locale.value = "en";
+      if (typeof document !== "undefined") {
+        document.documentElement.lang = "en";
+      }
+      return;
+    }
+  }
+  if (seq !== localeRequestSeq) return;
+  locale.value = target;
   // Screen readers and hyphenation follow the document language, and the webview
   // launches with the one in index.html.
   if (typeof document !== "undefined") {
@@ -70,7 +93,8 @@ export function t(
   key: MessageKey,
   vars?: Record<string, string | number>,
 ): string {
-  const text = messages[locale.value][key];
+  const table = messages[locale.value] ?? en;
+  const text = table[key];
   if (vars === undefined) return text;
   return text.replace(/\{(\w+)\}/g, (placeholder, name: string) =>
     Object.prototype.hasOwnProperty.call(vars, name)

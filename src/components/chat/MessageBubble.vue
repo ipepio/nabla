@@ -28,6 +28,8 @@ const props = defineProps<{
   text: string;
   /** `HH:MM`, user turns only. */
   at?: string;
+  /** True while this assistant bubble is actively streaming. */
+  streaming?: boolean;
 }>();
 
 const copied = ref(false);
@@ -68,7 +70,7 @@ async function copyText() {
     >
       {{ text }}
     </div>
-    <ArtifactPreviews :text="text" />
+    <ArtifactPreviews :text="text" :streaming="streaming" />
     <div class="flex items-center gap-1 font-mono text-[10px] text-muted-foreground">
       <span v-if="at">{{ at }}</span>
       <Button
@@ -86,7 +88,7 @@ async function copyText() {
 
   <div v-else class="group/assistant-msg nabla-enter flex flex-col gap-1.5 text-[13px] leading-relaxed text-foreground">
     <AssistantText v-if="text !== ''" :text="text" chat-mermaid />
-    <ArtifactPreviews :text="text" />
+    <ArtifactPreviews :text="text" :streaming="streaming" />
     <div
       v-if="text !== ''"
       class="flex items-center gap-1 transition-opacity"

@@ -293,6 +293,8 @@ export interface AppSettings {
    * settings file written before this preference existed keeps showing them.
    */
   showChatPreviews?: boolean;
+  /** Model ids hidden from the composer picker (`Settings.hidden_models`). */
+  hiddenModels?: string[];
   /** Behavior controls for external ACP CLI sessions. */
   acp?: AcpPreferences;
 }

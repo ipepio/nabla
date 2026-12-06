@@ -38,7 +38,7 @@ import {
   fsWriteFile,
   revealFileInFileManager,
 } from "@/contracts/commands";
-import type { FsPreview } from "@/contracts/types";
+import type { FsPreview, WorkspaceInfo } from "@/contracts/types";
 import { t } from "@/lib/i18n";
 import {
   copyImageFromUrl,
@@ -69,6 +69,8 @@ const props = defineProps<{
   rootPath: string;
   /** Root-relative path of the file to preview. */
   relPath: string;
+  /** Active workspace owning this pane, forwarded when opening Document. */
+  workspace?: WorkspaceInfo | null;
   /** Whether the preview currently occupies the full height of the Files pane. */
   expanded?: boolean;
   /** True when rendered beside the Explorer tree in horizontal split mode. */
@@ -80,6 +82,8 @@ const emit = defineEmits<{
   (e: "close"): void;
   /** Toggle between split view and full-height preview. */
   (e: "toggleExpand"): void;
+  /** Fired after inline edit writes the file, so the tree updates its size. */
+  (e: "saved", payload: { relPath: string; sizeBytes: number }): void;
 }>();
 
 /** Maximum characters mounted in the DOM for text previews. */
@@ -101,6 +105,8 @@ const pathCopied = ref(false);
 
 const editing = ref(false);
 const editDraft = ref("");
+const editBaselineLf = ref("");
+const editOriginalCrlf = ref(false);
 const saving = ref(false);
 const saveError = ref<string | null>(null);
 const savedFlash = ref(false);
@@ -134,11 +140,14 @@ const canEdit = computed(() => {
   if (!p) return false;
   if (p.kind !== "text") return false;
   if (p.truncated) return false;
-  return (p.content?.length ?? 0) <= MAX_TEXT_CHARS;
+  const content = p.content ?? "";
+  // Refuse lossily decoded non-UTF-8 files so saving never corrupts bytes into U+FFFD.
+  if (content.includes("\uFFFD")) return false;
+  return content.length <= MAX_TEXT_CHARS;
 });
 
 const isDirty = computed(
-  () => editing.value && editDraft.value !== (preview.value?.content ?? ""),
+  () => editing.value && editDraft.value !== editBaselineLf.value,
 );
 
 const textSubMode = computed(() =>
@@ -364,12 +373,16 @@ function handleReveal(): void {
 
 function handleOpenDocument(): void {
   if (!canOpenInDocument.value) return;
-  openDocumentInDrawer(fullPath.value, null, enabledTools.value);
+  openDocumentInDrawer(fullPath.value, props.workspace ?? null, enabledTools.value);
 }
 
 function startEditing(): void {
   if (!canEdit.value) return;
-  editDraft.value = preview.value?.content ?? "";
+  const raw = preview.value?.content ?? "";
+  editOriginalCrlf.value = raw.includes("\r\n");
+  const normalized = raw.replace(/\r\n/g, "\n");
+  editBaselineLf.value = normalized;
+  editDraft.value = normalized;
   saveError.value = null;
   savedFlash.value = false;
   editing.value = true;
@@ -379,22 +392,44 @@ function startEditing(): void {
 }
 
 function cancelEditing(): void {
+  if (isDirty.value && !window.confirm(`${t("tools.preview.unsaved")}?`)) {
+    return;
+  }
   editing.value = false;
   saveError.value = null;
 }
 
+function handleClose(): void {
+  if (isDirty.value && !window.confirm(`${t("tools.preview.unsaved")}?`)) {
+    return;
+  }
+  emit("close");
+}
+
 async function saveEditing(exitAfterSave: boolean): Promise<void> {
-  if (!editing.value || saving.value) return;
+  if (!editing.value || saving.value || !isDirty.value) return;
   saving.value = true;
   saveError.value = null;
-  const content = editDraft.value;
+  const saveReqId = requestId;
+  const saveRoot = props.rootPath;
+  const saveRel = props.relPath;
+  const lfContent = editDraft.value;
+  const contentToWrite = editOriginalCrlf.value
+    ? lfContent.replace(/\n/g, "\r\n")
+    : lfContent;
   try {
-    const sizeBytes = await fsWriteFile(props.rootPath, props.relPath, content);
+    const sizeBytes = await fsWriteFile(saveRoot, saveRel, contentToWrite);
     if (disposed) return;
+    emit("saved", { relPath: saveRel, sizeBytes });
+    // Ignore stale save completions if the user already navigated to another file.
+    if (saveReqId !== requestId || saveRel !== props.relPath || saveRoot !== props.rootPath) {
+      return;
+    }
+    editBaselineLf.value = lfContent;
     if (preview.value) {
       preview.value = {
         ...preview.value,
-        content,
+        content: contentToWrite,
         sizeBytes,
         truncated: false,
       };
@@ -409,17 +444,17 @@ async function saveEditing(exitAfterSave: boolean): Promise<void> {
       editing.value = false;
     }
   } catch (error) {
-    if (disposed) return;
+    if (disposed || saveReqId !== requestId) return;
     saveError.value = commandErrorMessage(error);
   } finally {
-    if (!disposed) saving.value = false;
+    if (!disposed && saveReqId === requestId) saving.value = false;
   }
 }
 
 function handleEditorKeydown(event: KeyboardEvent): void {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
     event.preventDefault();
-    void saveEditing(false);
+    if (isDirty.value) void saveEditing(false);
     return;
   }
   if (event.key === "Escape" && !isDirty.value) {
@@ -430,6 +465,10 @@ function handleEditorKeydown(event: KeyboardEvent): void {
   if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault();
     const target = event.currentTarget as HTMLTextAreaElement;
+    // Prefer `execCommand('insertText')` to preserve native undo history.
+    if (typeof document !== "undefined" && document.execCommand?.("insertText", false, "  ")) {
+      return;
+    }
     const start = target.selectionStart;
     const end = target.selectionEnd;
     const next = `${editDraft.value.slice(0, start)}  ${editDraft.value.slice(end)}`;
@@ -721,7 +760,7 @@ onBeforeUnmount(() => {
         class="shrink-0"
         :aria-label="t('tools.preview.close')"
         :title="t('tools.preview.close')"
-        @click="emit('close')"
+        @click="handleClose"
       >
         <XIcon />
       </Button>
@@ -787,7 +826,7 @@ onBeforeUnmount(() => {
               v-if="textSubMode === 'markdown' && viewMode === 'rendered'"
               class="p-4 text-sm leading-relaxed text-foreground"
             >
-              <AssistantText :text="textBody.content" />
+              <AssistantText :text="textBody.content" :root-path="rootPath" />
             </div>
 
             <!-- CSV / TSV rendered table -->

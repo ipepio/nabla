@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount } from 'vue'
+import { onBeforeUnmount, watch } from 'vue'
 import type { SidebarProps } from '.'
 import { cn } from 'cn'
 import { Sheet, SheetContent } from '@/components/ui/sheet'
@@ -60,6 +60,13 @@ function onResizeKeyDown(event: KeyboardEvent) {
     resetWidth()
   }
 }
+
+watch([isMobile, state], ([mobile, nextState]) => {
+  if ((mobile || nextState === 'collapsed') && isResizing.value) {
+    setResizing(false)
+    document.body.style.userSelect = ''
+  }
+})
 
 onBeforeUnmount(() => {
   setResizing(false)

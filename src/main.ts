@@ -25,7 +25,7 @@ async function boot(): Promise<void> {
   try {
     const settings = await getSettings();
     rememberBootSettings(settings);
-    setLocale(settings.language);
+    await setLocale(settings.language);
   } catch {
     // English stays applied; the settings dialog reports read failures itself.
   }

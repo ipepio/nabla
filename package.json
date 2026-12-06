@@ -1,7 +1,7 @@
 {
   "name": "nabla",
   "private": true,
-  "version": "0.4.10",
+  "version": "0.4.11",
   "packageManager": "pnpm@12.18.0",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "prepare:pi-runtime": "node scripts/prepare-pi-runtime.mjs",
     "tauri": "tauri",
+    "tauri:dev:voice": "tauri dev --features local-voice",
     "tauri:build:standalone": "node scripts/prepare-pi-runtime.mjs && tauri build --config src-tauri/tauri.bundle.conf.json",
     "tauri:build:macos-dmg": "node scripts/build-macos-dmg.mjs"
   },
@@ -23,11 +24,9 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
     "cn": "^0.5.2",
     "mermaid": "12.4.1",
     "reka-ui": "^2.11.0",
-    "tailwind-merge": "^3.7.0",
     "vue": "^3.5.13"
   },
   "devDependencies": {

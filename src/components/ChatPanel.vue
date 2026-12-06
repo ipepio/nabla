@@ -622,6 +622,10 @@ const liveText = useThrottledText(
   streamingText,
   () => liveMessageId.value ?? null,
 );
+const liveReasoning = useThrottledText(
+  streamingReasoning,
+  () => liveMessageId.value ?? null,
+);
 const transcriptLoading = computed(() =>
   isTranscriptLoading(currentSession.value?.sessionId ?? null),
 );
@@ -935,7 +939,7 @@ const selectedModelContextWindow = computed<number | null>(() => {
 const estimatedContextTokens = computed(() =>
   estimateTokens([
     ...transcript.value.map((m) => m.text),
-    streamingText.value,
+    liveText.value,
   ]),
 );
 
@@ -947,7 +951,7 @@ const contextRatio = computed(() =>
 );
 
 const contextLabel = computed<string | null>(() => {
-  if (transcript.value.length === 0 && streamingText.value === "") return null;
+  if (transcript.value.length === 0 && liveText.value === "") return null;
   const used = formatCompactTokens(estimatedContextTokens.value);
   const limit = selectedModelContextWindow.value;
   return limit ? `~${used} / ${formatCompactTokens(limit)}` : `~${used} tok`;
@@ -1047,37 +1051,45 @@ const liveActivityLabel = computed<string>(() => {
   return t("chat.activity.waitingModel");
 });
 
-watch(agentWorking, (working, wasWorking) => {
-  if (working) {
-    if (turnStartedAt.value === null) {
-      turnStartedAt.value = Date.now();
-      turnElapsedSecs.value = 0;
+let lastWorkingSessionId: string | null = null;
+watch(
+  [agentWorking, () => currentSession.value?.sessionId ?? null] as const,
+  ([working, sid], [wasWorking, prevSid]) => {
+    const sameSession = sid !== null && sid === prevSid && sid === lastWorkingSessionId;
+    if (working) {
+      if (!sameSession || turnStartedAt.value === null) {
+        turnStartedAt.value = Date.now();
+        turnElapsedSecs.value = 0;
+      }
+      lastWorkingSessionId = sid;
+      if (elapsedTimer === null) {
+        elapsedTimer = window.setInterval(() => {
+          if (turnStartedAt.value !== null) {
+            turnElapsedSecs.value = Math.floor(
+              (Date.now() - turnStartedAt.value) / 1000,
+            );
+          }
+        }, 1000);
+      }
+    } else {
+      turnStartedAt.value = null;
+      if (elapsedTimer !== null) {
+        window.clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      // Only fire the completion notification when the SAME session transitions
+      // working -> idle (never when switching from a busy session to an idle one).
+      if (wasWorking && sameSession) {
+        void sendAppNotification(
+          "turnFinish",
+          t("notify.turnFinished.title"),
+          t("notify.turnFinished.body", { workspace: workspaceName.value }),
+        );
+      }
+      lastWorkingSessionId = null;
     }
-    if (elapsedTimer === null) {
-      elapsedTimer = window.setInterval(() => {
-        if (turnStartedAt.value !== null) {
-          turnElapsedSecs.value = Math.floor(
-            (Date.now() - turnStartedAt.value) / 1000,
-          );
-        }
-      }, 1000);
-    }
-  } else {
-    turnStartedAt.value = null;
-    if (elapsedTimer !== null) {
-      window.clearInterval(elapsedTimer);
-      elapsedTimer = null;
-    }
-    // Configurable OS notification when a background turn completes.
-    if (wasWorking) {
-      void sendAppNotification(
-        "turnFinish",
-        t("notify.turnFinished.title"),
-        t("notify.turnFinished.body", { workspace: workspaceName.value }),
-      );
-    }
-  }
-});
+  },
+);
 
 /**
  * The prompt can be sent right now: there is a workspace, something to say, and
@@ -1233,20 +1245,26 @@ const composerSlot = ref<HTMLElement | null>(null);
  * A settled question takes its half-typed text with it: the request is closed, so
  * keeping the text would only resurrect it on a request id that never returns.
  */
-watch(questions, (list, previous) => {
-  const live = new Set(list.map((question) => question.id));
-  for (const id of [...answerDrafts.keys()]) {
-    if (!live.has(id)) answerDrafts.delete(id);
-  }
-  const prevIds = new Set((previous ?? []).map((question) => question.id));
-  if (list.some((question) => !prevIds.has(question.id))) {
-    void sendAppNotification(
-      "question",
-      t("notify.question.title"),
-      t("notify.question.body", { workspace: workspaceName.value }),
-    );
-  }
-});
+watch(
+  [questions, () => currentSession.value?.sessionId ?? null] as const,
+  ([list, sid], [previous, prevSid]) => {
+    const live = new Set(list.map((question) => question.id));
+    for (const id of [...answerDrafts.keys()]) {
+      if (!live.has(id)) answerDrafts.delete(id);
+    }
+    // Switching onto a session that already had a pending question must not
+    // re-fire the OS notification as if a brand new question arrived.
+    if (sid !== prevSid) return;
+    const prevIds = new Set((previous ?? []).map((question) => question.id));
+    if (list.some((question) => !prevIds.has(question.id))) {
+      void sendAppNotification(
+        "question",
+        t("notify.question.title"),
+        t("notify.question.body", { workspace: workspaceName.value }),
+      );
+    }
+  },
+);
 
 /**
  * The queue stack shares the composer's ceiling, so it lines up with the box
@@ -1370,10 +1388,10 @@ function timeLabel(at: string | null): string {
 const transcriptSignature = computed(() =>
   [
     transcript.value.length,
-    // The painted tail, not the buffer's: the follow tracks what grew on screen,
+    // The painted tails, not the buffer's: the follow tracks what grew on screen,
     // so it steps with the throttle instead of once per delta.
     liveText.value.length,
-    streamingReasoning.value.length,
+    liveReasoning.value.length,
     tools.value.length,
     // A question that arrives grows the transcript too: it renders at the end of
     // the flow (S3), so a view glued to the bottom must follow it there.
@@ -1488,7 +1506,13 @@ async function refreshProviderModels(options: { force?: boolean } = {}) {
  * we learn about it. `force` because the store's answer is usually still fresh by
  * its own rule, and this read exists precisely to replace it.
  */
+const FOCUS_MODEL_REFRESH_TTL_MS = 30_000;
+let lastFocusModelRefresh = 0;
+
 function handleWindowFocus(): void {
+  const now = Date.now();
+  if (now - lastFocusModelRefresh < FOCUS_MODEL_REFRESH_TTL_MS) return;
+  lastFocusModelRefresh = now;
   void refreshProviderModels({ force: true });
 }
 
@@ -1977,6 +2001,10 @@ onUnmounted(() => {
   // Only the focus listener and the transcript listeners are ours: the
   // agent-event subscription belongs to the store and must survive a panel swap.
   window.removeEventListener("focus", handleWindowFocus);
+  if (exportTimer !== null) {
+    window.clearTimeout(exportTimer);
+    exportTimer = null;
+  }
   if (elapsedTimer !== null) {
     window.clearInterval(elapsedTimer);
     elapsedTimer = null;
@@ -2239,9 +2267,9 @@ onUnmounted(() => {
             :answer="group.answer"
             :live="group.live"
             :interruption="group.interruption"
-            :live-text="liveText"
-            :live-reasoning="streamingReasoning"
-            :live-message-id="liveMessageId"
+            :live-text="group.live ? liveText : ''"
+            :live-reasoning="group.live ? liveReasoning : ''"
+            :live-message-id="group.live ? liveMessageId : null"
             :live-tools="group.liveTools"
             :show-reasoning="showReasoning"
             :show-tool-details="showToolDetails"
@@ -2276,8 +2304,8 @@ onUnmounted(() => {
             :show-details="showToolDetails"
             :running-tools="runningTurnTools"
             :last-completed-tool="lastCompletedTurnTool"
-            :streaming-reasoning="streamingReasoning"
-            :streaming-text="streamingText"
+            :streaming-reasoning="liveReasoning"
+            :streaming-text="liveText"
             :active-subagents="activeSubagentList"
             @toggle-details="handleToggleLiveDetails"
           />

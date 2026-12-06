@@ -9,14 +9,16 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Emitter;
+
+static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API_URL: &str = "https://api.github.com/repos/ipepio/nabla/releases/latest";
@@ -58,23 +60,66 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn has_prerelease(raw: &str) -> bool {
+    let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    without_build.contains('-')
+}
+
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (parse_semver(latest), parse_semver(current)) {
-        (Some(l), Some(c)) => l > c,
+        (Some(l), Some(c)) if l != c => l > c,
+        // Stable `0.5.0` is newer than pre-release `0.5.0-rc.1`.
+        (Some(_), Some(_)) => !has_prerelease(latest) && has_prerelease(current),
         _ => false,
     }
+}
+
+fn validate_asset_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err("Refused invalid installer filename.".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn validate_download_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|_| "Refused invalid update download URL.".to_string())?;
+    let host_ok = parsed.scheme() == "https" && parsed.host_str() == Some("github.com");
+    let path_ok = parsed
+        .path()
+        .starts_with("/ipepio/nabla/releases/download/");
+    let has_traversal = parsed
+        .path_segments()
+        .is_none_or(|mut segs| segs.any(|s| s == ".." || s.is_empty()));
+    if !host_ok || !path_ok || has_traversal {
+        return Err("Refused untrusted update download URL.".to_string());
+    }
+    Ok(parsed)
 }
 
 fn pick_asset_for_target(
     assets: &[Value],
     os: &str,
     arch: &str,
+    prefer_appimage: bool,
 ) -> Option<(String, String, Option<u64>, Option<String>)> {
-    let preferred_suffixes: &[&str] = match (os, arch) {
-        ("macos", "aarch64") => &["_aarch64.dmg", ".dmg"],
-        ("macos", "x86_64") => &["_x64.dmg", ".dmg"],
-        ("windows", _) => &["-setup.exe", ".exe"],
-        ("linux", _) => &["_amd64.deb", ".deb"],
+    let preferred_suffixes: &[&str] = match (os, arch, prefer_appimage) {
+        ("macos", "aarch64", _) => &["_aarch64.dmg", ".dmg"],
+        ("macos", "x86_64", _) => &["_x64.dmg", ".dmg"],
+        ("windows", _, _) => &["-setup.exe", ".exe"],
+        ("linux", "aarch64", true) => &["_aarch64.appimage", "_arm64.appimage", "_arm64.deb"],
+        ("linux", "aarch64", false) => &["_arm64.deb", "_aarch64.appimage", "_arm64.appimage"],
+        ("linux", "x86_64", true) => &["_amd64.appimage", ".appimage", "_amd64.deb", ".deb"],
+        ("linux", "x86_64", false) => &["_amd64.deb", ".deb", "_amd64.appimage", ".appimage"],
         _ => &[],
     };
 
@@ -132,7 +177,13 @@ pub fn parse_release_payload(body: &str, current_version: &str) -> Result<Update
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let picked = pick_asset_for_target(assets, std::env::consts::OS, std::env::consts::ARCH);
+    let prefer_appimage = std::env::var_os("APPIMAGE").is_some();
+    let picked = pick_asset_for_target(
+        assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        prefer_appimage,
+    );
     let (asset_name, asset_url, asset_size, asset_sha256) = match picked {
         Some((n, u, s, h)) => (Some(n), Some(u), s, h),
         None => (None, None, None, None),
@@ -319,30 +370,70 @@ impl Sha256 {
     }
 }
 
+struct InstallGuard;
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        INSTALL_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
 pub async fn install_update(app: &tauri::AppHandle, info: &UpdateInfo) -> Result<(), String> {
-    let url = info
+    if INSTALL_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An update installation is already in progress.".to_string());
+    }
+    let _guard = InstallGuard;
+
+    let raw_url = info
         .asset_url
         .as_deref()
         .ok_or_else(|| "No installer asset available for this platform.".to_string())?;
-    let name = info
+    let raw_name = info
         .asset_name
         .as_deref()
         .ok_or_else(|| "Missing installer filename.".to_string())?;
-    if !url.starts_with("https://github.com/ipepio/nabla/releases/download/") {
-        return Err("Refused untrusted update download URL.".to_string());
-    }
+    let url = validate_download_url(raw_url)?;
+    let name = validate_asset_name(raw_name)?;
 
-    let tmp_dir = std::env::temp_dir().join("nabla-update");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("nabla-update-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("cannot create temp dir: {e}"))?;
     let dest_file = tmp_dir.join(name);
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects while downloading update.");
+        }
+        let target = attempt.url();
+        let allowed = target.scheme() == "https"
+            && matches!(
+                target.host_str(),
+                Some(
+                    "github.com"
+                        | "objects.githubusercontent.com"
+                        | "release-assets.githubusercontent.com"
+                )
+            );
+        if allowed {
+            attempt.follow()
+        } else {
+            attempt.error("Refused redirect to untrusted update host.")
+        }
+    });
+
     let client = reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
     emit_progress(app, "downloading", 0, info.asset_size, None);
-    let resp = client
+    let mut resp = client
         .get(url)
         .header("User-Agent", format!("Nabla/{CURRENT_VERSION}"))
         .send()
@@ -357,33 +448,49 @@ pub async fn install_update(app: &tauri::AppHandle, info: &UpdateInfo) -> Result
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_emitted: u64 = 0;
-    let mut stream = resp.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
-        file.write_all(&bytes)
-            .map_err(|e| format!("Write failed: {e}"))?;
-        hasher.update(&bytes);
-        downloaded += bytes.len() as u64;
-        if downloaded.saturating_sub(last_emitted) >= 256 * 1024 {
-            last_emitted = downloaded;
-            emit_progress(app, "downloading", downloaded, total, None);
+    let write_res: Result<(), String> = async {
+        while let Some(bytes) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Download interrupted: {e}"))?
+        {
+            file.write_all(&bytes)
+                .map_err(|e| format!("Write failed: {e}"))?;
+            hasher.update(&bytes);
+            downloaded += bytes.len() as u64;
+            if downloaded.saturating_sub(last_emitted) >= 256 * 1024 {
+                last_emitted = downloaded;
+                emit_progress(app, "downloading", downloaded, total, None);
+            }
         }
+        file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+        Ok(())
     }
-    file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+    .await;
     drop(file);
-    emit_progress(app, "verifying", downloaded, total, None);
+    if let Err(err) = write_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
 
+    emit_progress(app, "verifying", downloaded, total, None);
+    let actual = hasher.finalize_hex();
     if let Some(expected) = info.asset_sha256.as_deref() {
-        let actual = hasher.finalize_hex();
-        if actual != expected {
-            let _ = fs::remove_file(&dest_file);
+        let normalized = expected.trim().to_ascii_lowercase();
+        if normalized.len() != 64 || actual != normalized {
+            let _ = fs::remove_dir_all(&tmp_dir);
             return Err("Downloaded update failed SHA-256 verification.".to_string());
         }
     }
 
     emit_progress(app, "installing", downloaded, total, None);
-    apply_platform_installer(app, &dest_file, &tmp_dir)?;
+    let app_clone = app.clone();
+    let dest_clone = dest_file.clone();
+    let tmp_clone = tmp_dir.clone();
+    tokio::task::spawn_blocking(move || apply_platform_installer(&app_clone, &dest_clone, &tmp_clone))
+        .await
+        .map_err(|e| format!("Installer task failed: {e}"))??;
     Ok(())
 }
 
@@ -406,6 +513,9 @@ fn apply_platform_installer(
     tmp_dir: &Path,
 ) -> Result<(), String> {
     let mount_point = tmp_dir.join("mnt");
+    let _ = std::process::Command::new("hdiutil")
+        .args(["detach", "-force", mount_point.to_str().unwrap_or("")])
+        .status();
     let _ = fs::remove_dir_all(&mount_point);
     fs::create_dir_all(&mount_point).map_err(|e| format!("cannot create mount dir: {e}"))?;
 
@@ -495,12 +605,64 @@ fn apply_platform_installer(
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn apply_platform_installer(
-    _app: &tauri::AppHandle,
-    deb_path: &Path,
+    app: &tauri::AppHandle,
+    package_path: &Path,
     _tmp_dir: &Path,
 ) -> Result<(), String> {
+    let is_appimage = package_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".appimage"));
+
+    if is_appimage {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(package_path, fs::Permissions::from_mode(0o755));
+        }
+
+        if let Some(current_appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from)
+            && let Some(parent) = current_appimage.parent()
+        {
+            let staging = parent.join(".nabla-update.AppImage.new");
+            let backup = parent.join(".nabla-update.AppImage.old");
+            let _ = fs::remove_file(&staging);
+            let _ = fs::remove_file(&backup);
+
+            fs::copy(package_path, &staging)
+                .map_err(|e| format!("Could not stage new AppImage: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
+            }
+            if current_appimage.exists() {
+                fs::rename(&current_appimage, &backup)
+                    .map_err(|e| format!("Could not move current AppImage aside: {e}"))?;
+            }
+            if let Err(err) = fs::rename(&staging, &current_appimage) {
+                let _ = fs::rename(&backup, &current_appimage);
+                return Err(format!("Could not install new AppImage: {err}"));
+            }
+            let _ = fs::remove_file(&backup);
+            let _ = fs::remove_file(package_path);
+
+            emit_progress(app, "relaunching", 0, None, None);
+            let _ = std::process::Command::new(&current_appimage).spawn();
+            app.exit(0);
+            return Ok(());
+        }
+
+        emit_progress(app, "relaunching", 0, None, None);
+        std::process::Command::new(package_path)
+            .spawn()
+            .map_err(|e| format!("Could not launch downloaded AppImage: {e}"))?;
+        app.exit(0);
+        return Ok(());
+    }
+
     std::process::Command::new("xdg-open")
-        .arg(deb_path)
+        .arg(package_path)
         .spawn()
         .map_err(|e| format!("Could not open .deb package: {e}"))?;
     Ok(())
@@ -511,12 +673,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn semver_comparison_handles_v_prefix_and_ordering() {
+    fn semver_comparison_handles_v_prefix_prerelease_and_ordering() {
         assert!(is_newer_version("v0.5.0", "0.4.0"));
         assert!(is_newer_version("0.4.1", "0.4.0"));
         assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(is_newer_version("0.5.0", "0.5.0-rc.1"));
+        assert!(!is_newer_version("0.5.0-rc.1", "0.5.0"));
         assert!(!is_newer_version("0.4.0", "0.4.0"));
         assert!(!is_newer_version("0.3.9", "0.4.0"));
+    }
+
+    #[test]
+    fn updater_validation_rejects_traversal_and_untrusted_urls() {
+        assert!(validate_asset_name("Nabla_0.5.0_amd64.deb").is_ok());
+        assert!(validate_asset_name("../evil.deb").is_err());
+        assert!(validate_asset_name("/etc/passwd").is_err());
+        assert!(validate_asset_name("sub/file.deb").is_err());
+
+        assert!(
+            validate_download_url(
+                "https://github.com/ipepio/nabla/releases/download/v0.5.0/Nabla_0.5.0_amd64.deb"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://github.com/ipepio/nabla/releases/download/../../other/repo/evil.deb"
+            )
+            .is_err()
+        );
+        assert!(validate_download_url("https://evil.example/file.deb").is_err());
     }
 
     #[test]
@@ -549,6 +735,31 @@ mod tests {
         assert_eq!(info.latest_version, "0.5.0");
         assert!(info.asset_name.is_some());
         assert!(info.asset_url.is_some());
+    }
+
+    #[test]
+    fn picks_appimage_or_deb_on_linux_depending_on_runtime() {
+        let assets: Vec<Value> = serde_json::from_str(
+            r#"[
+                {
+                    "name": "Nabla_0.5.0_amd64.deb",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/Nabla_0.5.0_amd64.deb",
+                    "size": 95000000
+                },
+                {
+                    "name": "Nabla_0.5.0_amd64.AppImage",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/Nabla_0.5.0_amd64.AppImage",
+                    "size": 98000000
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let deb = pick_asset_for_target(&assets, "linux", "x86_64", false).unwrap();
+        assert_eq!(deb.0, "Nabla_0.5.0_amd64.deb");
+
+        let appimage = pick_asset_for_target(&assets, "linux", "x86_64", true).unwrap();
+        assert_eq!(appimage.0, "Nabla_0.5.0_amd64.AppImage");
     }
 
     #[test]

@@ -495,7 +495,7 @@ async function loadPreferences() {
     // `chat-preferences-and-queue.md`: same rule for the two chat toggles, which
     // live in the shared module so the chat reads the same values.
     setMode(loaded.theme);
-    setLocale(loaded.language);
+    await setLocale(loaded.language);
     applyPreferences(loaded);
     // S3 of `web-search.md`: the two text fields of the pane are drafts, so they
     // are seeded from what the file just answered — on every open, which is also
@@ -924,7 +924,7 @@ async function handleLanguageChange(next: string) {
   try {
     const current = await getSettings();
     settings.value = await saveSettings({ ...current, language: next });
-    setLocale(next);
+    await setLocale(next);
   } catch (cause) {
     error.value = commandErrorMessage(cause);
   } finally {

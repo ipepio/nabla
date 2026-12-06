@@ -37,6 +37,8 @@ import FilePreview from "./FilePreview.vue";
 import { formatBytes } from "./format";
 
 const props = defineProps<{
+  /** Dock pane instance id, so split panes on the same root never cross-talk. */
+  paneId?: string;
   /**
    * The absolute folder this pane browses. Empty means "no workspace yet", the
    * same face this pane had before the dock existed.
@@ -134,13 +136,19 @@ async function revealOpenTarget(target: FilesOpenTarget): Promise<void> {
   if (target.rootPath !== props.rootPath || target.seq <= lastHandledTargetSeq) {
     return;
   }
+  if (target.paneId && props.paneId && target.paneId !== props.paneId) {
+    return;
+  }
   lastHandledTargetSeq = target.seq;
   if (childrenByPath.value[ROOT] === undefined) {
     await loadDir(ROOT);
     if (disposed) return;
   }
   const cleanRel = target.relPath.replace(/^\/+|\/+$/g, "");
-  if (cleanRel === "") return;
+  if (cleanRel === "") {
+    if (target.kind === "dir") previewExpanded.value = false;
+    return;
+  }
 
   const segments = cleanRel.split("/").filter((seg) => seg !== "");
   const dirsToExpand =
@@ -245,9 +253,12 @@ function clearFilter(): void {
   filterOpen.value = false;
 }
 
+let stopSplitDrag: (() => void) | null = null;
+
 function handleSplitPointerDown(event: PointerEvent): void {
   if (event.button !== 0 || previewExpanded.value) return;
   event.preventDefault();
+  stopSplitDrag?.();
   draggingSplit.value = true;
   const horizontal = isSideBySide.value;
   const move = (e: PointerEvent) => {
@@ -269,7 +280,9 @@ function handleSplitPointerDown(event: PointerEvent): void {
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", up);
     window.removeEventListener("pointercancel", up);
+    if (stopSplitDrag === up) stopSplitDrag = null;
   };
+  stopSplitDrag = up;
   window.addEventListener("pointermove", move);
   window.addEventListener("pointerup", up);
   window.addEventListener("pointercancel", up);
@@ -293,6 +306,18 @@ function handleSplitKeydown(event: KeyboardEvent): void {
       treeRatio.value = Math.min(80, treeRatio.value + 5);
     }
   }
+}
+
+function handleFileSaved(payload: { relPath: string; sizeBytes: number }): void {
+  const slash = payload.relPath.lastIndexOf("/");
+  const parent = slash === -1 ? ROOT : payload.relPath.slice(0, slash);
+  const siblings = childrenByPath.value[parent];
+  if (!siblings) return;
+  const idx = siblings.findIndex((entry) => entry.path === payload.relPath);
+  if (idx === -1) return;
+  const next = [...siblings];
+  next[idx] = { ...next[idx], sizeBytes: payload.sizeBytes };
+  childrenByPath.value[parent] = next;
 }
 
 function closePreview(): void {
@@ -465,6 +490,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  stopSplitDrag?.();
+  stopSplitDrag = null;
   resizeObserver?.disconnect();
   resizeObserver = null;
 });
@@ -710,9 +737,11 @@ onBeforeUnmount(() => {
           <FilePreview
             :root-path="rootPath"
             :rel-path="selectedPath"
+            :workspace="workspace"
             :expanded="previewExpanded"
             :side-by-side="isSideBySide"
             @close="closePreview"
+            @saved="handleFileSaved"
             @toggle-expand="previewExpanded = !previewExpanded"
           />
         </div>

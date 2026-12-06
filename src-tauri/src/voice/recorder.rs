@@ -99,6 +99,10 @@ fn capture_thread(
 
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
+    // Cap recording buffer at 5 minutes of mono audio (~57 MB at 48 kHz) so a
+    // forgotten mic capture cannot exhaust RAM, and use `try_lock` inside the
+    // real-time audio callback to avoid blocking the OS audio thread.
+    let max_samples = (sample_rate as usize).saturating_mul(300);
     let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(
         (sample_rate as usize) * 10,
     )));
@@ -111,7 +115,7 @@ fn capture_thread(
         cpal::SampleFormat::F32 => device.build_input_stream(
             &supported.into(),
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                push_mono_f32(&buf_clone, data, channels);
+                push_mono_f32(&buf_clone, data, channels, max_samples);
             },
             err_fn,
             None,
@@ -119,8 +123,11 @@ fn capture_thread(
         cpal::SampleFormat::I16 => device.build_input_stream(
             &supported.into(),
             move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                if let Ok(mut out) = buf_clone.lock() {
+                if let Ok(mut out) = buf_clone.try_lock() {
                     for frame in data.chunks(channels.max(1)) {
+                        if out.len() >= max_samples {
+                            break;
+                        }
                         let sum: f32 = frame.iter().map(|&s| (s as f32) / 32768.0).sum();
                         out.push(sum / (frame.len().max(1) as f32));
                     }
@@ -132,8 +139,11 @@ fn capture_thread(
         cpal::SampleFormat::U16 => device.build_input_stream(
             &supported.into(),
             move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                if let Ok(mut out) = buf_clone.lock() {
+                if let Ok(mut out) = buf_clone.try_lock() {
                     for frame in data.chunks(channels.max(1)) {
+                        if out.len() >= max_samples {
+                            break;
+                        }
                         let sum: f32 = frame
                             .iter()
                             .map(|&s| ((s as f32) - 32768.0) / 32768.0)
@@ -178,10 +188,13 @@ fn capture_thread(
     }
 }
 
-fn push_mono_f32(dest: &Mutex<Vec<f32>>, data: &[f32], channels: usize) {
-    if let Ok(mut out) = dest.lock() {
+fn push_mono_f32(dest: &Mutex<Vec<f32>>, data: &[f32], channels: usize, max_samples: usize) {
+    if let Ok(mut out) = dest.try_lock() {
         let ch = channels.max(1);
         for frame in data.chunks(ch) {
+            if out.len() >= max_samples {
+                break;
+            }
             let sum: f32 = frame.iter().copied().sum();
             out.push(sum / (frame.len().max(1) as f32));
         }

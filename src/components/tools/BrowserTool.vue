@@ -396,7 +396,7 @@ let sentRectView: string | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let overlayObserver: MutationObserver | null = null;
 let reconcileTimer: number | null = null;
-const RECONCILE_MS = 200;
+const RECONCILE_MS = 1000;
 
 /**
  * How long a layout TRANSITION keeps the rect sampled. A transition animates the
@@ -520,10 +520,10 @@ function urlForget(viewId: string): void {
  * close it — the opaque rectangle over the chat. `embed_close` closes by LABEL for
  * exactly that case, and it takes the page's popups with it.
  */
-function healDeadPane(): void {
+async function healDeadPane(): Promise<void> {
   if (!hasTabs.value) return;
   status.value = null;
-  void closeAllViews();
+  await closeAllViews();
   debugLog("browser pane: dropping dead pane views (closed by label)");
   if (disposed || !surfaceVisible.value) return;
   void createTab();
@@ -731,6 +731,21 @@ function onTransitionSignal(event: TransitionEvent): void {
   if (burstTimer === null) burstTick();
 }
 
+function onAncestorScroll(event: Event): void {
+  const target = event.target;
+  // Ignore scrolls inside unrelated panes (chat transcript, sidebar, file tree):
+  // only an ancestor containing `bodyEl` can move the embedded webview's rect.
+  if (
+    target instanceof Node &&
+    bodyEl.value !== null &&
+    target !== document &&
+    !target.contains(bodyEl.value)
+  ) {
+    return;
+  }
+  scheduleBounds();
+}
+
 function watchLayout(): void {
   unwatchLayout();
   if (typeof ResizeObserver !== "undefined") {
@@ -744,12 +759,13 @@ function watchLayout(): void {
     }
   }
   if (typeof MutationObserver !== "undefined" && document.body !== null) {
+    // Modal portals (Reka Dialog / AlertDialog / CommandPalette) mount as direct
+    // children of `document.body`; observing `subtree: false` avoids running
+    // `querySelector` on every chat streaming text mutation.
     overlayObserver = new MutationObserver(refreshOverlayState);
     overlayObserver.observe(document.body, {
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["role", "data-state", "data-slot"],
+      subtree: false,
     });
     refreshOverlayState();
   }
@@ -759,6 +775,7 @@ function watchLayout(): void {
   reconcileTimer = window.setInterval(() => {
     if (
       disposed ||
+      document.visibilityState !== "visible" ||
       creating.value ||
       !surfaceVisible.value ||
       activeViewId.value === null
@@ -770,7 +787,7 @@ function watchLayout(): void {
   window.addEventListener("resize", onLayoutSignal);
   // Capture: `scroll` does not bubble, and an ancestor scrolling moves the body
   // rect without resizing it.
-  window.addEventListener("scroll", scheduleBounds, true);
+  window.addEventListener("scroll", onAncestorScroll, true);
   // Capture again: a transition inside any ancestor moves this pane, and the
   // observers above only report size changes.
   for (const type of ["transitionrun", "transitionend"] as const) {
@@ -792,7 +809,7 @@ function unwatchLayout(): void {
     reconcileTimer = null;
   }
   window.removeEventListener("resize", onLayoutSignal);
-  window.removeEventListener("scroll", scheduleBounds, true);
+  window.removeEventListener("scroll", onAncestorScroll, true);
   for (const type of ["transitionrun", "transitionend"] as const) {
     document.removeEventListener(type, onTransitionSignal, true);
   }

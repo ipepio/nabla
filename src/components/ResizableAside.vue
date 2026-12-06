@@ -134,13 +134,26 @@ function onKeyDown(event: KeyboardEvent): void {
   width.value = clampWidth(candidate);
 }
 
+let parentResizeObserver: ResizeObserver | null = null;
+
 onMounted(() => {
   handleViewportResize();
   window.addEventListener("resize", handleViewportResize);
+  const parent = asideEl.value?.parentElement;
+  if (parent && typeof ResizeObserver !== "undefined") {
+    // React when the left sidebar resizes and shrinks the shared flex row so
+    // the chat column never gets crushed below `CHAT_MIN_WIDTH`.
+    parentResizeObserver = new ResizeObserver(() => {
+      handleViewportResize();
+    });
+    parentResizeObserver.observe(parent);
+  }
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("resize", handleViewportResize);
+  parentResizeObserver?.disconnect();
+  parentResizeObserver = null;
   // The drag can end without a pointerup (unmount mid-gesture, lost capture).
   document.body.style.userSelect = "";
 });

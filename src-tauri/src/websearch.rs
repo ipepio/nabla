@@ -327,31 +327,41 @@ impl Searcher for SearxngSearcher {
 /// `authorization` is the header already built for this instance, moved into the
 /// thread because that is what it ends up as: a borrowed string could not outlive
 /// the call.
+fn shared_search_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(SEARCH_TIMEOUT)
+            .build()
+            .map_err(|error| format!("could not build the search client: {error}"))
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// Runs inside `tokio::task::spawn_blocking` (from `mcp_server`) or a sync test,
+/// reusing the active Tokio handle when available and falling back to a small
+/// thread-local runtime only when called outside Tokio.
 fn fetch(endpoint: &str, authorization: Option<&str>) -> Result<String, String> {
     let url = endpoint.to_string();
     let authorization = authorization.map(str::to_string);
-    let handle = std::thread::Builder::new()
-        .name("nabla-web-search".to_string())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| format!("could not start the search runtime: {error}"))?;
-            runtime.block_on(async move { get_json(&url, authorization.as_deref()).await })
-        })
-        .map_err(|error| format!("could not start the search thread: {error}"))?;
-    handle
-        .join()
-        .map_err(|_| "the search thread stopped without an answer".to_string())?
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return handle.block_on(async move { get_json(&url, authorization.as_deref()).await });
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start the search runtime: {error}"))?;
+    runtime.block_on(async move { get_json(&url, authorization.as_deref()).await })
 }
 
 /// The request itself: one JSON GET with [`SEARCH_TIMEOUT`] as the whole budget,
 /// and the `Authorization` header when one was configured.
 async fn get_json(url: &str, authorization: Option<&str>) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(SEARCH_TIMEOUT)
-        .build()
-        .map_err(|error| format!("could not build the search client: {error}"))?;
+    let client = shared_search_client()?;
     let mut request = client
         .get(url)
         .header("Accept", "application/json")

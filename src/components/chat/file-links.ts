@@ -142,11 +142,15 @@ export function extractFilePathCandidate(raw: string): string | null {
 
   // Unwrap `file://` links, reject all other URI schemes (http, https, mailto, etc.).
   if (/^file:\/\//i.test(text)) {
-    text = text.replace(/^file:\/\//i, "");
+    text = text.replace(/^file:\/\/(?:localhost)?/i, "");
     try {
       text = decodeURIComponent(text);
     } catch {
-      // Keep raw decoded text if percent-encoding is malformed.
+      // Keep raw text if percent-encoding is malformed.
+    }
+    // Normalize Windows drive URI `/C:/foo` -> `C:/foo`.
+    if (/^\/[a-zA-Z]:\//.test(text)) {
+      text = text.slice(1);
     }
   } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text) || /^mailto:/i.test(text)) {
     return null;
@@ -161,27 +165,35 @@ export function extractFilePathCandidate(raw: string): string | null {
   }
   if (text === "" || text === "/" || text === "." || text === "..") return null;
 
-  // Reject whitespace, shell globs, flags, template/code tokens, and control chars.
-  if (/[\s*?<>|"'`$;()[\]{}!=]/.test(text)) return null;
+  // Reject newlines, shell globs, flags, template/code punctuation and control chars.
+  if (/[\r\n\t*?<>|"'`$;{}=!]/.test(text)) return null;
   if (text.startsWith("-")) return null;
   // Reject bare numeric ratios/dates like `1920/1080` or `2026/12/06`.
   if (/^\d+(?:\/\d+)+$/.test(text)) return null;
 
   const hasSlash = text.includes("/") || text.includes("\\");
+  const dot = text.lastIndexOf(".");
+  const lastSlash = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+  const hasKnownExt =
+    dot > lastSlash + 1 &&
+    dot < text.length - 1 &&
+    KNOWN_EXTENSIONS.has(text.slice(dot + 1).toLowerCase());
+
+  if (text.includes(" ")) {
+    // Allow spaces only when it clearly ends in a known file extension (e.g.
+    // `my report.pdf`, `docs/file (1).png`) so commands like `npm run render`
+    // or prose snippets are still rejected.
+    if (!hasKnownExt) return null;
+    return text;
+  }
+
   if (hasSlash) {
-    // Must contain at least one alphanumeric segment character.
     if (!/[a-zA-Z0-9]/.test(text)) return null;
-    // Reject obvious CLI subcommand pairs like `foo/bar`? No — `out/poster.png`,
-    // `nabla-lauch/src`, `docs/brief.md` all have slashes and are valid paths.
     return text;
   }
 
   if (KNOWN_BASENAMES.has(text)) return text;
-
-  const dot = text.lastIndexOf(".");
-  if (dot <= 0 || dot === text.length - 1) return null;
-  const ext = text.slice(dot + 1).toLowerCase();
-  if (!KNOWN_EXTENSIONS.has(ext)) return null;
+  if (!hasKnownExt) return null;
   return text;
 }
 

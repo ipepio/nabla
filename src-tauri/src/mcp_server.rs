@@ -1716,12 +1716,91 @@ fn subagent_run_result(driver: &dyn WebviewDriver, id: &Value, arguments: &Value
         }
     }
     cmd.arg(task);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if out.status.success() {
+    const SUBAGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+    const SUBAGENT_MAX_BYTES: usize = 512 * 1024;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return tool_result(
+                id,
+                &format!("failed to spawn subagent `{}`: {err}", profile.name),
+                true,
+            );
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(SUBAGENT_MAX_BYTES as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(SUBAGENT_MAX_BYTES as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + SUBAGENT_TIMEOUT;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        let pgid = child.id() as libc::pid_t;
+                        if pgid > 0 {
+                            unsafe {
+                                libc::killpg(pgid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!(
+                        "subagent `{}` timed out after {}s",
+                        profile.name,
+                        SUBAGENT_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("subagent `{}` wait failed: {err}", profile.name));
+            }
+        }
+    };
+
+    let out_bytes = stdout_reader.join().unwrap_or_default();
+    let err_bytes = stderr_reader.join().unwrap_or_default();
+    match exit_status {
+        Ok(status) => {
+            let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
+            let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
+            if status.success() {
                 let body = if stdout.is_empty() {
                     "(subagent completed with empty output)".to_string()
                 } else {
@@ -1735,17 +1814,13 @@ fn subagent_run_result(driver: &dyn WebviewDriver, id: &Value, arguments: &Value
                     &format!(
                         "subagent `{}` failed (exit {:?}): {msg}",
                         profile.name,
-                        out.status.code()
+                        status.code()
                     ),
                     true,
                 )
             }
         }
-        Err(err) => tool_result(
-            id,
-            &format!("failed to spawn subagent `{}`: {err}", profile.name),
-            true,
-        ),
+        Err(msg) => tool_result(id, &msg, true),
     }
 }
 
@@ -4361,25 +4436,47 @@ async fn handle_post(
         );
     };
 
-    match &parsed {
+    let state_for_blocking = Arc::clone(&state);
+    let dispatched = tokio::task::spawn_blocking(move || match &parsed {
         // A batch answers with the batch of its non-notification messages, and
         // with nothing at all when every one of them was a notification.
         Value::Array(messages) => {
             let answers: Vec<Value> = messages
                 .iter()
                 .filter_map(|message| {
-                    dispatch(state.driver.as_ref(), state.search.as_ref(), message)
+                    dispatch(
+                        state_for_blocking.driver.as_ref(),
+                        state_for_blocking.search.as_ref(),
+                        message,
+                    )
                 })
                 .collect();
             if answers.is_empty() {
-                return accepted(&state);
+                None
+            } else {
+                Some(Value::Array(answers))
             }
-            json_response(StatusCode::OK, &Value::Array(answers), &state)
         }
-        message => match dispatch(state.driver.as_ref(), state.search.as_ref(), message) {
-            Some(answer) => json_response(StatusCode::OK, &answer, &state),
-            None => accepted(&state),
-        },
+        message => dispatch(
+            state_for_blocking.driver.as_ref(),
+            state_for_blocking.search.as_ref(),
+            message,
+        ),
+    })
+    .await;
+
+    match dispatched {
+        Ok(Some(answer)) => json_response(StatusCode::OK, &answer, &state),
+        Ok(None) => accepted(&state),
+        Err(err) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32603, "message": format!("dispatch task failed: {err}") },
+            }),
+            &state,
+        ),
     }
 }
 
@@ -4450,6 +4547,126 @@ async fn handle_delete(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// Command + arguments used by ACP agents that speak stdio MCP to reach Nabla's
+/// local HTTP MCP endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdioBridgeInvocation {
+    pub program: std::path::PathBuf,
+    pub args: Vec<String>,
+}
+
+const MCP_STDIO_BRIDGE_MJS: &str = r#"import { createInterface } from "node:readline";
+
+const url = process.env.NABLA_MCP_URL;
+const token = process.env.NABLA_MCP_TOKEN;
+if (!url || !token) {
+  process.stderr.write("nabla mcp-stdio-bridge: missing NABLA_MCP_URL or NABLA_MCP_TOKEN\n");
+  process.exit(1);
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+async function forward(trimmed) {
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${token}`,
+      },
+      body: trimmed,
+      signal: AbortSignal.timeout(300_000),
+    });
+    const body = await resp.text();
+    if (resp.status === 202 || body.trim() === "") return;
+    let compact;
+    try {
+      compact = JSON.stringify(JSON.parse(body));
+    } catch {
+      compact = body.trim().replace(/\r?\n/g, " ");
+    }
+    process.stdout.write(`${compact}\n`);
+  } catch (err) {
+    try {
+      const req = JSON.parse(trimmed);
+      if (req && req.id !== undefined && req.id !== null) {
+        const frame = JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: {
+            code: -32000,
+            message: `nabla mcp bridge request failed: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        });
+        process.stdout.write(`${frame}\n`);
+      }
+    } catch {
+      // Ignore malformed non-JSON lines.
+    }
+  }
+}
+
+let queue = Promise.resolve();
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  queue = queue.then(() => forward(trimmed));
+});
+rl.on("close", () => {
+  queue.finally(() => process.exit(0));
+});
+"#;
+
+fn materialize_node_stdio_bridge_script() -> Option<std::path::PathBuf> {
+    let dir = crate::pi_runtime::agent_dir()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let target = dir.join("nabla-mcp-stdio-bridge.mjs");
+    if let Ok(existing) = std::fs::read_to_string(&target)
+        && existing == MCP_STDIO_BRIDGE_MJS
+    {
+        return Some(target);
+    }
+    let tmp = dir.join(format!(
+        "nabla-mcp-stdio-bridge.{}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, MCP_STDIO_BRIDGE_MJS).is_err() {
+        return None;
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        // Another thread/process may have landed the file concurrently.
+        if let Ok(existing) = std::fs::read_to_string(&target)
+            && existing == MCP_STDIO_BRIDGE_MJS
+        {
+            return Some(target);
+        }
+        return None;
+    }
+    Some(target)
+}
+
+/// Resolves the lightest stdio MCP bridge command available: prefers a tiny
+/// Node.js ESM bridge script (avoiding re-spawning the full desktop binary per
+/// ACP session) and falls back to `current_exe --mcp-stdio-bridge`.
+pub fn resolve_stdio_bridge_invocation() -> Option<StdioBridgeInvocation> {
+    if let Some(node) = crate::pi_runtime::resolve_node()
+        && let Some(script) = materialize_node_stdio_bridge_script()
+    {
+        return Some(StdioBridgeInvocation {
+            program: node,
+            args: vec![script.to_string_lossy().to_string()],
+        });
+    }
+    std::env::current_exe().ok().map(|exe| StdioBridgeInvocation {
+        program: exe,
+        args: vec![STDIO_BRIDGE_FLAG.to_string()],
+    })
 }
 
 /// Headless stdio-to-HTTP MCP bridge (`nabla --mcp-stdio-bridge`).

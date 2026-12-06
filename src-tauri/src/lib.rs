@@ -554,7 +554,10 @@ pub fn run() {
                 // failure leaves an entry that can never connect again, which is
                 // the only trace it leaves.
                 let _ = commands::unregister_mcp_server(&state);
+                state.runtime.stop_all();
                 state.acp.stop_all();
+                state.shells.close_all();
+                state.cli.stop_all();
                 state.embeds.close_all(app);
             }
         });

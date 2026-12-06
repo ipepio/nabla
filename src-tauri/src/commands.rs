@@ -1484,98 +1484,102 @@ pub async fn start_session(
 /// anything is sent, because a silent model switch is exactly what the feature
 /// refuses.
 #[tauri::command]
-pub fn send_prompt(
+pub async fn send_prompt(
     state: State<'_, AppState>,
     workspace_id: i64,
     session_id: i64,
     text: String,
     images: Option<Vec<PromptImage>>,
 ) -> Result<(), String> {
-    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
-    let key = session_id.to_string();
-    let row = session_row_by_id(&state.store, &key)?;
-    set_active_session_path(&state, &row.pi_session_path);
+    let store = state.store.clone();
+    let runtime = state.runtime.clone();
+    let acp = state.acp.clone();
+    let config_dir = state.config_dir.clone();
+    let active_session_path = Arc::clone(&state.active_session_path);
+    let mcp_endpoint = state.mcp_endpoint.clone();
+    let mcp_registration = Arc::clone(&state.mcp_registration);
+    let models_file = models_path(&state);
+    let catalog_file = catalog_path(&state);
+    let credentials_file = credentials_path(&state);
 
-    // v8: routing belongs to the session, not to the selector. A global model
-    // change must never move an existing conversation to another engine.
-    let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
-    if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
-        let workspace = workspace_by_id(&state.store, workspace_id)?;
-        // A core child and an ACP child must never write the same JSONL at once.
-        let _ = state.runtime.stop_and_wait(&key);
-        // The persisted pair of THIS session decides the wire model. A global
-        // effort is never re-applied here: it belongs to new sessions, not to a
-        // conversation that already chose its own.
-        let live = align_acp_live(
-            &state.store,
-            &state.acp,
-            &state.config_dir,
-            &key,
-            &row,
-            &pair,
-        )?;
-        if !live {
-            let wire_model = crate::acp::catalog::resolve_wire_model(
-                agent_id,
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_session_in_workspace(&store, workspace_id, session_id)?;
+        let key = session_id.to_string();
+        let row = session_row_by_id(&store, &key)?;
+        if let Ok(mut guard) = active_session_path.lock() {
+            *guard = Some(PathBuf::from(&row.pi_session_path));
+        }
+
+        // v8: routing belongs to the session, not to the selector. A global model
+        // change must never move an existing conversation to another engine.
+        let pair = resolve_session_model_pair(&store, &config_dir, &row)?;
+        if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
+            let workspace = workspace_by_id(&store, workspace_id)?;
+            // A core child and an ACP child must never write the same JSONL at once.
+            let _ = runtime.stop_and_wait(&key);
+            let live = align_acp_live(&store, &acp, &config_dir, &key, &row, &pair)?;
+            if !live {
+                let wire_model =
+                    crate::acp::catalog::resolve_wire_model(agent_id, &pair.model, None);
+                acp.spawn_session(
+                    &key,
+                    agent_id,
+                    &wire_model,
+                    Path::new(&workspace.path),
+                    PathBuf::from(&row.pi_session_path),
+                    mcp_endpoint.as_ref(),
+                )?;
+            }
+            let img_pairs: Vec<(String, String)> = images
+                .unwrap_or_default()
+                .into_iter()
+                .map(|img| (img.data, img.mime_type))
+                .collect();
+            let _ = store.touch_session(session_id);
+            let _ = store.touch_workspace(workspace_id);
+            return acp.send_prompt(&key, text, img_pairs);
+        }
+
+        // Returning to a core Nabla model after ACP wrote turns (or if session started on ACP):
+        // reload the core process on the updated Pi v3 JSONL so it inherits the full conversation.
+        if acp.has_session(&key) {
+            acp.stop_session(&key);
+        }
+        let dirty = acp.take_dirty_for_core(&key);
+        if dirty
+            || runtime.status(&key).is_none()
+            || !align_core_live(&store, &runtime, &key, &row, &pair)?
+        {
+            reload_core_session_sync(
+                &store,
+                &runtime,
+                &config_dir,
+                &mcp_registration,
+                workspace_id,
+                session_id,
+                &pair.provider,
                 &pair.model,
-                None,
-            );
-            state.acp.spawn_session(
-                &key,
-                agent_id,
-                &wire_model,
-                Path::new(&workspace.path),
-                PathBuf::from(&row.pi_session_path),
-                state.mcp_endpoint.as_ref(),
             )?;
         }
-        let img_pairs: Vec<(String, String)> = images
-            .unwrap_or_default()
-            .into_iter()
-            .map(|img| (img.data, img.mime_type))
-            .collect();
-        let _ = state.store.touch_session(session_id);
-        let _ = state.store.touch_workspace(workspace_id);
-        return state.acp.send_prompt(&key, text, img_pairs);
-    }
 
-    // Returning to a core Nabla model after ACP wrote turns (or if session started on ACP):
-    // reload the core process on the updated Pi v3 JSONL so it inherits the full conversation.
-    if state.acp.has_session(&key) {
-        state.acp.stop_session(&key);
-    }
-    let dirty = state.acp.take_dirty_for_core(&key);
-    if dirty
-        || state.runtime.status(&key).is_none()
-        || !align_core_live(&state.store, &state.runtime, &key, &row, &pair)?
-    {
-        reload_core_session_sync(
-            &state.store,
-            &state.runtime,
-            &state.config_dir,
-            &state.mcp_registration,
+        let paths = ImageCapabilityPaths {
+            config_dir: &config_dir,
+            models: &models_file,
+            catalog: &catalog_file,
+            credentials: &credentials_file,
+        };
+        send_prompt_for(
+            &store,
+            &paths,
+            &runtime,
             workspace_id,
             session_id,
-            &pair.provider,
-            &pair.model,
-        )?;
-    }
-
-    let paths = ImageCapabilityPaths {
-        config_dir: &state.config_dir,
-        models: &models_path(&state),
-        catalog: &catalog_path(&state),
-        credentials: &credentials_path(&state),
-    };
-    send_prompt_for(
-        &state.store,
-        &paths,
-        &state.runtime,
-        workspace_id,
-        session_id,
-        text,
-        images.unwrap_or_default(),
-    )
+            text,
+            images.unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|err| format!("send_prompt task failed: {err}"))?
 }
 
 /// S1 of `composer-image-input.md`: reads one image the human picked or dropped.
@@ -1596,16 +1600,24 @@ pub fn read_image_attachment(path: String) -> Result<ImageAttachment, String> {
 /// path a webview produced becomes document text, and it answers text rather than
 /// the PDF's bytes.
 #[tauri::command]
-pub fn read_pdf_attachment(path: String) -> Result<PdfAttachment, String> {
-    crate::pdf_input::read_pdf_attachment(Path::new(&path)).map_err(display_err)
+pub async fn read_pdf_attachment(path: String) -> Result<PdfAttachment, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::pdf_input::read_pdf_attachment(Path::new(&path)).map_err(display_err)
+    })
+    .await
+    .map_err(|err| format!("pdf task failed: {err}"))?
 }
 
 /// Reads and classifies any regular file the human picked or dropped for the
 /// composer: inline images, extracted PDFs, office/text files, or path-backed
 /// binary references.
 #[tauri::command]
-pub fn read_file_attachment(path: String) -> Result<FileAttachment, String> {
-    file_input::read_file_attachment(Path::new(&path)).map_err(display_err)
+pub async fn read_file_attachment(path: String) -> Result<FileAttachment, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        file_input::read_file_attachment(Path::new(&path)).map_err(display_err)
+    })
+    .await
+    .map_err(|err| format!("attachment task failed: {err}"))?
 }
 
 /// The files the image-capability preflight reads. Grouped so the helper that
@@ -2707,21 +2719,27 @@ pub fn answer_ui_request(
 /// session survives the stop. Only a child that does not settle is killed (that
 /// wait and its bound live in `ProcessManager::abort_and_wait`).
 #[tauri::command]
-pub fn stop_session(
+pub async fn stop_session(
     state: State<'_, AppState>,
     workspace_id: i64,
     session_id: i64,
 ) -> Result<(), String> {
-    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
-    let key = session_id.to_string();
-    if state.acp.has_session(&key) {
-        return state.acp.cancel_turn(&key);
-    }
-    state
-        .runtime
-        .abort_and_wait(&key)
-        .map(|_| ())
-        .map_err(display_err)
+    let store = state.store.clone();
+    let acp = state.acp.clone();
+    let runtime = state.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_session_in_workspace(&store, workspace_id, session_id)?;
+        let key = session_id.to_string();
+        if acp.has_session(&key) {
+            return acp.cancel_turn(&key);
+        }
+        runtime
+            .abort_and_wait(&key)
+            .map(|_| ())
+            .map_err(display_err)
+    })
+    .await
+    .map_err(|err| format!("stop_session task failed: {err}"))?
 }
 
 /// Live status of the session's pi process (S4): what the UI polls after a crash
@@ -2856,9 +2874,17 @@ fn delete_session_core(
 /// stopped, the transcript is archived under the app data dir, and the index row
 /// is removed. Returns whether a row was removed.
 #[tauri::command]
-pub fn delete_session(state: State<'_, AppState>, session_id: i64) -> Result<bool, String> {
-    state.acp.stop_session(&session_id.to_string());
-    delete_session_core(&state.store, &state.runtime, &state.data_dir, session_id)
+pub async fn delete_session(state: State<'_, AppState>, session_id: i64) -> Result<bool, String> {
+    let store = state.store.clone();
+    let runtime = state.runtime.clone();
+    let acp = state.acp.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        acp.stop_session(&session_id.to_string());
+        delete_session_core(&store, &runtime, &data_dir, session_id)
+    })
+    .await
+    .map_err(|err| format!("delete_session task failed: {err}"))?
 }
 
 // ── session lifecycle seam (S1, S3, S5) ────────────────────────────────────
@@ -3281,11 +3307,14 @@ fn session_transcript_for(
 }
 
 #[tauri::command]
-pub fn session_transcript(
+pub async fn session_transcript(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<TranscriptMessage>, String> {
-    session_transcript_for(&state.store, &session_id)
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || session_transcript_for(&store, &session_id))
+        .await
+        .map_err(|err| format!("transcript task failed: {err}"))?
 }
 
 // ── subagent sessions (H3 of `subagent-helpers.md`) ─────────────────────────
@@ -3743,10 +3772,13 @@ pub fn live_session_ids(state: State<'_, AppState>) -> Result<Vec<String>, Strin
 // ── ACP (Agent Client Protocol) commands ───────────────────────────────────
 
 #[tauri::command]
-pub fn acp_list_agents(
+pub async fn acp_list_agents(
     state: State<'_, AppState>,
 ) -> Result<Vec<crate::acp::catalog::AcpAgentStatus>, String> {
-    Ok(crate::acp::catalog::list_agents(&state.data_dir))
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::acp::catalog::list_agents(&data_dir))
+        .await
+        .map_err(|err| format!("acp catalog task failed: {err}"))
 }
 
 #[tauri::command]
@@ -3887,18 +3919,23 @@ pub async fn install_update(
 /// bounded output. The allowlist, the argv-only spawn and the kill on timeout
 /// live in `cli`, so no command can bypass them.
 #[tauri::command]
-pub fn pi_cli_run(
+pub async fn pi_cli_run(
     state: State<'_, AppState>,
     args: Vec<String>,
     timeout_ms: Option<u64>,
 ) -> Result<PiCliResult, String> {
-    let settings = settings::load(&settings_path(&state)).map_err(display_err)?;
-    // The binary resolution is the one the runtime already uses (S1):
-    // `settings.pi_binary`, never a path invented here.
-    let timeout = timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_millis(cli::DEFAULT_TIMEOUT_MS));
-    cli::run(&args, timeout, &settings.pi_binary).map_err(display_err)
+    let settings_file = settings_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = settings::load(&settings_file).map_err(display_err)?;
+        // The binary resolution is the one the runtime already uses (S1):
+        // `settings.pi_binary`, never a path invented here.
+        let timeout = timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_millis(cli::DEFAULT_TIMEOUT_MS));
+        cli::run(&args, timeout, &settings.pi_binary).map_err(display_err)
+    })
+    .await
+    .map_err(|err| format!("pi cli task failed: {err}"))?
 }
 
 /// S3: starts an interactive `pi` invocation — the OAuth device-code login — and
@@ -3933,17 +3970,25 @@ pub fn pi_cli_stop(state: State<'_, AppState>, cli_session_id: String) -> Result
 /// S4: the typed account state of one provider, read from pi's own answer.
 /// Credentials stay in pi's `auth.json`: this command never sees a secret.
 #[tauri::command]
-pub fn pi_auth_check(state: State<'_, AppState>, provider: String) -> Result<PiAuthStatus, String> {
-    let settings = settings::load(&settings_path(&state)).map_err(display_err)?;
-    let result = cli::run(
-        &cli::auth_check_args(&provider),
-        Duration::from_millis(cli::DEFAULT_TIMEOUT_MS),
-        &settings.pi_binary,
-    )
-    .map_err(display_err)?;
-    // A probe that ran out of time says nothing about the account: report it as
-    // unknown instead of inventing a login state.
-    Ok(cli::auth_status_from_result(&provider, &result))
+pub async fn pi_auth_check(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<PiAuthStatus, String> {
+    let settings_file = settings_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = settings::load(&settings_file).map_err(display_err)?;
+        let result = cli::run(
+            &cli::auth_check_args(&provider),
+            Duration::from_millis(cli::DEFAULT_TIMEOUT_MS),
+            &settings.pi_binary,
+        )
+        .map_err(display_err)?;
+        // A probe that ran out of time says nothing about the account: report it as
+        // unknown instead of inventing a login state.
+        Ok(cli::auth_status_from_result(&provider, &result))
+    })
+    .await
+    .map_err(|err| format!("auth check task failed: {err}"))?
 }
 
 /// R1/S2 of `providers-pane-refinements.md`: the typed account state of many
@@ -3959,20 +4004,26 @@ pub fn pi_auth_check(state: State<'_, AppState>, provider: String) -> Result<PiA
 /// it observed. The return shape is unchanged on purpose, so the UI keeps reading
 /// one contract.
 #[tauri::command]
-pub fn pi_auth_check_many(
+pub async fn pi_auth_check_many(
     state: State<'_, AppState>,
     providers: Vec<String>,
 ) -> Result<Vec<PiAuthStatus>, String> {
-    let settings = settings::load(&settings_path(&state)).map_err(display_err)?;
-    let statuses = cli::auth_check_many(
-        &providers,
-        Duration::from_millis(cli::DEFAULT_TIMEOUT_MS),
-        &settings.pi_binary,
-    );
-    // After the probe, never before: the pane gets its answer even if the store
-    // is busy or broken.
-    persist_provider_statuses(&state.store, &statuses);
-    Ok(statuses)
+    let settings_file = settings_path(&state);
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = settings::load(&settings_file).map_err(display_err)?;
+        let statuses = cli::auth_check_many(
+            &providers,
+            Duration::from_millis(cli::DEFAULT_TIMEOUT_MS),
+            &settings.pi_binary,
+        );
+        // After the probe, never before: the pane gets its answer even if the store
+        // is busy or broken.
+        persist_provider_statuses(&store, &statuses);
+        Ok(statuses)
+    })
+    .await
+    .map_err(|err| format!("auth check task failed: {err}"))?
 }
 
 /// S5: the account state the last probe left behind, read straight from
@@ -4082,57 +4133,89 @@ fn stderr_or_none(stderr: &str) -> String {
     }
 }
 
+fn mcp_call_with_settings(
+    settings_file: &Path,
+    args: &[String],
+    timeout_ms: u64,
+) -> Result<PiCliResult, String> {
+    let settings = settings::load(settings_file).map_err(display_err)?;
+    cli::run(args, Duration::from_millis(timeout_ms), &settings.pi_binary).map_err(display_err)
+}
+
 /// S1: the MCP pane's listing, read from pi.
 #[tauri::command]
-pub fn mcp_list(state: State<'_, AppState>) -> Result<Vec<McpServerSummary>, String> {
-    let result = mcp_call(&state, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
-    mcp_list_from(&result)
+pub async fn mcp_list(state: State<'_, AppState>) -> Result<Vec<McpServerSummary>, String> {
+    let settings_file = settings_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = mcp_call_with_settings(&settings_file, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
+        mcp_list_from(&result)
+    })
+    .await
+    .map_err(|err| format!("mcp list task failed: {err}"))?
 }
 
 /// S1: adds or replaces a server with the argv `mcp::add_args` builds, then
 /// answers the refreshed listing so the pane never paints a stale row.
 #[tauri::command]
-pub fn mcp_add(
+pub async fn mcp_add(
     state: State<'_, AppState>,
     draft: McpAddDraft,
 ) -> Result<Vec<McpServerSummary>, String> {
     let args = mcp::add_args(&draft).map_err(display_err)?;
-    // Adding writes a config file, so the generic deadline is right here: it is
-    // not the listing, which connects to every server.
-    let result = mcp_call(&state, &args, cli::DEFAULT_TIMEOUT_MS)?;
-    check_mcp_mutation(&result, "add")?;
-    let listed = mcp_call(&state, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
-    mcp_list_from(&listed)
+    let settings_file = settings_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Adding writes a config file, so the generic deadline is right here: it is
+        // not the listing, which connects to every server.
+        let result = mcp_call_with_settings(&settings_file, &args, cli::DEFAULT_TIMEOUT_MS)?;
+        check_mcp_mutation(&result, "add")?;
+        let listed =
+            mcp_call_with_settings(&settings_file, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
+        mcp_list_from(&listed)
+    })
+    .await
+    .map_err(|err| format!("mcp add task failed: {err}"))?
 }
 
 /// S1: removes a server from the file named by its scope.
 #[tauri::command]
-pub fn mcp_remove(
+pub async fn mcp_remove(
     state: State<'_, AppState>,
     name: String,
     scope: McpScope,
 ) -> Result<Vec<McpServerSummary>, String> {
     let args = mcp::remove_args(&name, scope).map_err(display_err)?;
-    let result = mcp_call(&state, &args, cli::DEFAULT_TIMEOUT_MS)?;
-    check_mcp_mutation(&result, "remove")?;
-    let listed = mcp_call(&state, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
-    mcp_list_from(&listed)
+    let settings_file = settings_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = mcp_call_with_settings(&settings_file, &args, cli::DEFAULT_TIMEOUT_MS)?;
+        check_mcp_mutation(&result, "remove")?;
+        let listed =
+            mcp_call_with_settings(&settings_file, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
+        mcp_list_from(&listed)
+    })
+    .await
+    .map_err(|err| format!("mcp remove task failed: {err}"))?
 }
 
 /// S1: deletes the stored OAuth credential of one server. pi keeps the server in
 /// `mcp.json`; only its sign-in is gone, so the refreshed list paints the entry
 /// as needing a sign-in again.
 #[tauri::command]
-pub fn mcp_logout(
+pub async fn mcp_logout(
     state: State<'_, AppState>,
     name: String,
     scope: McpScope,
 ) -> Result<Vec<McpServerSummary>, String> {
     let args = mcp::logout_args(&name, scope).map_err(display_err)?;
-    let result = mcp_call(&state, &args, cli::DEFAULT_TIMEOUT_MS)?;
-    check_mcp_mutation(&result, "logout")?;
-    let listed = mcp_call(&state, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
-    mcp_list_from(&listed)
+    let settings_file = settings_path(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = mcp_call_with_settings(&settings_file, &args, cli::DEFAULT_TIMEOUT_MS)?;
+        check_mcp_mutation(&result, "logout")?;
+        let listed =
+            mcp_call_with_settings(&settings_file, &mcp::list_args(), mcp::LIST_TIMEOUT_MS)?;
+        mcp_list_from(&listed)
+    })
+    .await
+    .map_err(|err| format!("mcp logout task failed: {err}"))?
 }
 
 /// S1: the file a scope addresses, as an absolute path. Nothing is created: pi
@@ -4246,8 +4329,12 @@ pub fn fs_read_preview_bytes(
 /// The frontend treats any error here as "use the webview fallback": the message
 /// is for a human reading a log, never for a caller to parse.
 #[tauri::command]
-pub fn fs_copy_image_to_clipboard(workspace: String, rel_path: String) -> Result<(), String> {
-    crate::workspace::copy_image_to_clipboard(&workspace, &rel_path)
+pub async fn fs_copy_image_to_clipboard(workspace: String, rel_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace::copy_image_to_clipboard(&workspace, &rel_path)
+    })
+    .await
+    .map_err(|err| format!("clipboard task failed: {err}"))?
 }
 
 /// Writes UTF-8 text to an existing workspace-contained file (inline editor in Files).
@@ -4268,15 +4355,19 @@ pub fn fs_resolve_entry(
 /// F1: the Changes tab's list, from `git status --porcelain=v1 -z`. A folder
 /// that is not a repository answers an empty list.
 #[tauri::command]
-pub fn git_status(workspace: String) -> Result<Vec<GitEntry>, String> {
-    crate::workspace::git_status(&workspace)
+pub async fn git_status(workspace: String) -> Result<Vec<GitEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::workspace::git_status(&workspace))
+        .await
+        .map_err(|err| format!("git status task failed: {err}"))?
 }
 
 /// F1: one file against `HEAD`, with untracked files shown as an added block and
 /// the answer capped at 512 KiB.
 #[tauri::command]
-pub fn git_diff(workspace: String, path: String) -> Result<String, String> {
-    crate::workspace::git_diff(&workspace, &path)
+pub async fn git_diff(workspace: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::workspace::git_diff(&workspace, &path))
+        .await
+        .map_err(|err| format!("git diff task failed: {err}"))?
 }
 
 // ── F2 of `tool-drawer-and-mcp.md`: the workspace terminal ──────────────────
@@ -4728,20 +4819,25 @@ pub async fn search_sessions(
 }
 
 fn extract_searchable_jsonl_text(path: &std::path::Path, title: Option<&str>) -> String {
+    use std::io::{BufRead, BufReader};
     let mut out = String::new();
     if let Some(t) = title {
         out.push_str(t);
         out.push('\n');
     }
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return out;
     };
+    let reader = BufReader::new(file);
     const MAX_INDEXED_CHARS: usize = 64_000;
-    for line in raw.lines() {
+    for line_res in reader.lines() {
         if out.len() >= MAX_INDEXED_CHARS {
             break;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
         let msg = value.get("message").unwrap_or(&value);
@@ -4824,90 +4920,103 @@ pub struct WorktreeRemoveResult {
 
 /// Lists git worktrees associated with `workspace_id`.
 #[tauri::command]
-pub fn worktree_list(
+pub async fn worktree_list(
     state: State<'_, AppState>,
     workspace_id: i64,
 ) -> Result<crate::worktrees::WorktreeListResult, String> {
-    let ws = workspace_by_id(&state.store, workspace_id)?;
-    crate::worktrees::list_worktrees(Path::new(&ws.path))
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ws = workspace_by_id(&store, workspace_id)?;
+        crate::worktrees::list_worktrees(Path::new(&ws.path))
+    })
+    .await
+    .map_err(|err| format!("worktree list task failed: {err}"))?
 }
 
 /// Creates a new git worktree in `../<repo>-worktrees/<branch-slug>` and
 /// registers it as a workspace in Nabla's store.
 #[tauri::command]
-pub fn worktree_create(
+pub async fn worktree_create(
     state: State<'_, AppState>,
     workspace_id: i64,
     branch: String,
     base_ref: Option<String>,
 ) -> Result<WorktreeCreateResult, String> {
-    let parent = workspace_by_id(&state.store, workspace_id)?;
-    let wt = crate::worktrees::create_worktree(
-        Path::new(&parent.path),
-        &branch,
-        base_ref.as_deref(),
-    )?;
-    let repo_label = crate::worktrees::list_worktrees(Path::new(&parent.path))
-        .ok()
-        .and_then(|l| l.repo_name)
-        .unwrap_or_else(|| parent.name.clone());
-    let branch_label = wt.branch.as_deref().unwrap_or(branch.trim());
-    let display_name = format!("{repo_label} · {branch_label}");
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = workspace_by_id(&store, workspace_id)?;
+        let wt = crate::worktrees::create_worktree(
+            Path::new(&parent.path),
+            &branch,
+            base_ref.as_deref(),
+        )?;
+        let repo_label = crate::worktrees::list_worktrees(Path::new(&parent.path))
+            .ok()
+            .and_then(|l| l.repo_name)
+            .unwrap_or_else(|| parent.name.clone());
+        let branch_label = wt.branch.as_deref().unwrap_or(branch.trim());
+        let display_name = format!("{repo_label} · {branch_label}");
 
-    let workspace = match state.store.add_workspace(&wt.path, Some(&display_name)) {
-        Ok(created) => created,
-        Err(_) => state
-            .store
-            .list_workspaces()
-            .map_err(display_err)?
-            .into_iter()
-            .find(|w| w.path == wt.path)
-            .ok_or_else(|| format!("Failed to register worktree workspace `{}`", wt.path))?,
-    };
-    Ok(WorktreeCreateResult {
-        worktree: wt,
-        workspace,
+        let workspace = match store.add_workspace(&wt.path, Some(&display_name)) {
+            Ok(created) => created,
+            Err(_) => store
+                .list_workspaces()
+                .map_err(display_err)?
+                .into_iter()
+                .find(|w| w.path == wt.path)
+                .ok_or_else(|| format!("Failed to register worktree workspace `{}`", wt.path))?,
+        };
+        Ok(WorktreeCreateResult {
+            worktree: wt,
+            workspace,
+        })
     })
+    .await
+    .map_err(|err| format!("worktree create task failed: {err}"))?
 }
 
 /// Removes a linked git worktree, optionally stopping its Docker Compose stack
 /// first, and deletes its registered workspace row from Nabla if present.
 #[tauri::command]
-pub fn worktree_remove(
+pub async fn worktree_remove(
     state: State<'_, AppState>,
     workspace_id: i64,
     worktree_path: String,
     stop_docker: bool,
     force: bool,
 ) -> Result<WorktreeRemoveResult, String> {
-    let parent = workspace_by_id(&state.store, workspace_id)?;
-    let outcome = crate::worktrees::remove_worktree(
-        Path::new(&parent.path),
-        Path::new(&worktree_path),
-        stop_docker,
-        force,
-    )?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let parent = workspace_by_id(&store, workspace_id)?;
+        let outcome = crate::worktrees::remove_worktree(
+            Path::new(&parent.path),
+            Path::new(&worktree_path),
+            stop_docker,
+            force,
+        )?;
 
-    let removed_workspace_id = state
-        .store
-        .list_workspaces()
-        .ok()
-        .and_then(|list| {
-            list.into_iter().find(|w| {
-                w.path == outcome.removed_path || w.path == worktree_path
+        let removed_workspace_id = store
+            .list_workspaces()
+            .ok()
+            .and_then(|list| {
+                list.into_iter().find(|w| {
+                    w.path == outcome.removed_path || w.path == worktree_path
+                })
             })
-        })
-        .map(|ws| {
-            let _ = state.store.remove_workspace(ws.id);
-            ws.id
-        });
+            .map(|ws| {
+                let _ = store.remove_workspace(ws.id);
+                ws.id
+            });
 
-    Ok(WorktreeRemoveResult {
-        removed_path: outcome.removed_path,
-        docker_stopped: outcome.docker_stopped,
-        docker_note: outcome.docker_note,
-        removed_workspace_id,
+        Ok(WorktreeRemoveResult {
+            removed_path: outcome.removed_path,
+            docker_stopped: outcome.docker_stopped,
+            docker_note: outcome.docker_note,
+            removed_workspace_id,
+        })
     })
+    .await
+    .map_err(|err| format!("worktree remove task failed: {err}"))?
 }
 
 /// Sends a best-effort native OS notification (macOS `osascript`, argv-only).
@@ -5042,16 +5151,20 @@ pub fn doc_create_temp(state: State<'_, AppState>) -> Result<String, String> {
 
 /// Exports a Markdown file to `.docx` (embedding local PNG/JPEG images).
 #[tauri::command]
-pub fn export_docx_file(input: String, output: Option<String>) -> Result<String, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err("input path must not be empty".to_string());
-    }
-    let out = crate::docx_export::export_markdown_to_docx(
-        trimmed,
-        output.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    )?;
-    Ok(out.display().to_string())
+pub async fn export_docx_file(input: String, output: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("input path must not be empty".to_string());
+        }
+        let out = crate::docx_export::export_markdown_to_docx(
+            trimmed,
+            output.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )?;
+        Ok(out.display().to_string())
+    })
+    .await
+    .map_err(|err| format!("docx export task failed: {err}"))?
 }
 
 /// Lists or FTS5-searches persistent agent memories from `<data_dir>/memory.db`.
@@ -5291,10 +5404,11 @@ pub async fn voice_record_stop_and_transcribe(
             "No STT model selected. Download and activate one in Settings → Voice.".to_string(),
         );
     }
-    let (samples, sample_rate) = state.voice_recorder.stop()?;
+    let recorder = Arc::clone(&state.voice_recorder);
     let stt = Arc::clone(&state.voice_stt);
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let (samples, sample_rate) = recorder.stop()?;
         stt.transcribe_samples(&data_dir, &model_id, &samples, sample_rate)
     })
     .await

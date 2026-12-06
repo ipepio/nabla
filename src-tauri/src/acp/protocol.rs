@@ -4,11 +4,9 @@
 //! notifications to and from Nabla's `AgentEvent` stream so the Vue webview
 //! renders ACP sessions identically to core Nabla sessions.
 
-use std::path::Path;
-
 use serde_json::{Value, json};
 
-use crate::mcp_server::Endpoint;
+use crate::mcp_server::{Endpoint, StdioBridgeInvocation};
 use crate::rpc::{AgentEvent, AssistantMessageEvent, StopReason};
 
 /// ACP protocol version currently implemented (integer `1` per ACP spec).
@@ -78,7 +76,7 @@ pub fn build_session_new_request_with_transport(
     cwd: &str,
     mcp: Option<&Endpoint>,
     transport: AcpMcpTransport,
-    bridge_exe: Option<&Path>,
+    bridge: Option<&StdioBridgeInvocation>,
 ) -> Value {
     let mut mcp_servers = Vec::new();
     if let Some(ep) = mcp {
@@ -97,11 +95,11 @@ pub fn build_session_new_request_with_transport(
                 }));
             }
             AcpMcpTransport::Stdio => {
-                if let Some(exe) = bridge_exe {
+                if let Some(bridge) = bridge {
                     mcp_servers.push(json!({
                         "name": crate::mcp_server::SERVER_NAME,
-                        "command": exe.to_string_lossy(),
-                        "args": [crate::mcp_server::STDIO_BRIDGE_FLAG],
+                        "command": bridge.program.to_string_lossy(),
+                        "args": bridge.args,
                         "env": [
                             {
                                 "name": crate::mcp_server::STDIO_BRIDGE_URL_ENV,
@@ -635,12 +633,16 @@ mod tests {
             url: "http://127.0.0.1:41234/mcp".to_string(),
             token: "secret-token".to_string(),
         };
+        let bridge = StdioBridgeInvocation {
+            program: std::path::PathBuf::from("/usr/bin/nabla"),
+            args: vec![crate::mcp_server::STDIO_BRIDGE_FLAG.to_string()],
+        };
         let req = build_session_new_request_with_transport(
             2,
             "/tmp/ws",
             Some(&ep),
             AcpMcpTransport::Stdio,
-            Some(Path::new("/usr/bin/nabla")),
+            Some(&bridge),
         );
         let server = &req["params"]["mcpServers"][0];
         assert_eq!(server["name"], "nabla-browser");

@@ -108,6 +108,7 @@ const binding = computed(() => {
   switch (instance.toolId) {
     case "files":
       return {
+        paneId: instance.id,
         rootPath: instance.context.rootPath,
         workspace: props.workspace,
         // S3 of `chat-artifact-previews.md`: the file the chat asked to preview.
@@ -124,7 +125,12 @@ const binding = computed(() => {
     case "changes":
       return { workspace: props.workspace };
     case "document":
-      return { path: instance.context.path, workspace: props.workspace };
+      return {
+        path: instance.context.path,
+        workspace: props.workspace,
+        active: props.active,
+        visible: props.visible,
+      };
     case "browser":
       // `active`: the pane's tab is drawn, so the child webview may exist.
       // `visible`: the drawer it lives in is drawn, so the view may be shown;

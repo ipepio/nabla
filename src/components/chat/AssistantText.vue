@@ -11,10 +11,20 @@
 // closed is work that cannot change what they look like. A paragraph that appears
 // mid-stream is therefore painted exactly as it will be once the turn is
 // committed.
-import { computed, Fragment, h, type FunctionalComponent, type VNodeChild } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  Fragment,
+  h,
+  type FunctionalComponent,
+  type VNodeChild,
+} from "vue";
 import CodeBlock from "@/components/chat/CodeBlock.vue";
-import MermaidPreview from "@/components/chat/MermaidPreview.vue";
 import { canPreviewMermaid } from "./mermaid-policy";
+
+const MermaidPreview = defineAsyncComponent(
+  () => import("@/components/chat/MermaidPreview.vue"),
+);
 import { createSegmentCache, type InlinePart } from "@/components/chat/code-segments";
 import { showChatPreviews } from "@/lib/preferences";
 import {
@@ -24,9 +34,18 @@ import {
 import { t } from "@/lib/i18n";
 import { requestOpenFileInDrawer } from "@/lib/open-file-request";
 
-const props = withDefaults(defineProps<{ text: string; chatMermaid?: boolean }>(), {
-  chatMermaid: false,
-});
+const props = withDefaults(
+  defineProps<{
+    text: string;
+    chatMermaid?: boolean;
+    /** Optional directory root used when resolving Cmd/Ctrl+clicked file links. */
+    rootPath?: string | null;
+  }>(),
+  {
+    chatMermaid: false,
+    rootPath: null,
+  },
+);
 
 const isMac =
   typeof navigator !== "undefined" &&
@@ -41,7 +60,7 @@ function handleFileCodeClick(candidate: string, event: MouseEvent): void {
   if (!isOpenFileModifier(event)) return;
   event.preventDefault();
   event.stopPropagation();
-  requestOpenFileInDrawer(candidate);
+  requestOpenFileInDrawer(candidate, props.rootPath);
 }
 
 /**
@@ -94,7 +113,7 @@ function renderPart(part: InlinePart): VNodeChild {
               event.preventDefault();
               if (isOpenFileModifier(event) || /^file:\/\//i.test(part.href)) {
                 event.stopPropagation();
-                requestOpenFileInDrawer(fileCandidate);
+                requestOpenFileInDrawer(fileCandidate, props.rootPath);
               }
             },
           },

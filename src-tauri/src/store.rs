@@ -173,6 +173,8 @@ impl Store {
         // Enforce FK cascade behavior on every connection, not just by default.
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         let store = Store {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -539,8 +541,13 @@ impl Store {
     }
 
     pub fn remove_workspace(&self, id: i64) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let affected = conn.execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        // FTS5 virtual tables do not support foreign-key cascades, so clean up
+        // orphaned search index entries explicitly when a workspace is removed.
+        let _ = tx.execute("DELETE FROM session_search_fts WHERE workspace_id = ?1", [id]);
+        let affected = tx.execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -580,21 +587,23 @@ impl Store {
         mtime_secs: i64,
         content: &str,
     ) -> StoreResult<()> {
-        let conn = self.conn()?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "DELETE FROM session_search_fts WHERE session_id = ?1",
             [session_id],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO session_search_fts (session_id, workspace_id, content) VALUES (?1, ?2, ?3)",
             rusqlite::params![session_id, workspace_id, content],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO session_search_meta (session_id, mtime_secs)
              VALUES (?1, ?2)
              ON CONFLICT(session_id) DO UPDATE SET mtime_secs = excluded.mtime_secs",
             rusqlite::params![session_id, mtime_secs],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -794,8 +803,11 @@ impl Store {
     /// no file operation happens here. Returns whether a row changed, so an id
     /// that is not indexed is reported instead of passing as a silent success.
     pub fn delete_session(&self, id: i64) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let affected = conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let _ = tx.execute("DELETE FROM session_search_fts WHERE session_id = ?1", [id]);
+        let affected = tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 

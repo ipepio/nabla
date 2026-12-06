@@ -339,6 +339,17 @@ impl AcpSessionHandle {
     }
 
     fn kill(&self) {
+        self.terminate_child();
+        self.set_status(RuntimeStatus::Stopped, None);
+    }
+
+    /// Terminates the child process group without overwriting an already-set
+    /// `Crashed` status and error diagnosis.
+    fn kill_preserving_status(&self) {
+        self.terminate_child();
+    }
+
+    fn terminate_child(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         if let Ok(mut stdin) = self.stdin.lock() {
             *stdin = None;
@@ -346,10 +357,29 @@ impl AcpSessionHandle {
         if let Ok(mut child_guard) = self.child.lock()
             && let Some(mut child) = child_guard.take()
         {
+            #[cfg(unix)]
+            {
+                let pgid = child.id() as libc::pid_t;
+                if pgid > 0 {
+                    // Kill the entire process group so nested MCP bridges and
+                    // shell/tool grandchildren cannot outlive the ACP child.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGTERM);
+                    }
+                }
+            }
             let _ = child.kill();
+            #[cfg(unix)]
+            {
+                let pgid = child.id() as libc::pid_t;
+                if pgid > 0 {
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
             let _ = child.wait();
         }
-        self.set_status(RuntimeStatus::Stopped, None);
     }
 }
 
@@ -490,6 +520,17 @@ impl AcpManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
             .map(|p| std::env::split_paths(&p).collect())
@@ -703,7 +744,7 @@ impl AcpManager {
             Ok(v) => v,
             Err(err) => {
                 handle.set_status(RuntimeStatus::Crashed, Some(err.clone()));
-                handle.kill();
+                handle.kill_preserving_status();
                 return Err(format!("ACP initialize failed for {}: {err}", spec.name));
             }
         };
@@ -721,16 +762,16 @@ impl AcpManager {
         } else {
             None
         };
-        let bridge_exe = std::env::current_exe().ok();
+        let bridge_cmd = crate::mcp_server::resolve_stdio_bridge_invocation();
         let mut transports = Vec::new();
         if effective_mcp.is_some() {
             if protocol::agent_supports_http_mcp(&init_result) {
                 transports.push(protocol::AcpMcpTransport::Http);
-                if bridge_exe.is_some() {
+                if bridge_cmd.is_some() {
                     transports.push(protocol::AcpMcpTransport::Stdio);
                 }
             } else {
-                if bridge_exe.is_some() {
+                if bridge_cmd.is_some() {
                     transports.push(protocol::AcpMcpTransport::Stdio);
                 }
                 transports.push(protocol::AcpMcpTransport::Http);
@@ -745,7 +786,7 @@ impl AcpManager {
                 &cwd.to_string_lossy(),
                 effective_mcp,
                 transport,
-                bridge_exe.as_deref(),
+                bridge_cmd.as_ref(),
             );
             handle.send_rpc_request(new_id, &new_req, Some(INIT_TIMEOUT))
         };
@@ -788,13 +829,13 @@ impl AcpManager {
                 }
                 try_all_transports(&transports).map_err(|e2| {
                     handle.set_status(RuntimeStatus::Crashed, Some(e2.clone()));
-                    handle.kill();
+                    handle.kill_preserving_status();
                     format!("{} requires sign-in (Settings -> Providers): {e2}", spec.name)
                 })?
             }
             Err(err) => {
                 handle.set_status(RuntimeStatus::Crashed, Some(err.clone()));
-                handle.kill();
+                handle.kill_preserving_status();
                 return Err(format!("ACP session/new failed for {}: {err}", spec.name));
             }
         };
@@ -1007,18 +1048,25 @@ impl AcpManager {
     }
 
     pub fn stop_session(&self, session_key: &str) {
-        if let Ok(mut map) = self.sessions.lock()
-            && let Some(handle) = map.remove(session_key)
-        {
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(session_key));
+        if let Some(handle) = removed {
             handle.kill();
         }
     }
 
     pub fn stop_all(&self) {
-        if let Ok(mut map) = self.sessions.lock() {
-            for (_, handle) in map.drain() {
-                handle.kill();
-            }
+        let handles: Vec<Arc<AcpSessionHandle>> = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
+        for handle in handles {
+            handle.kill();
         }
     }
 }

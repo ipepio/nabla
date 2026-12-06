@@ -209,6 +209,11 @@ impl ShellSessions {
         sink: ShellSink,
     ) -> Result<ShellSession, ShellError> {
         let mut sessions = lock(&self.sessions);
+        // Evict already-exited terminals before enforcing the live-session cap so
+        // finished shells never block new ones or retain PTY file descriptors.
+        if sessions.len() >= MAX_SESSIONS {
+            sessions.retain(|_, handle| !handle.exited.load(Ordering::SeqCst));
+        }
         if sessions.len() >= MAX_SESSIONS {
             return Err(ShellError::TooMany(MAX_SESSIONS));
         }

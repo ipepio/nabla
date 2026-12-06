@@ -93,6 +93,8 @@ impl MemoryStore {
             .map_err(|e| format!("failed to open memory db {}: {e}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| format!("memory db WAL pragma failed: {e}"))?;
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        let _ = conn.pragma_update(None, "busy_timeout", 5000);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memories (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,

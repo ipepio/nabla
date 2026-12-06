@@ -1,3 +1,16 @@
+<script lang="ts">
+import type { SessionCommand } from "@/contracts/types";
+
+/**
+ * Module-scoped command caches so remounting `<Composer>` (switching between
+ * ChatEmptyState, conversation, QuestionPrompt, or SubagentView) never throws
+ * away cached slash commands or spawns another throwaway `pi` probe child.
+ */
+const commandsBySession = new Map<string, SessionCommand[]>();
+const probedByWorkspace = new Map<number, SessionCommand[]>();
+const probingWorkspaces = new Map<number, Promise<SessionCommand[]>>();
+</script>
+
 <script setup lang="ts">
 // Composer card (spec S2): auto-growing prompt, the image button, the scope chip,
 // the provider → model picker and the circular send/stop control.
@@ -62,7 +75,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/lib/i18n";
 import { COMPOSER_MAX_WIDTH } from "@/lib/layout";
-import type { FsEntry, ProviderModels, SessionCommand, SkillEntry } from "@/contracts/types";
+import type { FsEntry, ProviderModels, SkillEntry } from "@/contracts/types";
 import {
   debugLog,
   fsListDir,
@@ -486,32 +499,6 @@ const activeIndex = ref(0);
  * us what was typed — no template ref and no DOM query needed.
  */
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
-/**
- * The session's commands, keyed by session id: a list that only changes when pi
- * starts a session is worth one read per session, not one per keystroke. A
- * failed read is deliberately NOT cached, so a session that was still spawning
- * when the first `/` was typed answers on the next attempt.
- */
-const commandsBySession = new Map<string, SessionCommand[]>();
-/**
- * The workspace's commands as this app run last saw them, from the on-demand
- * probe (`workspace_commands`).
- *
- * In memory only, and deliberately so: a list kept across launches is a
- * snapshot, and a snapshot is what the probe replaced. Cached for the run, keyed
- * by workspace, because the probe costs a child's whole boot and a keystroke
- * must never pay it twice. The first `/` of a launch waits for that boot (pi
- * takes a second or two); after it, the list is instant. An empty answer is
- * cached too — the alternative is a fresh child per keystroke against a pi that
- * just said it has nothing.
- */
-const probedByWorkspace = new Map<number, SessionCommand[]>();
-/**
- * The probe in flight, per workspace. Rust already shares one child between
- * concurrent callers; this just keeps a burst of keystrokes from stacking a
- * dozen IPC calls onto the same wait.
- */
-const probingWorkspaces = new Map<number, Promise<SessionCommand[]>>();
 /** The workspace path of the session, resolved once for the `@` walk. */
 let workspacePath: { id: number; path: string } | null = null;
 /** Bumped per request, so a slow answer cannot overwrite a newer list. */

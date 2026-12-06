@@ -514,7 +514,13 @@ function markLive(sessionId: string, status: RuntimeStatus): void {
 export async function refreshLiveSessions(): Promise<string[]> {
   try {
     const ids = await liveSessionIds();
-    liveIds.value = ids;
+    const prev = liveIds.value;
+    if (
+      ids.length !== prev.length ||
+      ids.some((id, index) => id !== prev[index])
+    ) {
+      liveIds.value = ids;
+    }
     return ids;
   } catch {
     return liveIds.value;
@@ -1115,6 +1121,9 @@ async function sendQueuedTurn(
     );
   } catch (cause) {
     buffer.busy = false;
+    // Allow this entry to be retried on the next drain instead of silently
+    // dropping it as already settled.
+    settledQueueIds.get(sessionId)?.delete(entry.id);
     buffer.queue.unshift(entry);
     buffer.error = commandErrorMessage(cause);
     debugLog(`store drain: send failed, prompt put back (${buffer.queue.length} waiting)`);
@@ -1615,10 +1624,14 @@ export async function selectSession(session: SessionSummary): Promise<void> {
       // pi's file is a disk read. Whichever lands, the conversation is on screen
       // before the (slow) spawn below even starts.
       await paintPreview(sessionId, buffer);
-      const history = await sessionTranscript(sessionId);
-      // `seedTranscript` owns the precedence rule: it leaves a painted preview
-      // alone, and fills the gap when there was none.
-      seedTranscript(sessionId, buffer, history);
+      // Skip the full JSONL disk read when a fresh preview already painted:
+      // `seedTranscript` would discard it anyway (`previewPainted.has(sessionId)`).
+      if (!previewPainted.has(sessionId)) {
+        const history = await sessionTranscript(sessionId);
+        // `seedTranscript` owns the precedence rule: it leaves a painted preview
+        // alone, and fills the gap when there was none.
+        seedTranscript(sessionId, buffer, history);
+      }
       transcriptSeeded.add(sessionId);
     } catch (cause) {
       // Not fatal: the session still streams, and the next selection retries.
@@ -1639,6 +1652,9 @@ export async function selectSession(session: SessionSummary): Promise<void> {
     // session. The runtime registers the process before it reports `ready`, so
     // anything it reports as live is caught by the check above.
     if (isSessionSpawning(sessionId)) return;
+    // If the user already switched to another session while `refreshLiveSessions`
+    // was in flight, do not spawn a pi child for the abandoned selection.
+    if (activeSession.value?.sessionId !== sessionId) return;
     try {
       const opened = await openSession(sessionId);
       // The runtime's answer carries the workspace too; recording it here keeps
@@ -1729,8 +1745,12 @@ export function removeSession(sessionId: string | number): void {
   // A send that was still on its way for a session that no longer exists must not
   // keep a later session with the same id from draining its own queue.
   draining.delete(key);
+  settledQueueIds.delete(key);
   liveIds.value = liveIds.value.filter((id) => id !== key);
-  if (activeSession.value?.sessionId === key) activeSession.value = null;
+  if (activeSession.value?.sessionId === key) {
+    activeSession.value = null;
+    activeSessionTitle.value = null;
+  }
 }
 
 /**
@@ -1766,8 +1786,14 @@ export async function sendUserTurn(
   // typed while a session spawns. Stop is a pause, not a dead end.
   if (!liveIds.value.includes(sessionId)) {
     const opened = await openSession(sessionId);
-    markLive(sessionId, opened.status);
-    if (opened.status === "spawning") {
+    // Record status before enqueuing so `enqueuePrompt` marks `awaitingProcess`
+    // accurately. If a `ready` event already landed while `openSession` awaited,
+    // keep `ready` and proceed directly to sending.
+    if (buffer.status !== "ready" || opened.status !== "spawning") {
+      buffer.status = opened.status;
+    }
+    markLive(sessionId, buffer.status);
+    if (buffer.status === "spawning") {
       enqueuePrompt(sessionId, prompt, workspaceId, images, display);
       return;
     }

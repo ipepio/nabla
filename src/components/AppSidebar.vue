@@ -296,11 +296,17 @@ async function handleSelectWorkspace(workspace: WorkspaceInfo) {
  * lands on the New Session screen.
  */
 async function openMostRecentSessionIfAny(workspace: WorkspaceInfo) {
-  const cached = sessionsFor(workspace.id);
   const fetched = await loadSessions(workspace.id);
-  // Guard against switching to another workspace while `listSessions` was in flight.
-  if (props.activeWorkspaceId !== workspace.id) return;
-  const list = fetched !== null ? sessionsFor(workspace.id) : cached;
+  // Guard against collapsing, switching workspaces, or selecting a session mid-flight.
+  if (
+    fetched === null ||
+    props.activeWorkspaceId !== workspace.id ||
+    !isExpanded(workspace.id) ||
+    activeSession.value?.workspaceId === workspace.id
+  ) {
+    return;
+  }
+  const list = sessionsFor(workspace.id);
   if (list.length === 0) return;
   const target =
     list.find((session) => liveIds.value.includes(String(session.id))) ??
@@ -405,7 +411,11 @@ function sameSessionList(current: SessionSummary[], next: SessionSummary[]): boo
   if (current.length !== next.length) return false;
   return current.every((session, index) => {
     const incoming = next[index];
-    return session.id === incoming.id && session.updatedAt === incoming.updatedAt;
+    return (
+      session.id === incoming.id &&
+      session.updatedAt === incoming.updatedAt &&
+      session.title === incoming.title
+    );
   });
 }
 
@@ -470,9 +480,12 @@ async function loadSessions(workspaceId: number): Promise<SessionSummary[] | nul
  * through here, which is why a re-expand refreshes instead of trusting the
  * cache: a session may have started while the row was closed.
  */
-function syncSessions(ids: number[]) {
+function syncSessions(ids: number[], previous: number[] = []) {
+  const prevSet = new Set(previous);
   for (const id of ids) {
-    if (sessionsLoadingFor(id)) continue;
+    // Only fetch newly expanded workspaces; already-open workspaces keep their
+    // cached list instead of firing redundant IPCs whenever another row toggles.
+    if (prevSet.has(id) || sessionsLoadingFor(id)) continue;
     void loadSessions(id);
   }
   // Collapsed rows drop their cache so a later expand cannot show a stale list.
@@ -919,6 +932,7 @@ const WorktreesDialog = defineAsyncComponent(
 const worktreesOpen = ref(false);
 const worktreesWorkspace = ref<WorkspaceInfo | null>(null);
 let unsubscribeWorkspacesChanged: (() => void) | null = null;
+let sidebarDisposed = false;
 
 function openWorktreesDialog(workspace: WorkspaceInfo) {
   worktreesWorkspace.value = workspace;
@@ -1051,6 +1065,7 @@ onMounted(() => {
   // drawer needs after a process started or died while it was not listening.
   void refreshLiveSessions();
   livePollHandle = window.setInterval(() => {
+    if (document.visibilityState !== "visible") return;
     void refreshLiveSessions();
   }, LIVE_POLL_MS);
   // S5: the open session lists follow their index on their own (a turn landing
@@ -1070,11 +1085,16 @@ onMounted(() => {
     }
     void refreshWorkspaces();
   }).then((unlisten) => {
+    if (sidebarDisposed) {
+      unlisten();
+      return;
+    }
     unsubscribeWorkspacesChanged = unlisten;
   });
 });
 
 onUnmounted(() => {
+  sidebarDisposed = true;
   stopPinnedDrag();
   if (suppressActivateTimer !== null) {
     window.clearTimeout(suppressActivateTimer);

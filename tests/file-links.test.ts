@@ -36,6 +36,22 @@ describe("extractFilePathCandidate", () => {
       extractFilePathCandidate("file:///home/ipepio/notes.md#L12"),
       "/home/ipepio/notes.md",
     );
+    assert.equal(
+      extractFilePathCandidate("file://localhost/home/ipepio/my%20report.pdf"),
+      "/home/ipepio/my report.pdf",
+    );
+    assert.equal(
+      extractFilePathCandidate("file:///C:/Users/dev/notes.md"),
+      "C:/Users/dev/notes.md",
+    );
+    assert.equal(
+      extractFilePathCandidate("src/routes/[id]/page.tsx"),
+      "src/routes/[id]/page.tsx",
+    );
+    assert.equal(
+      extractFilePathCandidate("docs/file (1).png"),
+      "docs/file (1).png",
+    );
   });
 
   it("rejects commands, URLs, globs, flags, versions and non-path tokens", () => {

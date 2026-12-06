@@ -671,15 +671,17 @@ impl CliSessions {
         let killer = child.clone_killer();
         let id = self.next_session_id();
         let exited = Arc::new(AtomicBool::new(false));
-        lock(&self.sessions).insert(
-            id.clone(),
-            Arc::new(CliSession {
-                pid,
-                writer: Mutex::new(Some(writer)),
-                killer: Mutex::new(Some(killer)),
-                exited: Arc::clone(&exited),
-            }),
-        );
+        let session_handle = Arc::new(CliSession {
+            pid,
+            writer: Mutex::new(Some(writer)),
+            killer: Mutex::new(Some(killer)),
+            exited: Arc::clone(&exited),
+        });
+        {
+            let mut sessions = lock(&self.sessions);
+            sessions.retain(|_, s| !s.exited.load(Ordering::SeqCst));
+            sessions.insert(id.clone(), Arc::clone(&session_handle));
+        }
 
         stream_pty(reader, id.clone(), Arc::clone(&sink));
 
@@ -689,6 +691,9 @@ impl CliSessions {
         thread::spawn(move || {
             let code = child.wait().ok().as_ref().and_then(exit_code_of);
             exited.store(true, Ordering::SeqCst);
+            // Release the PTY writer and killer handles immediately on exit.
+            *lock(&session_handle.writer) = None;
+            *lock(&session_handle.killer) = None;
             sink(&CliEvent {
                 cli_session_id: exit_id,
                 stream: CliStream::Exit,

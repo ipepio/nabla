@@ -510,10 +510,23 @@ impl FrameCodec {
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Frame> {
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(newline) = self.buffer.iter().position(|b| *b == b'\n') {
-            let raw: Vec<u8> = self.buffer.drain(..=newline).collect();
-            if let Some(frame) = self.decode_line(&raw) {
+        let mut cursor = 0usize;
+        while let Some(rel) = self.buffer[cursor..].iter().position(|b| *b == b'\n') {
+            let line_end = cursor + rel;
+            if let Some(frame) = self.decode_line(&self.buffer[cursor..line_end]) {
                 frames.push(frame);
+            }
+            cursor = line_end + 1;
+        }
+        if cursor > 0 {
+            if cursor >= self.buffer.len() {
+                self.buffer.clear();
+                // Release oversized capacity after large tool output / screenshot frames.
+                if self.buffer.capacity() > 64 * 1024 {
+                    self.buffer.shrink_to(16 * 1024);
+                }
+            } else {
+                self.buffer.drain(..cursor);
             }
         }
         frames
@@ -572,6 +585,16 @@ impl FrameCodec {
             };
         }
         omit_tool_images(&kind, &mut value);
+        // `pi` echoes the entire growing `message.content` array on every
+        // `message_update` token delta, causing O(N^2) allocations and IPC
+        // serialization across long responses. The frontend only reads
+        // `assistantMessageEvent` deltas; keeping `message.role` preserves the
+        // wire shape while dropping the redundant growing content snapshot.
+        if kind == "message_update"
+            && let Some(msg) = value.get_mut("message").and_then(Value::as_object_mut)
+        {
+            msg.remove("content");
+        }
         match serde_json::from_value::<AgentEvent>(value) {
             Ok(event) => {
                 // `extension_ui_request` is one wire type for ten methods. Only

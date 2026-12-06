@@ -202,14 +202,17 @@ async function refresh(): Promise<void> {
 
 async function patchVoicePrefs(patch: Partial<VoicePreferences>): Promise<void> {
   if (!settings.value) return;
-  const next: AppSettings = {
-    ...settings.value,
-    voice: {
-      ...voicePrefs.value,
-      ...patch,
-    },
-  };
   try {
+    // Re-read current settings so edits made in other sections (theme, tools,
+    // hiddenModels, etc.) are never clobbered by a stale mount snapshot.
+    const latest = await getSettings();
+    const next: AppSettings = {
+      ...latest,
+      voice: {
+        ...(latest.voice ?? voicePrefs.value),
+        ...patch,
+      },
+    };
     settings.value = await saveSettings(next);
   } catch (cause) {
     error.value = commandErrorMessage(cause);

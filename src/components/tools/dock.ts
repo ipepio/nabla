@@ -606,6 +606,8 @@ export interface FilesOpenTarget {
   rootPath: string;
   relPath: string;
   kind: "file" | "dir";
+  /** Target Files pane id so split panes on the same root never cross-talk. */
+  paneId?: string | null;
   seq: number;
 }
 
@@ -642,14 +644,6 @@ export function openFileInDrawer(
   const rel = relPath.trim();
   if (root === "" || rel === "") return null;
 
-  filesTargetSeq += 1;
-  filesOpenTarget.value = {
-    rootPath: root,
-    relPath: rel,
-    kind: "file",
-    seq: filesTargetSeq,
-  };
-
   let reusable: { tabId: string; paneId: string; rootPath: string } | null = null;
   for (const tab of tabs.value) {
     if (tab.layout === null) continue;
@@ -659,6 +653,14 @@ export function openFileInDrawer(
       if (context.rootPath !== root && context.rootPath !== "") continue;
       if (context.rootPath === root && context.previewPath === rel) {
         // Case 1: the same file is already on screen. Reveal, never duplicate.
+        filesTargetSeq += 1;
+        filesOpenTarget.value = {
+          rootPath: root,
+          relPath: rel,
+          kind: "file",
+          paneId: slot.instance.id,
+          seq: filesTargetSeq,
+        };
         activeTabId.value = tab.id;
         focusedId.value = slot.instance.id;
         syncActiveDockSnapshot();
@@ -684,6 +686,14 @@ export function openFileInDrawer(
       setContextPath(reusable.tabId, reusable.paneId, root);
     }
     setFilePreviewPath(reusable.tabId, reusable.paneId, rel);
+    filesTargetSeq += 1;
+    filesOpenTarget.value = {
+      rootPath: root,
+      relPath: rel,
+      kind: "file",
+      paneId: reusable.paneId,
+      seq: filesTargetSeq,
+    };
     const updated = tabById(reusable.tabId);
     if (updated !== undefined) {
       activeTabId.value = updated.id;
@@ -706,6 +716,14 @@ export function openFileInDrawer(
     setContextPath(tabId, pane.id, root);
   }
   setFilePreviewPath(tabId, pane.id, rel);
+  filesTargetSeq += 1;
+  filesOpenTarget.value = {
+    rootPath: root,
+    relPath: rel,
+    kind: "file",
+    paneId: pane.id,
+    seq: filesTargetSeq,
+  };
   return tabId;
 }
 
@@ -725,14 +743,6 @@ export function openDirectoryInDrawer(
   const rel = relPath.trim();
   if (root === "") return null;
 
-  filesTargetSeq += 1;
-  filesOpenTarget.value = {
-    rootPath: root,
-    relPath: rel,
-    kind: "dir",
-    seq: filesTargetSeq,
-  };
-
   for (const tab of tabs.value) {
     if (tab.layout === null) continue;
     for (const slot of leafSlots(tab.layout)) {
@@ -740,6 +750,14 @@ export function openDirectoryInDrawer(
         slot.instance.toolId === "files" &&
         slot.instance.context.rootPath === root
       ) {
+        filesTargetSeq += 1;
+        filesOpenTarget.value = {
+          rootPath: root,
+          relPath: rel,
+          kind: "dir",
+          paneId: slot.instance.id,
+          seq: filesTargetSeq,
+        };
         activeTabId.value = tab.id;
         focusedId.value = slot.instance.id;
         syncActiveDockSnapshot();
@@ -752,8 +770,18 @@ export function openDirectoryInDrawer(
   if (tabId === null) return null;
   const tab = tabById(tabId);
   const pane = tab === undefined ? undefined : tabPanes(tab)[0];
-  if (pane !== undefined && pane.toolId === "files" && pane.context.rootPath !== root) {
-    setContextPath(tabId, pane.id, root);
+  if (pane !== undefined && pane.toolId === "files") {
+    if (pane.context.rootPath !== root) {
+      setContextPath(tabId, pane.id, root);
+    }
+    filesTargetSeq += 1;
+    filesOpenTarget.value = {
+      rootPath: root,
+      relPath: rel,
+      kind: "dir",
+      paneId: pane.id,
+      seq: filesTargetSeq,
+    };
   }
   return tabId;
 }

@@ -178,6 +178,60 @@ pub fn resolve_pi(configured_binary: &str) -> ResolvedPi {
     resolve_pi_with_paths(configured_binary, exe_dir.as_deref(), res_dir)
 }
 
+/// Resolves a Node.js executable for lightweight helper scripts (such as the
+/// MCP stdio-to-HTTP bridge), preferring Nabla's bundled Node 22 binary before
+/// searching `PATH`.
+pub fn resolve_node_with_paths(
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidate_roots.push(res.join("resources"));
+        candidate_roots.push(res.to_path_buf());
+    }
+    if let Some(exe) = exe_dir {
+        candidate_roots.push(exe.join("resources"));
+        candidate_roots.push(exe.to_path_buf());
+        if let Some(parent) = exe.parent() {
+            candidate_roots.push(parent.join("Resources").join("resources"));
+            candidate_roots.push(parent.join("Resources"));
+        }
+    }
+
+    for root in candidate_roots {
+        let resource_node = root.join("pi-runtime").join("bin").join(bundled_node_name());
+        if resource_node.is_file() {
+            return Some(strip_windows_verbatim_prefix(&resource_node));
+        }
+    }
+
+    if let Some(legacy_sidecar) = exe_dir
+        .map(|exe| exe.join(sidecar_node_name()))
+        .filter(|p| p.is_file())
+    {
+        return Some(strip_windows_verbatim_prefix(&legacy_sidecar));
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bundled_node_name());
+        if candidate.is_file() {
+            return Some(strip_windows_verbatim_prefix(&candidate));
+        }
+    }
+    None
+}
+
+/// Resolves Node.js for the current running Nabla process.
+pub fn resolve_node() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let res_dir = RESOURCE_DIR.get().map(PathBuf::as_path);
+    resolve_node_with_paths(exe_dir.as_deref(), res_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

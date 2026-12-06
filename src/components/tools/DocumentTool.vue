@@ -75,7 +75,15 @@ import {
 const props = defineProps<{
   path: string;
   workspace: WorkspaceInfo | null;
+  /** True when this pane's tab is the drawn one. */
+  active?: boolean;
+  /** True when the right drawer around this pane is open. */
+  visible?: boolean;
 }>();
+
+const isPaneVisible = computed(
+  () => props.active !== false && props.visible !== false,
+);
 
 const currentPath = ref<string>(props.path || "");
 const isTempDoc = ref(false);
@@ -1016,6 +1024,9 @@ function blockPlaceholder(kind: TextBlockKind, idx: number): string {
 }
 
 function onKeydown(event: KeyboardEvent): void {
+  // Never intercept global shortcuts (like Cmd/Ctrl+S) from inactive tabs,
+  // collapsed drawers, or background workspace docks kept alive via `v-show`.
+  if (!isPaneVisible.value) return;
   const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
   const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
   if (mod && event.key.toLowerCase() === "s") {
@@ -1066,6 +1077,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 async function syncFromDiskIfChanged(): Promise<void> {
+  if (!isPaneVisible.value || document.visibilityState !== "visible") return;
   const path = currentPath.value;
   if (!path || loading.value || saving.value) return;
   try {
