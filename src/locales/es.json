@@ -576,7 +576,11 @@
   "tools.preview.raw": "Código",
   "tools.preview.text": "Texto",
   "tools.preview.copy": "Copiar contenido",
+  "tools.preview.copyPath": "Copiar ruta completa",
+  "tools.preview.pathCopied": "Ruta copiada",
   "tools.preview.copied": "Copiado",
+  "tools.preview.copyImage": "Copiar imagen",
+  "tools.preview.imageCopied": "Imagen copiada",
   "tools.preview.wrap": "Ajustar líneas",
   "tools.preview.reveal": "Mostrar en el explorador",
   "tools.preview.expand": "Expandir vista previa",
@@ -833,6 +837,7 @@
   "tools.resetWidth": "Restablecer ancho del panel",
   "context.cut": "Cortar",
   "context.copy": "Copiar",
+  "context.copyImage": "Copiar imagen",
   "context.paste": "Pegar",
   "context.selectAll": "Seleccionar todo"
 }

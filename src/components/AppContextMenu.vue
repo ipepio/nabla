@@ -6,6 +6,8 @@
  * context-aware desktop actions:
  * - On inputs/textareas: Cut, Copy, Paste, Select all.
  * - On selected text anywhere: Copy, Select all.
+ * - On an image: Copy image (through the native pasteboard when the picture carries
+ *   the workspace attributes a preview sets, `blob:` rasterization otherwise).
  * - On the general surface: New session, Search, New document, Toggle tools, Settings.
  *
  * In dev builds (`import.meta.env.DEV`), holding Shift while right-clicking
@@ -17,6 +19,7 @@ import {
   ClipboardPasteIcon,
   CopyIcon,
   FilePlus2Icon,
+  ImageIcon,
   PanelRightIcon,
   ScissorsIcon,
   SearchIcon,
@@ -24,6 +27,7 @@ import {
   TextSelectIcon,
 } from "@lucide/vue";
 import { t } from "@/lib/i18n";
+import { copyImageFromUrl, copyTextToClipboard, copyWorkspaceImageToClipboard } from "@/lib/clipboard";
 
 const emit = defineEmits<{
   (e: "newSession"): void;
@@ -39,6 +43,8 @@ const posY = ref(0);
 const hasSelection = ref(false);
 const selectedText = ref("");
 const activeInput = ref<HTMLInputElement | HTMLTextAreaElement | null>(null);
+/** The picture the menu was opened on, or `null` when the click was not on one. */
+const activeImage = ref<HTMLImageElement | null>(null);
 
 const isMac =
   typeof navigator !== "undefined" &&
@@ -50,6 +56,7 @@ const isEditable = computed(() => activeInput.value !== null);
 function close(): void {
   visible.value = false;
   activeInput.value = null;
+  activeImage.value = null;
 }
 
 function findEditable(target: EventTarget | null): HTMLInputElement | HTMLTextAreaElement | null {
@@ -77,6 +84,7 @@ function handleContextMenu(event: MouseEvent): void {
 
   const editable = findEditable(event.target);
   activeInput.value = editable;
+  activeImage.value = findImage(event.target);
 
   let selection = "";
   if (editable) {
@@ -90,10 +98,25 @@ function handleContextMenu(event: MouseEvent): void {
   hasSelection.value = selection.length > 0;
 
   const menuW = 224;
-  const menuH = editable ? 280 : 210;
+  // The image row only exists when the click landed on a picture.
+  const menuH = (editable ? 280 : 210) + (activeImage.value === null ? 0 : 34);
   posX.value = Math.min(event.clientX, Math.max(8, window.innerWidth - menuW - 8));
   posY.value = Math.min(event.clientY, Math.max(8, window.innerHeight - menuH - 8));
   visible.value = true;
+}
+
+/**
+ * The picture under the pointer, when it is one and it has something to copy.
+ *
+ * A preview `<img>` carries `data-copy-workspace` / `data-copy-rel-path`, which
+ * is what lets "copy image" ask Rust for the native pasteboard write instead of
+ * rasterizing the blob (S6). Any other image (a chat diagram, a markdown picture)
+ * is still copyable through the webview route.
+ */
+function findImage(target: EventTarget | null): HTMLImageElement | null {
+  if (!(target instanceof HTMLImageElement)) return null;
+  const url = target.currentSrc || target.src;
+  return url === "" ? null : target;
 }
 
 function handleKeydown(event: KeyboardEvent): void {
@@ -106,11 +129,27 @@ async function doCopy(): Promise<void> {
   const text = selectedText.value;
   close();
   if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    document.execCommand("copy");
+  await copyTextToClipboard(text);
+}
+
+/**
+ * Copies the picture the menu was opened on. The workspace attributes are the
+ * native route; without them (or when it fails) the webview rasterizes the blob
+ * it is already showing.
+ */
+async function doCopyImage(): Promise<void> {
+  const image = activeImage.value;
+  close();
+  if (image === null) return;
+  const url = image.currentSrc || image.src;
+  if (url === "") return;
+  const workspace = image.dataset.copyWorkspace ?? "";
+  const relPath = image.dataset.copyRelPath ?? "";
+  if (workspace !== "" && relPath !== "") {
+    await copyWorkspaceImageToClipboard(workspace, relPath, url);
+    return;
   }
+  await copyImageFromUrl(url);
 }
 
 async function doCut(): Promise<void> {
@@ -189,6 +228,26 @@ onBeforeUnmount(() => {
       @pointerdown.stop
       @contextmenu.prevent
     >
+      <!-- On a picture: the one action that is about the picture itself. -->
+      <template v-if="activeImage !== null">
+        <button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+          @click="doCopyImage"
+        >
+          <span class="flex items-center gap-2">
+            <ImageIcon class="size-3.5 text-muted-foreground" />
+            {{ t("context.copyImage") }}
+          </span>
+        </button>
+        <div
+          v-if="isEditable || hasSelection"
+          class="my-1 h-px bg-border"
+          role="separator"
+        />
+      </template>
+
       <template v-if="isEditable || hasSelection">
         <button
           v-if="isEditable && hasSelection"

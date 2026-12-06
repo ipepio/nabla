@@ -19,6 +19,7 @@ import {
   FileVideoIcon,
   FolderIcon,
   ImageIcon,
+  Link2Icon,
   Maximize2Icon,
   Minimize2Icon,
   WrapTextIcon,
@@ -36,18 +37,27 @@ import {
 } from "@/contracts/commands";
 import type { FsPreview } from "@/contracts/types";
 import { t } from "@/lib/i18n";
+import {
+  copyImageFromUrl,
+  copyTextToClipboard,
+  copyWorkspaceImageToClipboard,
+} from "@/lib/clipboard";
 import { enabledTools, isToolEnabled } from "@/lib/preferences";
 import { openDocumentInDrawer } from "./dock";
 import {
+  copyActionFor,
   detectTextSubMode,
   extensionOf,
   formatJsonPreview,
+  formatPreviewCopyText,
+  isImageCopyAction,
   languageLabelOf,
   parseArchiveSummary,
   parseDatabaseSummary,
   parseDelimitedTable,
   tokenizeCodeLine,
   type CodeTokenKind,
+  type PreviewCopyAction,
 } from "./file-preview";
 import { formatBytes } from "./format";
 
@@ -82,8 +92,10 @@ const wrapLines = ref(false);
 const zoomActual = ref(false);
 const imageDimensions = ref<{ width: number; height: number } | null>(null);
 const copied = ref(false);
+const pathCopied = ref(false);
 
 let copyResetHandle: number | null = null;
+let pathCopyResetHandle: number | null = null;
 let requestId = 0;
 let disposed = false;
 
@@ -219,15 +231,32 @@ const highlightedLines = computed(() => {
   return codeLines.value.map((line) => tokenizeCodeLine(line, ext));
 });
 
-const copyableText = computed<string | null>(() => {
-  const p = preview.value;
-  if (!p) return null;
-  if (p.kind === "text") return codeSourceText.value;
-  if (p.kind === "document" || p.kind === "pdf" || isSvgImage.value) {
-    return p.content;
-  }
-  return null;
-});
+const copyableText = computed<string | null>(() =>
+  formatPreviewCopyText(
+    preview.value,
+    codeSourceText.value,
+    archiveEntries.value,
+    databaseTables.value,
+  ),
+);
+
+/**
+ * S6 of `chat-artifact-previews.md`: what the header's main copy control does, or
+ * `null` when there is nothing to copy — a dead button is worse than no button.
+ */
+const copyAction = computed<PreviewCopyAction>(() =>
+  copyActionFor(preview.value, viewMode.value, mediaUrl.value !== null),
+);
+
+const copyIsImage = computed(() => isImageCopyAction(copyAction.value));
+
+const copyLabel = computed(() =>
+  copyIsImage.value ? t("tools.preview.copyImage") : t("tools.preview.copy"),
+);
+
+const copyDoneLabel = computed(() =>
+  copyIsImage.value ? t("tools.preview.imageCopied") : t("tools.preview.copied"),
+);
 
 function tokenClass(kind: CodeTokenKind): string {
   switch (kind) {
@@ -263,19 +292,45 @@ function handleImageLoad(event: Event): void {
 }
 
 async function copyContent(): Promise<void> {
-  const text = copyableText.value;
-  if (text === null) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    copied.value = true;
-    if (copyResetHandle !== null) window.clearTimeout(copyResetHandle);
-    copyResetHandle = window.setTimeout(() => {
-      copied.value = false;
-      copyResetHandle = null;
-    }, 1500);
-  } catch {
-    copied.value = false;
+  const action = copyAction.value;
+  if (action === null) return;
+
+  let ok = false;
+  if (action === "text") {
+    const text = copyableText.value;
+    ok = text !== null && (await copyTextToClipboard(text));
+  } else if (action === "image-rust") {
+    // Rust first (native pasteboard), the blob the pane already holds second.
+    ok = await copyWorkspaceImageToClipboard(
+      props.rootPath,
+      props.relPath,
+      mediaUrl.value,
+    );
+  } else {
+    ok = mediaUrl.value !== null && (await copyImageFromUrl(mediaUrl.value));
   }
+
+  copied.value = ok;
+  if (copyResetHandle !== null) window.clearTimeout(copyResetHandle);
+  copyResetHandle = window.setTimeout(() => {
+    copied.value = false;
+    copyResetHandle = null;
+  }, 1500);
+}
+
+/**
+ * "Copy path" is always available: even a file too large to preview can be
+ * named, and pasting its absolute path into another tool is the one action that
+ * never depends on the content Rust could read.
+ */
+async function copyPath(): Promise<void> {
+  const ok = await copyTextToClipboard(fullPath.value);
+  pathCopied.value = ok;
+  if (pathCopyResetHandle !== null) window.clearTimeout(pathCopyResetHandle);
+  pathCopyResetHandle = window.setTimeout(() => {
+    pathCopied.value = false;
+    pathCopyResetHandle = null;
+  }, 1500);
 }
 
 function handleReveal(): void {
@@ -329,6 +384,7 @@ onBeforeUnmount(() => {
   disposed = true;
   releaseMedia();
   if (copyResetHandle !== null) window.clearTimeout(copyResetHandle);
+  if (pathCopyResetHandle !== null) window.clearTimeout(pathCopyResetHandle);
 });
 </script>
 
@@ -431,18 +487,32 @@ onBeforeUnmount(() => {
         <WrapTextIcon />
       </Button>
 
-      <!-- Copy content -->
+      <!-- Copy content, or the image itself when the preview is a picture.
+           Hidden when there is nothing to copy, so the control never lies. -->
       <Button
-        v-if="copyableText !== null && copyableText !== ''"
+        v-if="copyAction !== null"
         variant="ghost"
         size="icon-xs"
         class="shrink-0"
-        :aria-label="copied ? t('tools.preview.copied') : t('tools.preview.copy')"
-        :title="copied ? t('tools.preview.copied') : t('tools.preview.copy')"
+        :aria-label="copied ? copyDoneLabel : copyLabel"
+        :title="copied ? copyDoneLabel : copyLabel"
         @click="void copyContent()"
       >
         <CheckIcon v-if="copied" class="text-success" />
         <CopyIcon v-else />
+      </Button>
+
+      <!-- Copy path: always available, whatever the preview could read. -->
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        class="shrink-0"
+        :aria-label="pathCopied ? t('tools.preview.pathCopied') : t('tools.preview.copyPath')"
+        :title="pathCopied ? t('tools.preview.pathCopied') : t('tools.preview.copyPath')"
+        @click="void copyPath()"
+      >
+        <CheckIcon v-if="pathCopied" class="text-success" />
+        <Link2Icon v-else />
       </Button>
 
       <!-- Reveal in system file manager -->
@@ -662,6 +732,8 @@ onBeforeUnmount(() => {
               v-if="mediaUrl"
               :src="mediaUrl"
               :alt="t('tools.preview.imageAlt', { path: relPath })"
+              :data-copy-workspace="isSvgImage ? undefined : rootPath"
+              :data-copy-rel-path="isSvgImage ? undefined : relPath"
               :class="
                 zoomActual
                   ? 'max-w-none rounded border border-border/50'

@@ -1209,6 +1209,22 @@ export async function fsReadPreviewBytes(
 }
 
 /**
+ * S6 of `odd/tasks/chat-artifact-previews.md`: puts one raster image of the
+ * workspace on the OS clipboard (macOS answers through `osascript`).
+ *
+ * A rejection is not parsed by any caller: `copyWorkspaceImageToClipboard`
+ * treats it as "the native path is unavailable" and rasterizes the preview it
+ * already holds. Rust still validates containment, kind and size before the
+ * pasteboard is touched.
+ */
+export function fsCopyImageToClipboard(
+  workspace: string,
+  relPath: string,
+): Promise<void> {
+  return invoke<void>("fs_copy_image_to_clipboard", { workspace, relPath });
+}
+
+/**
  * S3: every change of the working tree, staged and unstaged, untracked files
  * included. A folder that is not a git repository answers an EMPTY LIST rather
  * than an error (`src-tauri/src/workspace.rs`), so the two empty faces of the

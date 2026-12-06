@@ -455,6 +455,9 @@ pub fn run() {
             // Raw bytes, so an image or media preview never pays for base64.
             commands::fs_read_image_bytes,
             commands::fs_read_preview_bytes,
+            // S6 of `chat-artifact-previews.md`: the drawer's preview can be
+            // copied as an image, through the OS clipboard.
+            commands::fs_copy_image_to_clipboard,
             commands::git_status,
             commands::git_diff,
             // F2 of `tool-drawer-and-mcp.md`: the workspace terminal, one pty per

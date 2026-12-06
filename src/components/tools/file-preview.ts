@@ -1,7 +1,7 @@
 // Pure preview helpers for the Files drawer: file-kind classification, CSV/TSV
 // parsing, JSON pretty-printing, archive/database summary decoding, and a
 // lightweight zero-dependency syntax tokenizer rendered with semantic tokens.
-import type { FsPreviewKind } from "../../contracts/types";
+import type { FsPreview, FsPreviewKind } from "../../contracts/types";
 
 export type FileCategory =
   | "image"
@@ -651,4 +651,134 @@ export function tokenizeCodeLine(line: string, ext: string): CodeToken[] {
 
   flushPlain(line.length);
   return tokens;
+}
+
+// ── clipboard policy (S6 of `chat-artifact-previews.md`) ────────────────────
+//
+// "Copy" is not one action: a PNG is an image on the pasteboard, a SVG is a
+// document the webview can rasterize but Rust must not hand to NSPasteboard, and
+// an archive or a database only has a readable summary to offer. The decision
+// lives here, as a pure function, so the view never guesses and the cases stay
+// testable in Node without a clipboard.
+
+/**
+ * What the preview's main copy control would do:
+ *
+ *  - `"text"` — copy the text the preview shows;
+ *  - `"image-rust"` — ask Rust for the native image clipboard first (raster only),
+ *    falling back to the webview when the platform cannot;
+ *  - `"image-fallback"` — rasterize the blob the webview already holds (SVG);
+ *  - `null` — there is nothing to copy (the control is not rendered at all).
+ */
+export type PreviewCopyAction =
+  | "text"
+  | "image-rust"
+  | "image-fallback"
+  | null;
+
+/** Whether a preview's copy action puts an image on the pasteboard. */
+export function isImageCopyAction(action: PreviewCopyAction): boolean {
+  return action === "image-rust" || action === "image-fallback";
+}
+
+/**
+ * Decides the copy action for one preview, the current view and whether the
+ * webview has a blob URL for it.
+ *
+ * `viewMode` matters for SVG only: the source text is what Raw shows, and the
+ * rendered view is the one that can be rasterized. Rust never receives an SVG
+ * (`validate_copyable_raster_image` refuses it), so the rendered SVG takes the
+ * webview route exclusively.
+ */
+export function copyActionFor(
+  preview: FsPreview | null,
+  viewMode: "rendered" | "raw",
+  hasMediaUrl: boolean,
+): PreviewCopyAction {
+  if (preview === null) return null;
+  const hasText = preview.content !== null && preview.content !== "";
+
+  if (preview.kind === "image") {
+    if (preview.mime === "image/svg+xml") {
+      if (viewMode === "raw" && hasText) return "text";
+      if (viewMode === "rendered" && hasMediaUrl) return "image-fallback";
+      return hasText ? "text" : null;
+    }
+    // Raster: the bytes Rust validated are the best answer, and the caller has a
+    // webview fallback for a platform without a native clipboard.
+    return "image-rust";
+  }
+
+  if (preview.kind === "text") {
+    return hasText ? "text" : null;
+  }
+
+  if (
+    preview.kind === "document" ||
+    preview.kind === "pdf" ||
+    preview.kind === "archive" ||
+    preview.kind === "database" ||
+    preview.kind === "binary"
+  ) {
+    return hasText ? "text" : null;
+  }
+
+  // too_large, audio, video, and a PDF with no extracted text: the content
+  // control is hidden, while "copy path" stays available.
+  return null;
+}
+
+/**
+ * The text the copy action puts on the clipboard, or `null` when there is none.
+ *
+ * `codeSourceText` is what the view is showing for a text file (pretty JSON, the
+ * Markdown source, the raw SVG source), so copying matches the screen instead of
+ * the wire format. Archives and databases become a readable list instead of the
+ * JSON payload Rust sends for rendering.
+ */
+export function formatPreviewCopyText(
+  preview: FsPreview | null,
+  codeSourceText: string,
+  archiveEntries: readonly ArchiveEntryItem[],
+  databaseTables: readonly DatabaseTableItem[],
+): string | null {
+  if (preview === null) return null;
+
+  switch (preview.kind) {
+    case "text":
+      return codeSourceText === "" ? null : codeSourceText;
+    case "archive": {
+      if (archiveEntries.length === 0) return preview.content;
+      return archiveEntries
+        .map((entry) => {
+          const suffix = entry.isDir
+            ? "/"
+            : entry.sizeBytes > 0
+              ? ` (${entry.sizeBytes} bytes)`
+              : "";
+          return `${entry.name}${suffix}`;
+        })
+        .join("\n");
+    }
+    case "database": {
+      if (databaseTables.length === 0) return preview.content;
+      return databaseTables
+        .map((table) => {
+          const rows = table.rowCount === null ? "" : `, ${table.rowCount} rows`;
+          const columns = table.columns
+            .map((column) => `  ${column.name}: ${column.type}${column.pk ? " (pk)" : ""}`)
+            .join("\n");
+          const head = `${table.name} (${table.kind}${rows})`;
+          return columns === "" ? head : `${head}\n${columns}`;
+        })
+        .join("\n\n");
+    }
+    case "audio":
+    case "video":
+    case "too_large":
+      return null;
+    default:
+      // document, pdf, binary and the SVG source: the content is the text.
+      return preview.content;
+  }
 }

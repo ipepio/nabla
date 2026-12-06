@@ -576,7 +576,11 @@
   "tools.preview.raw": "Raw",
   "tools.preview.text": "Text",
   "tools.preview.copy": "Copy content",
+  "tools.preview.copyPath": "Copy full path",
+  "tools.preview.pathCopied": "Path copied",
   "tools.preview.copied": "Copied",
+  "tools.preview.copyImage": "Copy image",
+  "tools.preview.imageCopied": "Image copied",
   "tools.preview.wrap": "Toggle word wrap",
   "tools.preview.reveal": "Reveal in file manager",
   "tools.preview.expand": "Expand preview",
@@ -833,6 +837,7 @@
   "tools.resetWidth": "Reset panel width",
   "context.cut": "Cut",
   "context.copy": "Copy",
+  "context.copyImage": "Copy image",
   "context.paste": "Paste",
   "context.selectAll": "Select all"
 }

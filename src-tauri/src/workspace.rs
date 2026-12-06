@@ -726,6 +726,106 @@ pub fn preview_bytes(workspace: &str, rel_path: &str) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
+// ── copy to the OS clipboard (S6 of `chat-artifact-previews.md`) ─────────────
+
+/// The file a "copy image" request may hand to the OS clipboard.
+///
+/// It is `image_bytes`' validation without the read: the copy path does not need
+/// the bytes here (on macOS the script opens the file itself), so containment,
+/// "not a directory", the raster-only rule and `IMAGE_LIMIT` are reused instead of
+/// re-derived. SVG is refused on purpose — it is a document, not a bitmap, and the
+/// webview fallback knows how to rasterize it.
+///
+/// Only validation runs under test: [`copy_image_to_clipboard`] is what spawns a
+/// process, and a test suite must never write to the human's pasteboard.
+pub fn validate_copyable_raster_image(
+    workspace: &str,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
+    let name = label(rel_path);
+    let file = resolve(workspace, rel_path)?;
+    if file.is_dir() {
+        return Err(format!("not a file (it is a directory): {name}"));
+    }
+    let mime = image_mime(rel_path)
+        .ok_or_else(|| format!("not an image (unknown image extension): {name}"))?;
+    if mime == "image/svg+xml" {
+        return Err(format!(
+            "{name} is an SVG; only raster images have bytes to put on the clipboard"
+        ));
+    }
+    let size_bytes = std::fs::metadata(&file)
+        .map_err(|err| format!("cannot read {name}: {err}"))?
+        .len();
+    if size_bytes > IMAGE_LIMIT {
+        return Err(format!(
+            "{name} ({mime}) is over the {} MiB copy limit",
+            IMAGE_LIMIT / (1024 * 1024)
+        ));
+    }
+    Ok(file)
+}
+
+/// Puts one raster image of the workspace on the OS clipboard.
+///
+/// macOS does it through JXA (`osascript -l JavaScript`) with `ObjC.import`, which
+/// costs no crate and no extra binary: `NSImage` + `NSPasteboard` is the native
+/// path, and the image is opened from the absolute path this module already
+/// validated — passed after `--`, so it can never be read as an option.
+///
+/// This works because the app is ad-hoc signed and ships WITHOUT the App Sandbox:
+/// a sandboxed build could not read the file from the `osascript` process, and an
+/// App Store build would have to write the pasteboard from the app itself (or
+/// carry an entitlement). Everywhere else the command fails, and the frontend
+/// silently falls back to rasterizing the preview it already has.
+pub fn copy_image_to_clipboard(workspace: &str, rel_path: &str) -> Result<(), String> {
+    let file = validate_copyable_raster_image(workspace, rel_path)?;
+    copy_file_to_system_clipboard(&file)
+}
+
+/// The one platform-specific side of [`copy_image_to_clipboard`].
+#[cfg(target_os = "macos")]
+fn copy_file_to_system_clipboard(file: &Path) -> Result<(), String> {
+    // argv only: the script is a fixed literal and the path is an ARGUMENT, so a
+    // file name can never become code. `--` stops `osascript` from reading it as
+    // a script argument of its own.
+    const SCRIPT: &str = r#"ObjC.import('AppKit');
+function run(argv) {
+  var img = $.NSImage.alloc.initWithContentsOfFile(argv[0]);
+  if (!img || img.isNil()) throw new Error('cannot decode image');
+  var pb = $.NSPasteboard.generalPasteboard;
+  if (!pb || pb.isNil()) throw new Error('pasteboard unavailable');
+  pb.clearContents;
+  if (!pb.writeObjects($.NSArray.arrayWithObject(img))) {
+    throw new Error('pasteboard write failed');
+  }
+}
+"#;
+
+    let output = std::process::Command::new("osascript")
+        .arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg(SCRIPT)
+        .arg("--")
+        .arg(file)
+        .output()
+        .map_err(|err| format!("cannot run osascript: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("osascript failed: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// No native image clipboard outside macOS. The message is never parsed by a
+/// caller: the frontend treats any failure here as "use the webview fallback".
+#[cfg(not(target_os = "macos"))]
+fn copy_file_to_system_clipboard(file: &Path) -> Result<(), String> {
+    let _ = file;
+    Err("native image clipboard is only supported on macOS".to_string())
+}
+
 // ── git ─────────────────────────────────────────────────────────────────────
 
 /// Runs one git command. argv only, `cwd = workspace`, and `--no-pager` so a
@@ -1338,6 +1438,63 @@ mod tests {
         );
         let err = image_bytes(&tree.ws_str(), "note.txt").expect_err("not an image");
         assert!(err.contains("not an image"), "{err}");
+    }
+
+    // S6 of `chat-artifact-previews.md`: only validation runs here. The copy
+    // itself spawns `osascript` and writes the human's pasteboard, which a test
+    // must never do.
+    #[test]
+    fn copyable_raster_image_accepts_a_png_inside_the_workspace() {
+        let tree = TempTree::new("copyable_ok");
+        tree.file("images/shot.png", b"\x89PNG\r\n\x1a\n");
+
+        let file = validate_copyable_raster_image(&tree.ws_str(), "images/shot.png")
+            .expect("a png inside the workspace is copyable");
+
+        assert_eq!(file, tree.ws().join("images/shot.png").canonicalize().unwrap());
+    }
+
+    #[test]
+    fn copyable_raster_image_refuses_what_is_not_a_raster() {
+        let tree = TempTree::new("copyable_refusals");
+        tree.file("note.txt", b"text");
+        tree.file("report.pdf", b"%PDF-1.4");
+        tree.file("vector.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+        tree.dir("folder.png");
+        tree.file("huge.png", &vec![0x89u8; IMAGE_LIMIT as usize + 1]);
+
+        let err = validate_copyable_raster_image(&tree.ws_str(), "note.txt").unwrap_err();
+        assert!(err.contains("not an image"), "{err}");
+        let err = validate_copyable_raster_image(&tree.ws_str(), "report.pdf").unwrap_err();
+        assert!(err.contains("not an image"), "{err}");
+        // SVG is an image with a MIME, and still refused: it has no raster bytes.
+        let err = validate_copyable_raster_image(&tree.ws_str(), "vector.svg").unwrap_err();
+        assert!(err.contains("SVG"), "{err}");
+        // A directory is not a file, whatever it is called.
+        let err = validate_copyable_raster_image(&tree.ws_str(), "folder.png").unwrap_err();
+        assert!(err.contains("directory"), "{err}");
+        let err = validate_copyable_raster_image(&tree.ws_str(), "huge.png").unwrap_err();
+        assert!(err.contains("copy limit"), "{err}");
+    }
+
+    #[test]
+    fn copyable_raster_image_refuses_parent_traversal() {
+        let tree = TempTree::new("copyable_traversal");
+        tree.outside("outside.png", b"\x89PNG\r\n\x1a\n");
+
+        let err = validate_copyable_raster_image(&tree.ws_str(), "../outside.png").unwrap_err();
+        assert!(err.contains(".."), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copyable_raster_image_refuses_a_symlink_that_escapes_the_workspace() {
+        let tree = TempTree::new("copyable_escape");
+        tree.outside("outside.png", b"\x89PNG\r\n\x1a\n");
+        symlink(&tree.0.join("outside.png"), &tree.ws().join("escape.png"));
+
+        let err = validate_copyable_raster_image(&tree.ws_str(), "escape.png").unwrap_err();
+        assert!(err.contains("outside the workspace"), "{err}");
     }
 
     // ── git status parsing ───────────────────────────────────────────────────

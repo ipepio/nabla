@@ -4240,6 +4240,16 @@ pub fn fs_read_preview_bytes(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+/// S6 of `chat-artifact-previews.md`: puts one raster image of the workspace on
+/// the OS clipboard, so the drawer's preview can be copied.
+///
+/// The frontend treats any error here as "use the webview fallback": the message
+/// is for a human reading a log, never for a caller to parse.
+#[tauri::command]
+pub fn fs_copy_image_to_clipboard(workspace: String, rel_path: String) -> Result<(), String> {
+    crate::workspace::copy_image_to_clipboard(&workspace, &rel_path)
+}
+
 /// F1: the Changes tab's list, from `git status --porcelain=v1 -z`. A folder
 /// that is not a repository answers an empty list.
 #[tauri::command]
