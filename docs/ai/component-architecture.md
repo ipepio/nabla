@@ -238,6 +238,52 @@ groups, a follow controller over their scroller, and `OlderTurnsControl` above t
 whose reveal is anchored with `snapshot()`/`restore()` so the reader keeps the line they were on. The
 views keep ownership of their refs, listeners and `ResizeObserver`; the modules keep the policy.
 
+## Chat artifact previews and Mermaid — four seams
+
+An answer that mentions a file it wrote should show it, without turning the chat into a renderer with an
+opinion about paths. Four pieces divide that job, and only one of them talks to the filesystem:
+
+| Piece | Owns | Contract |
+| --- | --- | --- |
+| `showChatPreviews` (`src-tauri/src/settings.rs`, `src/contracts/types.ts`, `src/lib/preferences.ts`) | Whether the chat shows previews at all | One persisted preference (`settings.json`, camelCase `showChatPreviews`), default `true`: a local, passive render, the repo's precedent for shipping a display toggle on (`showReasoning`, `queueMessages`), while what reaches the network or runs code (`web_search`, `terminal`) ships off. Settings → General flips the shared ref; no `localStorage`, no `provide`. |
+| `src/components/chat/artifact-paths.ts` | Which mentions are candidates | A pure function over the text. POSIX relative or workspace-absolute paths only — a `\` is a refusal, not a separator (S4 of `odd/tasks/chat-artifact-previews.md`) — and only `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.pdf` (`.svg` is out of v1). Inline code spans are mentions (that is how an agent cites a file); fenced blocks are discarded, with the fence character and the line position deciding what is a fence and what is prose. Document order is preserved, `%`-escapes are decoded once, and dotfiles are judged on the `relPath` left after the workspace root is stripped. It touches no disk. |
+| `src/components/chat/ArtifactPreviews.vue` | Which candidates become cards | Rust is the only witness: `fsReadPreview` decides existence and kind, the blob's MIME is the one `FsPreview` reported, and only `image` (never `image/svg+xml`) or `pdf` is drawn, so a missing file, a directory or an oversized one never becomes a button. Verified entries are cached by `root + "\0" + relPath` while the text still mentions them; failures are **not** cached, because a file the agent writes a moment later must be retried. `generation` advances only in `clearAll()` (and on unmount), so a read in flight survives the next streamed delta instead of being dropped while `pending` blocks its retry. Cards render in user and assistant bubbles alike. |
+| `src/components/tools/dock.ts` (`openFileInDrawer`, `setFilePreviewPath`) | Where a click opens the file | A Files pane carries `context.previewPath`. `openFileInDrawer` reveals the pane already showing that file, re-points a pane on the same root, or opens the tool — writing the root first when the fresh pane was pointed elsewhere. `mountKey` in `DockPane.vue` stays `instanceId:rootPath`, so a preview never remounts the tree; `FilesTool.vue` reports tree selections back through `previewChange`, closing the loop. With `files` disabled the click is a silent no-op, exactly like `openDocumentInDrawer`. |
+
+Mermaid is a second, narrower seam, and it stops at the assistant's message (S5): a user bubble keeps
+its plain text, because re-rendering it as Markdown would change what the human wrote.
+
+- `src/components/chat/mermaid-policy.ts` decides whether a closed fence can be drawn at all. It is a
+  list of SHAPES, not of words: a curated HTML/SVG tag set plus `on*=`, the `click` directive only at the
+  start of a line, a `data:` URI only in its MIME form, and `%%{ … }%%` directives — so `A[Click here]`,
+  `Result<T, E>` and a `%% tema oscuro` comment all pass.
+- `src/components/chat/MermaidPreview.vue` is the triple defence's second and third layers: Mermaid is
+  initialized with `securityLevel: "strict"` and `htmlLabels: false`, and the SVG it returns is painted
+  as `<img src="blob:">`, never through `v-html`. The library and its `initialize` are one module-scope
+  singleton (one chunk fetch, one `initialize` per resolved theme) and `render` is serialized through a
+  queue, because both calls are global state inside the library. The theme comes from
+  `useAppearance().isDark`; a flip re-renders only a diagram that had not failed and only in the view the
+  human had open. View switching is two `aria-pressed` buttons over `CodeBlock`, not a tablist, and a
+  source Mermaid rejects falls back to the code the human pasted.
+
+Each seam has a test that fails when the seam moves: `tests/dock-file-preview.test.ts` (the dock's three
+cases, the root-before-preview write, and the local↔chat loop), `tests/chat-artifacts.test.ts`
+(extraction, fences, order, decoding, dotfiles, the extension whitelist), `tests/chat-mermaid.test.ts`
+(the policy, shape by shape) and the `settings.rs` cases (default on, round-trip as `false`, a legacy file
+without the key).
+
+**Copying from a preview (S6).** "Copy" is three different actions, so the choice is a pure function
+(`copyActionFor` in `src/components/tools/file-preview.ts`) and never a guess in the view: `"text"` copies
+what the pane shows (pretty JSON, the SVG source, an archive/database summary formatted by
+`formatPreviewCopyText`), `"image-rust"` asks Rust for the native pasteboard first, and
+`"image-fallback"` rasterizes the blob the webview already holds — the only route for SVG, which Rust
+refuses by design. `src/lib/clipboard.ts` owns the three implementations and the fallback order
+(Clipboard API → hidden-selection `execCommand` → `false`, never an exception), with
+`fsCopyImageToClipboard` (macOS `osascript -l JavaScript` + `NSPasteboard`, no new crate) behind
+`copyWorkspaceImageToClipboard`, whose ANY failure falls back without inspecting the error string. The
+copy-path control is always available, because naming a file never depends on what Rust could read; the
+content/image control is hidden when there is nothing to copy.
+
 ## Tests
 
 - Deterministic behaviour of the pure modules and composables lives in `tests/*.ts` and runs with the
