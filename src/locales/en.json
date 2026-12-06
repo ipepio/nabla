@@ -297,6 +297,8 @@
   "chat.turn.continue": "Continue",
   "chat.turn.continuePrompt": "The previous turn was cut short before it finished. Continue from where it stopped, without repeating what you already did.",
   "chat.reasoning.label": "Reasoning",
+  "chat.artifacts.region": "Artifacts mentioned in this answer",
+  "chat.artifacts.open": "Open {name} in the Files tab",
   "chat.code.label": "code",
   "chat.code.copy": "Copy code",
   "chat.error.label": "Error",

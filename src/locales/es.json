@@ -297,6 +297,8 @@
   "chat.turn.continue": "Continuar",
   "chat.turn.continuePrompt": "El turno anterior se cortó antes de terminar. Continúa desde donde se quedó, sin repetir lo que ya hiciste.",
   "chat.reasoning.label": "Razonamiento",
+  "chat.artifacts.region": "Artefactos mencionados en esta respuesta",
+  "chat.artifacts.open": "Abrir {name} en la pestaña Files",
   "chat.code.label": "código",
   "chat.code.copy": "Copiar código",
   "chat.error.label": "Error",

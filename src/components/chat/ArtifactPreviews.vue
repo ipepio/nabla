@@ -1,194 +1,310 @@
 <script setup lang="ts">
-import { computed, ref, watch, onBeforeUnmount, inject, type Ref } from 'vue'
-import { artifactPaths } from './artifact-paths'
-import { fsReadPreviewBytes } from '@/contracts/commands'
+// The artifacts an answer mentions, as cards under it (S4 of
+// `odd/tasks/chat-artifact-previews.md`).
+//
+// TWO RULES SHAPE THIS COMPONENT:
+//
+//  1. RUST IS THE ONLY WITNESS. A path in the text is a claim; `fsReadPreview` is
+//     the answer. No card is drawn for a path that Rust does not report as a
+//     previewable image or PDF, so a mention of a file that does not exist (or of
+//     a directory, or of something too large) simply does not become a button the
+//     human can press. SVG is excluded on purpose: Rust previews it, but in the
+//     chat it would be a document that can carry script (v1, S4).
+//  2. THE CACHE IS INCREMENTAL. An answer streams, so its text changes once per
+//     delta while the artifacts it names stay the same. Verifying a path on every
+//     delta would be a filesystem read per token; instead each verified path is
+//     cached by `root + "\0" + relPath` while the text still mentions it. Failures
+//     are NOT cached: a path that could not be read while the agent had not
+//     written it yet must be retried on the next recompute.
+//
+// The blob URLs this component creates are its own to revoke: one is released
+// when its path leaves the text, when the workspace changes, when the preference
+// turns off, and on unmount. Nothing is drawn from a raw path, ever.
+import { computed, inject, onBeforeUnmount, ref, watch, type Ref } from "vue";
+import { FileTextIcon, ImageIcon } from "@lucide/vue";
+import { fsReadPreview, fsReadPreviewBytes } from "@/contracts/commands";
+import type { FsPreview } from "@/contracts/types";
+import { t } from "@/lib/i18n";
+import { showChatPreviews } from "@/lib/preferences";
+import { artifactPaths } from "./artifact-paths";
 
-const props = defineProps<{ text: string }>()
+/**
+ * The most cards one message shows. An answer that names fifty files is a report,
+ * not a gallery: past this point the drawer's Files pane is the way to look.
+ */
+const PREVIEW_LIMIT = 6;
 
-const root = inject<Ref<string>>('artifactRoot')
-const enabled = inject<Ref<boolean>>('artifactsEnabled', ref(false))
-const openArtifact = inject<(root: string, rel: string) => void>('openArtifact')
+const props = defineProps<{ text: string }>();
 
-interface ArtifactEntry {
-  relativePath: string
-  displayName: string
-  isImage: boolean
-  isPdf: boolean
-  previewUrl: string | null
+/** The active workspace, provided by `App.vue`; empty when none is selected. */
+const root = inject<Ref<string>>("artifactRoot");
+/** The click-to-open request, provided by `App.vue` (S3). */
+const openArtifact = inject<(root: string, rel: string) => void>("openArtifact");
+/**
+ * The workspace as a plain value. It also travels on each `<img>`
+ * (`data-copy-workspace`), so the context menu can copy the picture through the
+ * native clipboard with the path Rust validated (S6).
+ */
+const rootPath = computed<string>(() => root?.value ?? "");
+
+/** One verified artifact: an image with its own blob URL, or a PDF card. */
+interface ImageArtifact {
+  kind: "image";
+  relativePath: string;
+  displayName: string;
+  /** The blob URL this component owns and must revoke. */
+  url: string;
 }
 
-const entries = ref<ArtifactEntry[]>([])
-let generation = 0
-const activeUrls: string[] = []
+interface PdfArtifact {
+  kind: "pdf";
+  relativePath: string;
+  displayName: string;
+}
 
-function revokeAll() {
-  for (const url of activeUrls) {
-    URL.revokeObjectURL(url)
+type Artifact = ImageArtifact | PdfArtifact;
+
+/** Everything Rust confirmed, keyed by `root + "\0" + relPath`. */
+const cache = new Map<string, Artifact>();
+/** Keys with a read in flight, so one path never costs two requests. */
+const pending = new Set<string>();
+/** The cards drawn, in the answer's order (only verified entries appear). */
+const artifacts = ref<Artifact[]>([]);
+/** The key order the cards follow, i.e. the mention order of the current text. */
+let order: string[] = [];
+/** Bumped only when the request is cleared; a late answer for an old one is dropped. */
+let generation = 0;
+let disposed = false;
+
+function keyOf(workspace: string, relPath: string): string {
+  return workspace + "\u0000" + relPath;
+}
+
+/** The mentions of the current text, resolved against the active workspace. */
+const paths = computed<string[]>(() => {
+  const workspace = root?.value ?? "";
+  if (!showChatPreviews.value || workspace === "") return [];
+  return artifactPaths(props.text, workspace).slice(0, PREVIEW_LIMIT);
+});
+
+/**
+ * What the component is being asked to show, as one comparable value. The watcher
+ * below keys off this instead of the text: a streamed delta that adds prose but no
+ * new path must not cancel the reads that are already running.
+ */
+const signature = computed<string>(() => {
+  const workspace = root?.value ?? "";
+  const list = paths.value;
+  if (workspace === "" || list.length === 0) return "";
+  return workspace + "\u0000" + list.join("\u0000");
+});
+
+function release(artifact: Artifact): void {
+  if (artifact.kind === "image") URL.revokeObjectURL(artifact.url);
+}
+
+/** Redraws the cards from the cache, following the current mention order. */
+function syncArtifacts(): void {
+  const next: Artifact[] = [];
+  for (const key of order) {
+    const hit = cache.get(key);
+    if (hit !== undefined) next.push(hit);
   }
-  activeUrls.length = 0
+  artifacts.value = next;
 }
 
-function classify(name: string): { isImage: boolean; isPdf: boolean } {
-  const ext = name.toLowerCase().split('.').pop() ?? ''
-  return {
-    isImage: ext === 'png' || ext === 'jpg' || ext === 'jpeg',
-    isPdf: ext === 'pdf',
+/**
+ * Drops every verified artifact and releases the URLs it owned.
+ *
+ * It is also the ONLY thing that advances `generation`: a reconcile never does,
+ * because the reads it has in flight are still valid for the new text. Advancing
+ * the counter on every delta was a bug — a path whose read was already running
+ * saw its answer discarded as "stale", and `pending` then kept it from ever being
+ * requested again, so the card never appeared while the answer streamed.
+ */
+function clearAll(): void {
+  generation += 1;
+  for (const artifact of cache.values()) release(artifact);
+  cache.clear();
+  pending.clear();
+  order = [];
+  artifacts.value = [];
+}
+
+/**
+ * Brings the cache in line with the current text: release what is no longer
+ * mentioned, then start the reads that are missing. Called only when the signature
+ * changes, so an in-flight read survives a delta that changes nothing.
+ */
+function reconcile(): void {
+  const workspace = root?.value ?? "";
+  const list = paths.value;
+  const keys = list.map((relPath) => keyOf(workspace, relPath));
+  order = keys;
+
+  const keep = new Set(keys);
+  for (const [key, artifact] of cache) {
+    if (keep.has(key)) continue;
+    cache.delete(key);
+    release(artifact);
+  }
+  syncArtifacts();
+
+  const current = generation;
+  for (let i = 0; i < list.length; i += 1) {
+    const key = keys[i];
+    if (cache.has(key) || pending.has(key)) continue;
+    pending.add(key);
+    void verify(workspace, list[i], key, current);
   }
 }
 
-async function loadPreviews(gen: number) {
-  if (!enabled.value || !root?.value) return
+/**
+ * Whether a read that started when `current` was the generation must be thrown
+ * away: the component went away, the cards were cleared, or the text stopped
+ * mentioning the path (which also covers a workspace switch, because the key
+ * carries the workspace).
+ */
+function isStale(current: number, key: string): boolean {
+  return disposed || current !== generation || !order.includes(key);
+}
 
-  const currentRoot = root.value
-  const paths = artifactPaths(props.text, currentRoot).slice(0, 6)
+/**
+ * Asks Rust about one path and caches the answer when it is previewable here.
+ *
+ * A refusal is silence, not a cache entry: a missing file during streaming is the
+ * normal case (the agent writes it a moment later), so the next reconcile asks
+ * again. The same rule covers a directory, a permission problem and a file past
+ * the size limit — none of them is a card.
+ */
+async function verify(
+  workspace: string,
+  relPath: string,
+  key: string,
+  current: number,
+): Promise<void> {
+  const stale = () => isStale(current, key);
+  try {
+    const preview: FsPreview = await fsReadPreview(workspace, relPath);
+    if (stale()) return;
 
-  const nextEntries: ArtifactEntry[] = paths.map((rel) => {
-    const name = rel.split('/').pop() ?? rel
-    const { isImage, isPdf } = classify(name)
-    return { relativePath: rel, displayName: name, isImage, isPdf, previewUrl: null }
-  })
-
-  entries.value = nextEntries
-
-  for (let i = 0; i < nextEntries.length; i++) {
-    const entry = nextEntries[i]
-    if (!entry.isImage) continue
-
-    try {
-      const buffer: ArrayBuffer = await fsReadPreviewBytes(currentRoot, entry.relativePath)
-      if (gen !== generation) return
-
-      const blob = new Blob([buffer], { type: /\.(jpe?g)$/i.test(entry.relativePath) ? 'image/jpeg' : 'image/png' })
-      const url = URL.createObjectURL(blob)
-      activeUrls.push(url)
-
-      if (gen !== generation) {
-        URL.revokeObjectURL(url)
-        return
-      }
-
-      entries.value[i].previewUrl = url
-    } catch {
-      // safe failure – leave previewUrl as null
+    const artifact = await verifiedArtifact(workspace, relPath, preview, stale);
+    if (artifact === null) return;
+    if (stale()) {
+      // A blob URL that was just built is ours to release, not a leak.
+      release(artifact);
+      return;
     }
+    cache.set(key, artifact);
+    syncArtifacts();
+  } catch {
+    // No card, and nothing remembered: see the function note.
+  } finally {
+    // A `clearAll()` emptied `pending` already; touching it now would delete the
+    // entry a fresher read of the same path has just added.
+    if (current === generation) pending.delete(key);
   }
 }
 
-const joinedKey = computed(() => {
-  if (!enabled.value || !root?.value) return ''
-  return root.value + '\x00' + artifactPaths(props.text, root.value).slice(0, 6).join('\x00')
-})
+/** The card for a confirmed preview, or `null` when the chat does not draw it. */
+async function verifiedArtifact(
+  workspace: string,
+  relPath: string,
+  preview: FsPreview,
+  stale: () => boolean,
+): Promise<Artifact | null> {
+  const displayName = relPath.split("/").pop() ?? relPath;
 
-watch(joinedKey, (newKey) => {
-  generation++
-  const gen = generation
-  revokeAll()
-  entries.value = []
-  if (newKey) {
-    loadPreviews(gen)
+  if (preview.kind === "image") {
+    // No guessing: without the mime Rust reported there is nothing trustworthy to
+    // hand the browser, and an SVG is a script-carrying document (v1, S4).
+    const mime = preview.mime;
+    if (mime === null || mime === "image/svg+xml") return null;
+    const bytes = await fsReadPreviewBytes(workspace, relPath);
+    if (stale()) return null;
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    return { kind: "image", relativePath: relPath, displayName, url };
   }
-}, { immediate: true })
+
+  if (preview.kind === "pdf") {
+    // A PDF is drawn as a card, never inline: the drawer's FilePreview is where it
+    // is read, and one click below opens it there (S3).
+    return { kind: "pdf", relativePath: relPath, displayName };
+  }
+
+  return null;
+}
+
+watch(
+  signature,
+  (next) => {
+    // Clearing is the only event that invalidates in-flight reads; a new path
+    // arriving mid-stream must not (see `clearAll`).
+    if (next === "") {
+      clearAll();
+      return;
+    }
+    reconcile();
+  },
+  { immediate: true },
+);
 
 onBeforeUnmount(() => {
-  generation++
-  revokeAll()
-})
+  disposed = true;
+  clearAll();
+});
 
-function handleOpen(rel: string) {
-  if (!root?.value || !openArtifact) return
-  openArtifact(root.value, rel)
+function handleOpen(relPath: string): void {
+  const workspace = root?.value ?? "";
+  if (workspace === "" || openArtifact === undefined) return;
+  openArtifact(workspace, relPath);
 }
 </script>
 
 <template>
   <section
-    v-if="entries.length"
-    class="artifact-previews"
+    v-if="artifacts.length"
+    class="flex flex-wrap gap-2"
     role="region"
-    aria-label="Artifact previews"
+    :aria-label="t('chat.artifacts.region')"
   >
-    <ul class="artifact-list">
-      <li
-        v-for="entry in entries"
-        :key="entry.relativePath"
-        class="artifact-item"
+    <button
+      v-for="artifact in artifacts"
+      :key="artifact.relativePath"
+      type="button"
+      class="flex w-32 flex-col overflow-hidden rounded-lg border border-border bg-card text-start transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden"
+      :aria-label="t('chat.artifacts.open', { name: artifact.displayName })"
+      @click="handleOpen(artifact.relativePath)"
+    >
+      <img
+        v-if="artifact.kind === 'image'"
+        :src="artifact.url"
+        :alt="artifact.displayName"
+        :data-copy-workspace="rootPath"
+        :data-copy-rel-path="artifact.relativePath"
+        class="h-20 w-full object-cover"
+      />
+      <span
+        v-else
+        class="flex h-20 w-full items-center justify-center bg-muted/40 text-muted-foreground"
       >
-        <button
-          type="button"
-          class="artifact-button"
-          @click="handleOpen(entry.relativePath)"
-        >
-          <img
-            v-if="entry.previewUrl"
-            :src="entry.previewUrl"
-            :alt="entry.displayName"
-            class="artifact-image"
-          />
-          <span v-else class="artifact-icon" aria-hidden="true">
-            {{ entry.isPdf ? '📄' : '🖼️' }}
-          </span>
-          <span class="artifact-name">{{ entry.displayName }}</span>
-        </button>
-      </li>
-    </ul>
+        <FileTextIcon class="size-6" aria-hidden="true" />
+      </span>
+      <span class="flex items-center gap-1 px-2 py-1.5">
+        <ImageIcon
+          v-if="artifact.kind === 'image'"
+          class="size-3 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <FileTextIcon
+          v-else
+          class="size-3 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <span class="truncate text-[11px] text-foreground">
+          {{ artifact.displayName }}
+        </span>
+      </span>
+    </button>
   </section>
 </template>
-
-<style scoped>
-.artifact-previews {
-  padding: var(--spacing-sm, 0.5rem);
-}
-
-.artifact-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-sm, 0.5rem);
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.artifact-item {
-  flex: 0 0 auto;
-}
-
-.artifact-button {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.5rem;
-  border: 1px solid var(--border-color, #ccc);
-  border-radius: var(--radius-md, 6px);
-  background: var(--surface-bg, #f9f9f9);
-  color: var(--text-color, inherit);
-  cursor: pointer;
-  transition: background 0.15s ease;
-  max-width: 140px;
-}
-
-.artifact-button:hover {
-  background: var(--surface-hover, #eee);
-}
-
-.artifact-image {
-  width: 80px;
-  height: 80px;
-  object-fit: cover;
-  border-radius: var(--radius-sm, 4px);
-}
-
-.artifact-icon {
-  font-size: 2rem;
-  line-height: 1;
-}
-
-.artifact-name {
-  font-size: 0.75rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100%;
-  text-align: center;
-}
-</style>
