@@ -72,3 +72,27 @@ test("detectMarkdownShortcut recognizes headings, lists, todo, quote, code and d
   assert.deepEqual(detectMarkdownShortcut("---"), { kind: "divider", rest: "" });
   assert.equal(detectMarkdownShortcut("Normal text"), null);
 });
+
+test("parseMarkdownToBlocks never loops infinitely on malformed table or image lines", () => {
+  const md = [
+    "| single pipe line without separator",
+    "",
+    "![alt](image.png) trailing caption",
+    "",
+    "![incomplete image syntax",
+    "",
+    "| lonely pipe at end",
+  ].join("\n");
+
+  const blocks = parseMarkdownToBlocks(md);
+  assert.equal(blocks.length, 4);
+  assert.deepEqual(
+    blocks.map((b) => (b.kind === "paragraph" ? b.text : b.kind)),
+    [
+      "| single pipe line without separator",
+      "![alt](image.png) trailing caption",
+      "![incomplete image syntax",
+      "| lonely pipe at end",
+    ],
+  );
+});

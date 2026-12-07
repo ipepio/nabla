@@ -13,7 +13,7 @@
 // a delegation, not a tool step of this chat, so it renders as the helper card in
 // the same position and order the chip would have taken. Everything else stays a
 // chip.
-import { reactive, type Component } from "vue";
+import { computed, reactive, type Component } from "vue";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -80,6 +80,9 @@ function isDelegation(tool: ToolEntry): boolean {
   return tool.toolName === SUBAGENT_RUN_TOOL;
 }
 
+const delegations = computed(() => props.tools.filter(isDelegation));
+const regularTools = computed(() => props.tools.filter((tool) => !isDelegation(tool)));
+
 function toolIcon(state: ToolEntry["state"]): Component {
   switch (state) {
     case "running":
@@ -127,16 +130,28 @@ function toolStateLabel(state: ToolEntry["state"]): string {
 
 <template>
   <div class="flex flex-col gap-2">
-    <div class="flex flex-wrap items-center gap-2">
-      <template v-for="tool in tools" :key="tool.toolCallId">
-        <SubagentCard
-          v-if="isDelegation(tool)"
-          :tool="tool"
-          :parent-session-id="parentSessionId"
-          :workspace-id="workspaceId"
-        />
+    <div
+      v-if="delegations.length > 0"
+      class="no-scrollbar flex flex-nowrap items-stretch gap-2 overflow-x-auto"
+    >
+      <SubagentCard
+        v-for="tool in delegations"
+        :key="tool.toolCallId"
+        :tool="tool"
+        :parent-session-id="parentSessionId"
+        :workspace-id="workspaceId"
+        :class="
+          delegations.length > 1
+            ? 'min-w-[160px] flex-1 basis-0'
+            : 'w-fit max-w-full'
+        "
+      />
+    </div>
+
+    <div v-if="regularTools.length > 0" class="flex flex-wrap items-center gap-2">
+      <template v-for="tool in regularTools" :key="tool.toolCallId">
         <button
-          v-else-if="hasDetails(tool)"
+          v-if="hasDetails(tool)"
           type="button"
           class="inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] leading-tight transition-colors outline-hidden hover:border-foreground/25 focus-visible:ring-2 focus-visible:ring-ring"
           :class="toolChipClasses(tool.state)"
@@ -186,7 +201,7 @@ function toolStateLabel(state: ToolEntry["state"]): string {
     </div>
 
     <div
-      v-for="tool in tools.filter((entry) => !isDelegation(entry) && isExpanded(entry))"
+      v-for="tool in regularTools.filter((entry) => isExpanded(entry))"
       :key="`${tool.toolCallId}-details`"
       :class="[
         'overflow-hidden rounded-lg border text-xs',

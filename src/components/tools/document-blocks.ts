@@ -233,9 +233,10 @@ export function parseMarkdownToBlocks(markdown: string): DocBlock[] {
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !/^(#{1,4}\s|```|>|[-*+]\s|\d+\.\s|!\[|\||(-{3,}|\*{3,}|_{3,})$)/.test(
-        lines[i].trim(),
-      )
+      (paraLines.length === 0 ||
+        !/^(#{1,4}\s|```|>|[-*+]\s|\d+\.\s|!\[|\||(-{3,}|\*{3,}|_{3,})$)/.test(
+          lines[i].trim(),
+        ))
     ) {
       paraLines.push(lines[i]);
       i += 1;

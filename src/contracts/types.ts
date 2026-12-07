@@ -286,6 +286,8 @@ export interface AppSettings {
   browserSearchEngine?: string;
   /** Opt-in live bash/tool command & streaming output view in chat turns. */
   showToolDetails?: boolean;
+  /** Opt-in per-response telemetry strip (duration, tokens, tok/s, cost). */
+  showResponseMetrics?: boolean;
   /**
    * S2 of `odd/tasks/chat-artifact-previews.md`: the "Show chat previews"
    * toggle. On, an assistant answer that mentions a local image, PDF or Mermaid
@@ -384,10 +386,21 @@ export interface SessionDto {
  * `at` is pi's own timestamp string, `null` when the line carries none: the
  * store passes it through untouched and the view formats it for display.
  */
+/** Token and cost usage parsed from an assistant message in pi's JSONL file. */
+export interface TranscriptUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costUsd: number;
+}
+
 export interface TranscriptMessage {
   role: TranscriptRole;
   text: string;
   at: string | null;
+  usage?: TranscriptUsage;
 }
 
 /** The roles a pi transcript line can have; anything else is ignored by Rust. */

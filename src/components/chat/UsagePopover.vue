@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { GaugeIcon, RefreshCwIcon } from "@lucide/vue";
+import { ExternalLinkIcon, GaugeIcon, RefreshCwIcon } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { commandErrorMessage, getUsageSnapshot } from "@/contracts/commands";
+import { commandErrorMessage, getUsageSnapshot, openExternalUrl } from "@/contracts/commands";
 import type {
   LocalUsageRow,
   ProviderQuotaSnapshot,
@@ -108,6 +108,40 @@ const visibleLocal = computed<LocalUsageRow[]>(() => {
     return p.includes(needle);
   });
 });
+
+const visibleTotals = computed(() => {
+  const s = snapshot.value;
+  if (!s) return { todayTokens: 0, todayCost: 0, weekTokens: 0, weekCost: 0 };
+  if (selectedTab.value === "all") {
+    return {
+      todayTokens: s.totalTodayTokens,
+      todayCost: s.totalTodayCost,
+      weekTokens: s.totalWeekTokens,
+      weekCost: s.totalWeekCost,
+    };
+  }
+  return visibleLocal.value.reduce(
+    (acc, row) => ({
+      todayTokens: acc.todayTokens + row.todayTokens,
+      todayCost: acc.todayCost + row.todayCost,
+      weekTokens: acc.weekTokens + row.weekTokens,
+      weekCost: acc.weekCost + row.weekCost,
+    }),
+    { todayTokens: 0, todayCost: 0, weekTokens: 0, weekCost: 0 },
+  );
+});
+
+function externalUsageUrlFor(quota: ProviderQuotaSnapshot): { label: string; url: string } | null {
+  if (quota.providerId !== "openai") return null;
+  if (quota.plan === "API") {
+    return { label: "platform.openai.com/usage", url: "https://platform.openai.com/usage" };
+  }
+  return { label: "chatgpt.com/settings/usage", url: "https://chatgpt.com/settings/usage" };
+}
+
+function openUsageDashboard(url: string): void {
+  void openExternalUrl(url).catch(() => {});
+}
 
 /**
  * Header pill quota: only shows remaining % for the currently selected provider
@@ -276,6 +310,15 @@ function barColorClass(pct: number): string {
             >
               {{ quota.error }}
             </p>
+            <button
+              v-if="quota.windows.length === 0 && externalUsageUrlFor(quota)"
+              type="button"
+              class="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+              @click.stop="openUsageDashboard(externalUsageUrlFor(quota)!.url)"
+            >
+              <span>{{ externalUsageUrlFor(quota)!.label }}</span>
+              <ExternalLinkIcon class="size-3 shrink-0" />
+            </button>
           </div>
         </div>
 
@@ -284,19 +327,19 @@ function barColorClass(pct: number): string {
           <div class="rounded-lg border border-border bg-secondary/40 px-2.5 py-2">
             <div class="text-[10px] text-muted-foreground">Today</div>
             <div class="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
-              {{ formatTokens(snapshot.totalTodayTokens) }} tok
+              {{ formatTokens(visibleTotals.todayTokens) }} tok
             </div>
             <div class="font-mono text-[10px] tabular-nums text-muted-foreground">
-              {{ formatCost(snapshot.totalTodayCost) }}
+              {{ formatCost(visibleTotals.todayCost) }}
             </div>
           </div>
           <div class="rounded-lg border border-border bg-secondary/40 px-2.5 py-2">
             <div class="text-[10px] text-muted-foreground">Last 7 days</div>
             <div class="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
-              {{ formatTokens(snapshot.totalWeekTokens) }} tok
+              {{ formatTokens(visibleTotals.weekTokens) }} tok
             </div>
             <div class="font-mono text-[10px] tabular-nums text-muted-foreground">
-              {{ formatCost(snapshot.totalWeekCost) }}
+              {{ formatCost(visibleTotals.weekCost) }}
             </div>
           </div>
         </div>

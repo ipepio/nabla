@@ -194,6 +194,11 @@ pub struct Settings {
     /// execution stays compact chips until explicitly enabled in Settings.
     #[serde(default)]
     pub show_tool_details: bool,
+    /// Opt-in per-response telemetry strip under assistant replies (duration,
+    /// token counts, output tok/s, and cost). Off by default so the chat stays
+    /// minimal until enabled in Settings.
+    #[serde(default)]
+    pub show_response_metrics: bool,
     /// S2 of `chat-artifact-previews.md`: the "Show chat previews" toggle. On,
     /// an assistant answer that mentions a local image, PDF or Mermaid diagram
     /// renders the preview inline. An absent field (a file written before this
@@ -302,6 +307,7 @@ impl Default for Settings {
             voice: VoicePreferences::default(),
             browser_search_engine: default_browser_search_engine(),
             show_tool_details: false,
+            show_response_metrics: false,
             show_chat_previews: default_true(),
             acp: AcpPreferences::default(),
         }

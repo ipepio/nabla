@@ -31,6 +31,8 @@
   "settings.general.showReasoning.description": "Muestra el razonamiento que produce el agente encima de cada respuesta. Desactivado, no se muestra nunca.",
   "settings.general.showToolDetails": "Mostrar comandos y salida en vivo",
   "settings.general.showToolDetails.description": "Muestra el comando en ejecución y su salida en tiempo real debajo de los chips de bash y herramientas (funciona tanto en Nabla como en agentes ACP).",
+  "settings.general.showResponseMetrics": "Mostrar métricas de respuesta",
+  "settings.general.showResponseMetrics.description": "Muestra duración, tokens procesados, velocidad (tok/s) y coste debajo de cada respuesta del asistente.",
   "settings.general.showChatPreviews": "Mostrar previews en el chat",
   "settings.general.showChatPreviews.description": "Previsualiza las imágenes locales, los PDF y los diagramas Mermaid que menciona una respuesta, y ábrelos en la pestaña Files del drawer.",
   "settings.general.queueMessages": "Encolar mensajes",

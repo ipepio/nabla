@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.ipepio.nabla</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Nabla</name>
+  <summary>Desktop AI assistant harness built on Pi</summary>
+  <developer id="com.ipepio">
+    <name>ipepio</name>
+  </developer>
+  <description>
+    <p>
+      Nabla is a local-first desktop AI assistant built on Pi with multi-workspace
+      sessions, an embedded browser, integrated file preview and text editor,
+      workspace terminal, MCP servers, and subagent orchestration.
+    </p>
+    <ul>
+      <li>Multi-workspace conversations backed by native Pi JSONL transcripts</li>
+      <li>Built-in file explorer with live preview, inline editing, and git diff viewer</li>
+      <li>Embedded browser, integrated terminal, MCP tools, and configurable subagent profiles</li>
+      <li>Optional local on-device voice (STT and TTS) and multi-provider model management</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">Nabla.desktop</launchable>
+  <icon type="stock">nabla</icon>
+  <url type="homepage">https://github.com/ipepio/nabla</url>
+  <url type="bugtracker">https://github.com/ipepio/nabla/issues</url>
+  <url type="vcs-browser">https://github.com/ipepio/nabla</url>
+  <categories>
+    <category>Office</category>
+    <category>Utility</category>
+    <category>Development</category>
+  </categories>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.4.12" date="2026-12-07">
+      <description>
+        <p>Linux NVIDIA WebKit stability fix, OpenAI usage tab, per-response metrics, parallel subagent cards, live new-model reload, and Ubuntu Software Center AppStream metadata.</p>
+      </description>
+    </release>
+    <release version="0.4.11" date="2026-12-06">
+      <description>
+        <p>Core performance optimizations, stability fixes, and improved Linux desktop integration.</p>
+      </description>
+    </release>
+  </releases>
+</component>

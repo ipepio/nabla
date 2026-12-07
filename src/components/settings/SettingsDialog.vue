@@ -146,6 +146,7 @@ import {
   setQueueMessages,
   setShowReasoning,
   setShowChatPreviews,
+  setShowResponseMetrics,
   setShowToolDetails,
   setToolEnabled,
   setWebSearchCredentials,
@@ -153,6 +154,7 @@ import {
   setWebSearchInstance,
   showReasoning,
   showChatPreviews,
+  showResponseMetrics,
   showToolDetails,
   webSearchCredentials,
   webSearchEnabled,
@@ -610,6 +612,10 @@ function handleShowToolDetails(next: boolean) {
   void setShowToolDetails(next);
 }
 
+function handleShowResponseMetrics(next: boolean) {
+  void setShowResponseMetrics(next);
+}
+
 /** S2 of `chat-artifact-previews.md`: the "Show chat previews" switch. */
 function handleShowChatPreviews(next: boolean) {
   void setShowChatPreviews(next);
@@ -824,6 +830,7 @@ async function handleSaveKey() {
     providers.value = providers.value.map((entry) =>
       entry.id === summary.id ? summary : entry,
     );
+    void refreshModels({ force: true });
     closeKeyEditor();
   } catch (cause) {
     // A rejected key keeps the editor open with what was typed.
@@ -979,6 +986,7 @@ async function handleSaveAll(): Promise<void> {
       language: locale.value,
       showReasoning: showReasoning.value,
       showToolDetails: showToolDetails.value,
+      showResponseMetrics: showResponseMetrics.value,
       showChatPreviews: showChatPreviews.value,
       queueMessages: queueMessages.value,
       acp: { ...acpPreferences.value },
@@ -1344,6 +1352,40 @@ watch(open, (isOpen) => {
                       :class="[
                         'size-3.5 rounded-full transition-transform',
                         showToolDetails
+                          ? 'translate-x-4.5 bg-primary'
+                          : 'translate-x-0.5 bg-muted-foreground',
+                      ]"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                <div class="flex items-start justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                  <div class="min-w-0">
+                    <p class="text-xs font-medium text-foreground">
+                      {{ t("settings.general.showResponseMetrics") }}
+                    </p>
+                    <p class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ t("settings.general.showResponseMetrics.description") }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="showResponseMetrics"
+                    :aria-label="t('settings.general.showResponseMetrics')"
+                    :class="[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                      showResponseMetrics
+                        ? 'border-primary/40 bg-primary/15'
+                        : 'border-border bg-accent',
+                    ]"
+                    @click="handleShowResponseMetrics(!showResponseMetrics)"
+                  >
+                    <span
+                      :class="[
+                        'size-3.5 rounded-full transition-transform',
+                        showResponseMetrics
                           ? 'translate-x-4.5 bg-primary'
                           : 'translate-x-0.5 bg-muted-foreground',
                       ]"

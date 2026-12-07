@@ -21,6 +21,7 @@ import ArtifactPreviews from "@/components/chat/ArtifactPreviews.vue";
 import AssistantText from "@/components/chat/AssistantText.vue";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
+import type { ResponseMetrics } from "@/lib/session-store";
 import { speakText, speakingError, speakingKey, speakingLoading } from "@/lib/voice-player";
 
 const props = defineProps<{
@@ -30,7 +31,78 @@ const props = defineProps<{
   at?: string;
   /** True while this assistant bubble is actively streaming. */
   streaming?: boolean;
+  /** Per-response timing, tokens, speed, and cost (assistant turns). */
+  metrics?: ResponseMetrics;
+  /** User preference toggle (`settings.general.showResponseMetrics`). */
+  showMetrics?: boolean;
 }>();
+
+function formatMetricDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function formatMetricTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function formatMetricCost(usd: number): string {
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(3)}`;
+}
+
+const metricsLine = computed<string | null>(() => {
+  if (!props.showMetrics || props.streaming || !props.metrics) return null;
+  const m = props.metrics;
+  const parts: string[] = [];
+  if (m.durationMs !== undefined) {
+    parts.push(formatMetricDuration(m.durationMs));
+  }
+  if (m.tokensPerSecond !== undefined && m.tokensPerSecond > 0) {
+    parts.push(`${m.tokensPerSecond.toFixed(1)} tok/s`);
+  }
+  if (m.totalTokens !== undefined && m.totalTokens > 0) {
+    if (m.inputTokens !== undefined && m.outputTokens !== undefined) {
+      parts.push(
+        `${formatMetricTokens(m.totalTokens)} tok (${formatMetricTokens(m.inputTokens)} in / ${formatMetricTokens(m.outputTokens)} out)`,
+      );
+    } else {
+      parts.push(`${formatMetricTokens(m.totalTokens)} tok`);
+    }
+  } else if (m.outputTokens !== undefined && m.outputTokens > 0) {
+    parts.push(`${formatMetricTokens(m.outputTokens)} out`);
+  }
+  if (m.costUsd !== undefined && m.costUsd > 0) {
+    parts.push(formatMetricCost(m.costUsd));
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+});
+
+const metricsTooltip = computed<string>(() => {
+  const m = props.metrics;
+  if (!m) return "";
+  const lines: string[] = [];
+  if (m.durationMs !== undefined) lines.push(`Duration: ${formatMetricDuration(m.durationMs)}`);
+  if (m.ttftMs !== undefined) lines.push(`First token: ${formatMetricDuration(m.ttftMs)}`);
+  if (m.tokensPerSecond !== undefined) lines.push(`Speed: ${m.tokensPerSecond.toFixed(1)} tok/s`);
+  if (m.inputTokens !== undefined) lines.push(`Input: ${m.inputTokens.toLocaleString()} tok`);
+  if (m.outputTokens !== undefined) lines.push(`Output: ${m.outputTokens.toLocaleString()} tok`);
+  if (m.cacheReadTokens !== undefined && m.cacheReadTokens > 0) {
+    lines.push(`Cache read: ${m.cacheReadTokens.toLocaleString()} tok`);
+  }
+  if (m.reasoningTokens !== undefined && m.reasoningTokens > 0) {
+    lines.push(`Reasoning: ${m.reasoningTokens.toLocaleString()} tok`);
+  }
+  if (m.totalTokens !== undefined) lines.push(`Total: ${m.totalTokens.toLocaleString()} tok`);
+  if (m.costUsd !== undefined && m.costUsd > 0) lines.push(`Cost: ${formatMetricCost(m.costUsd)}`);
+  return lines.join("\n");
+});
 
 const copied = ref(false);
 let resetHandle: number | null = null;
@@ -91,48 +163,59 @@ async function copyText() {
     <ArtifactPreviews :text="text" :streaming="streaming" />
     <div
       v-if="text !== ''"
-      class="flex items-center gap-1 transition-opacity"
-      :class="
-        isSpeakingThis
-          ? 'opacity-100'
-          : 'opacity-0 group-hover/assistant-msg:opacity-100 focus-within:opacity-100'
-      "
+      class="flex flex-wrap items-center gap-x-2 gap-y-1"
     >
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        class="text-muted-foreground hover:text-foreground"
-        :class="isSpeakingThis ? 'text-primary' : ''"
-        :aria-label="isSpeakingThis ? t('message.stopListening') : t('message.listen')"
-        :title="
-          speakingError && isSpeakingThis
-            ? speakingError
-            : isSpeakingThis
-              ? t('message.stopListening')
-              : t('message.listen')
+      <div
+        class="flex items-center gap-1 transition-opacity"
+        :class="
+          isSpeakingThis
+            ? 'opacity-100'
+            : 'opacity-0 group-hover/assistant-msg:opacity-100 focus-within:opacity-100'
         "
-        @click="toggleSpeak"
       >
-        <Loader2Icon v-if="isLoadingThis" class="size-3.5 animate-spin" />
-        <SquareIcon v-else-if="isSpeakingThis" class="size-3 fill-current" />
-        <Volume2Icon v-else class="size-3.5" />
-      </Button>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        class="text-muted-foreground hover:text-foreground"
-        :aria-label="t('message.copy')"
-        :title="t('message.copy')"
-        @click="copyText"
-      >
-        <CheckIcon v-if="copied" class="size-3.5 text-primary" />
-        <CopyIcon v-else class="size-3.5" />
-      </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          class="text-muted-foreground hover:text-foreground"
+          :class="isSpeakingThis ? 'text-primary' : ''"
+          :aria-label="isSpeakingThis ? t('message.stopListening') : t('message.listen')"
+          :title="
+            speakingError && isSpeakingThis
+              ? speakingError
+              : isSpeakingThis
+                ? t('message.stopListening')
+                : t('message.listen')
+          "
+          @click="toggleSpeak"
+        >
+          <Loader2Icon v-if="isLoadingThis" class="size-3.5 animate-spin" />
+          <SquareIcon v-else-if="isSpeakingThis" class="size-3 fill-current" />
+          <Volume2Icon v-else class="size-3.5" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          class="text-muted-foreground hover:text-foreground"
+          :aria-label="t('message.copy')"
+          :title="t('message.copy')"
+          @click="copyText"
+        >
+          <CheckIcon v-if="copied" class="size-3.5 text-primary" />
+          <CopyIcon v-else class="size-3.5" />
+        </Button>
+        <span
+          v-if="speakingError && (isSpeakingThis || lastTriedThis)"
+          class="ml-1 truncate text-[11px] text-destructive"
+        >
+          {{ speakingError }}
+        </span>
+      </div>
       <span
-        v-if="speakingError && (isSpeakingThis || lastTriedThis)"
-        class="ml-1 truncate text-[11px] text-destructive"
+        v-if="metricsLine"
+        class="font-mono text-[10px] tabular-nums text-muted-foreground/80"
+        :title="metricsTooltip"
       >
-        {{ speakingError }}
+        {{ metricsLine }}
       </span>
     </div>
   </div>

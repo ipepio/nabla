@@ -166,12 +166,13 @@ watch(
       <!-- Active subagents -->
       <div
         v-if="activeSubagents.length > 0"
-        class="flex flex-col gap-1.5"
+        class="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto"
       >
         <div
           v-for="child in activeSubagents"
           :key="`${child.agent}-${child.name}`"
           class="flex items-center gap-2 rounded-md border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px]"
+          :class="activeSubagents.length > 1 ? 'min-w-[150px] flex-1 basis-0' : 'w-full'"
         >
           <BotIcon
             class="size-3.5 shrink-0 text-primary"

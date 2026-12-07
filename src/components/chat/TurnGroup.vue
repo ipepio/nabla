@@ -18,6 +18,7 @@ import AssistantText from "@/components/chat/AssistantText.vue";
 import MessageBubble from "@/components/chat/MessageBubble.vue";
 import QuestionCard from "@/components/chat/QuestionCard.vue";
 import ReasoningBlock from "@/components/chat/ReasoningBlock.vue";
+import SubagentCard from "@/components/chat/SubagentCard.vue";
 import ToolChips from "@/components/chat/ToolChips.vue";
 import ToolSummary from "@/components/chat/ToolSummary.vue";
 import type { TurnStep } from "@/components/chat/turn-groups";
@@ -59,6 +60,8 @@ const props = defineProps<{
   showReasoning: boolean;
   /** Opt-in preference: show live bash/tool command & streaming output details. */
   showToolDetails?: boolean;
+  /** Opt-in preference: show per-response duration, token counts, speed and cost. */
+  showResponseMetrics?: boolean;
   /** Whether running chips auto-expand inline inside `ToolChips`. */
   autoExpandRunningTools?: boolean;
   /**
@@ -120,7 +123,14 @@ function intermediateTextOf(step: TurnStep): string | null {
 
 /** The live step's reasoning / chips, only while the turn is running. */
 const liveReasoningText = computed(() => props.liveReasoning ?? "");
-const liveChipList = computed(() => (props.live ? (props.liveTools ?? []) : []));
+const liveDelegations = computed(() =>
+  props.live ? props.tools.filter((tool) => tool.toolName === "run_agent") : [],
+);
+const liveChipList = computed(() =>
+  props.live
+    ? (props.liveTools ?? []).filter((tool) => tool.toolName !== "run_agent")
+    : [],
+);
 const liveAnswerText = computed(() => (props.live ? (props.liveText ?? "") : ""));
 
 /**
@@ -216,7 +226,8 @@ const notice = computed<string | null>(() => {
     </ToolSummary>
 
     <!-- S3: the step running right now stays outside the fold — its reasoning and
-         its chips are the informative moment, not folded context. -->
+         its chips are the informative moment, not folded context. All subagents
+         delegated during this live turn stay visible side-by-side in one row. -->
     <template v-if="live">
       <ReasoningBlock
         v-if="showReasoning && liveReasoningText !== '' && liveMessageId"
@@ -224,6 +235,23 @@ const notice = computed<string | null>(() => {
         :text="liveReasoningText"
         live
       />
+      <div
+        v-if="liveDelegations.length > 0"
+        class="no-scrollbar flex flex-nowrap items-stretch gap-2 overflow-x-auto"
+      >
+        <SubagentCard
+          v-for="tool in liveDelegations"
+          :key="tool.toolCallId"
+          :tool="tool"
+          :parent-session-id="parentSessionId ?? null"
+          :workspace-id="workspaceId ?? null"
+          :class="
+            liveDelegations.length > 1
+              ? 'min-w-[160px] flex-1 basis-0'
+              : 'w-fit max-w-full'
+          "
+        />
+      </div>
       <ToolChips
         v-if="liveChipList.length > 0"
         :tools="liveChipList"
@@ -247,6 +275,8 @@ const notice = computed<string | null>(() => {
       role="assistant"
       :text="answer.text"
       :streaming="false"
+      :metrics="answer.metrics"
+      :show-metrics="showResponseMetrics === true"
     />
 
     <!-- S3/S4 of `turn-continuity.md`: the turn did not end on its own, so it

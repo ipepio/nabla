@@ -1,6 +1,6 @@
 [package]
 name = "nabla"
-version = "0.4.11"
+version = "0.4.12"
 license = "Apache-2.0"
 description = "Desktop AI assistant harness built on Pi"
 authors = ["ipepio <isaac@ipepio.dev>"]

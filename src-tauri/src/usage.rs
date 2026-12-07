@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1256,26 +1257,54 @@ fn read_claude_oauth_token(pi_agent_dir: &Path, home_dir: &Path) -> Option<Strin
     None
 }
 
+fn extract_chatgpt_account_id_from_jwt(token: &str) -> Option<String> {
+    let payload_b64 = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let payload: Value = serde_json::from_slice(&decoded).ok()?;
+    payload
+        .get("https://api.openai.com/auth")
+        .and_then(|v| v.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_openai_codex_from_auth_file(path: &Path) -> Option<(String, Option<String>)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let entry = val.get("openai-codex").and_then(Value::as_object)?;
+    if entry.get("type").and_then(Value::as_str) != Some("oauth") {
+        return None;
+    }
+    let token = entry
+        .get("access")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let account_id = entry
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_chatgpt_account_id_from_jwt(token));
+    Some((token.to_string(), account_id))
+}
+
 fn read_openai_oauth_token(
     pi_agent_dir: &Path,
     home_dir: &Path,
 ) -> Option<(String, Option<String>)> {
-    let nabla_auth = pi_agent_dir.join("auth.json");
-    if let Ok(raw) = fs::read_to_string(nabla_auth)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(entry) = val.get("openai-codex").and_then(Value::as_object)
-        && entry.get("type").and_then(Value::as_str) == Some("oauth")
-        && let Some(token) = entry
-            .get("access")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let account_id = entry
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        return Some((token.to_string(), account_id));
+    if let Some(found) = read_openai_codex_from_auth_file(&pi_agent_dir.join("auth.json")) {
+        return Some(found);
+    }
+
+    let user_pi_auth = home_dir.join(".pi").join("agent").join("auth.json");
+    if let Some(found) = read_openai_codex_from_auth_file(&user_pi_auth) {
+        return Some(found);
     }
 
     let codex_auth = home_dir.join(".codex").join("auth.json");
@@ -1292,8 +1321,52 @@ fn read_openai_oauth_token(
             .get("tokens")
             .and_then(|t| t.get("account_id"))
             .and_then(Value::as_str)
-            .map(str::to_string);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_chatgpt_account_id_from_jwt(token));
         return Some((token.to_string(), account_id));
+    }
+    None
+}
+
+/// Detects non-Codex OpenAI credentials (`"openai"` entry from Sign in with
+/// ChatGPT direct OAuth or an OpenAI API key) so the Usage popover still shows
+/// an OpenAI tab with local token/cost breakdown and an honest quota hint.
+fn detect_openai_direct_auth_kind(pi_agent_dir: &Path, home_dir: &Path) -> Option<&'static str> {
+    let candidates = [
+        pi_agent_dir.join("auth.json"),
+        home_dir.join(".pi").join("agent").join("auth.json"),
+    ];
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(entry) = val.get("openai").and_then(Value::as_object) else {
+            continue;
+        };
+        match entry.get("type").and_then(Value::as_str) {
+            Some("oauth")
+                if entry
+                    .get("access")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                return Some("chatgpt-direct");
+            }
+            Some("api_key")
+                if entry
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                return Some("api-key");
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -1376,7 +1449,36 @@ async fn fetch_openai_quota(
     pi_agent_dir: &Path,
     home_dir: &Path,
 ) -> Option<ProviderQuotaSnapshot> {
-    let (token, account_id) = read_openai_oauth_token(pi_agent_dir, home_dir)?;
+    let (token, account_id) = match read_openai_oauth_token(pi_agent_dir, home_dir) {
+        Some(pair) => pair,
+        None => {
+            return match detect_openai_direct_auth_kind(pi_agent_dir, home_dir) {
+                Some("chatgpt-direct") => Some(ProviderQuotaSnapshot {
+                    provider_id: "openai".to_string(),
+                    name: "ChatGPT / OpenAI".to_string(),
+                    plan: Some("ChatGPT".to_string()),
+                    windows: Vec::new(),
+                    status: "unavailable".to_string(),
+                    error: Some(
+                        "Sign in with ChatGPT does not expose a quota API yet — open chatgpt.com/settings/usage (or connect Codex CLI for live 5h/7d bars)."
+                            .to_string(),
+                    ),
+                }),
+                Some("api-key") => Some(ProviderQuotaSnapshot {
+                    provider_id: "openai".to_string(),
+                    name: "OpenAI API".to_string(),
+                    plan: Some("API".to_string()),
+                    windows: Vec::new(),
+                    status: "unavailable".to_string(),
+                    error: Some(
+                        "API key accounts track billing at platform.openai.com/usage; local token usage is shown below."
+                            .to_string(),
+                    ),
+                }),
+                _ => None,
+            };
+        }
+    };
     let mut req = client
         .get("https://chatgpt.com/backend-api/wham/usage")
         .header("Authorization", format!("Bearer {token}"))
@@ -1782,6 +1884,40 @@ mod tests {
         assert_eq!(rows[0].provider, "openai");
         assert_eq!(rows[0].today_tokens, 1500);
         assert!((rows[0].today_cost - 0.012).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_openai_direct_auth_and_extracts_jwt_account_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "nabla-openai-auth-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let pi_agent = dir.join("pi-agent");
+        let home = dir.join("home");
+        fs::create_dir_all(&pi_agent).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        fs::write(
+            pi_agent.join("auth.json"),
+            r#"{"openai":{"type":"oauth","access":"tok-direct"}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_openai_oauth_token(&pi_agent, &home), None);
+        assert_eq!(
+            detect_openai_direct_auth_kind(&pi_agent, &home),
+            Some("chatgpt-direct")
+        );
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_123"}}"#);
+        let jwt = format!("hdr.{payload}.sig");
+        assert_eq!(
+            extract_chatgpt_account_id_from_jwt(&jwt).as_deref(),
+            Some("acct_123")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

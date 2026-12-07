@@ -45,6 +45,12 @@ export const showReasoning = ref(true);
 export const showToolDetails = ref(false);
 
 /**
+ * Opt-in per-response metrics strip under assistant replies (duration, tokens,
+ * tokens/sec, and cost). Default `false` until enabled in Settings.
+ */
+export const showResponseMetrics = ref(false);
+
+/**
  * S2 of `odd/tasks/chat-artifact-previews.md`: inline previews of the local
  * artifacts an answer mentions (images, PDFs, Mermaid diagrams). Default `true`,
  * matching the Rust default for a fresh install and for a settings file written
@@ -233,6 +239,7 @@ function normalizeEnabledTools(value: readonly string[] | undefined): string[] {
 export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
   showToolDetails.value = settings?.showToolDetails ?? false;
+  showResponseMetrics.value = settings?.showResponseMetrics ?? false;
   showChatPreviews.value = settings?.showChatPreviews ?? true;
   queueMessages.value = settings?.queueMessages ?? true;
   acpPreferences.value = normalizeAcpPreferences(settings?.acp);
@@ -278,6 +285,12 @@ export async function setShowReasoning(next: boolean): Promise<void> {
 export async function setShowToolDetails(next: boolean): Promise<void> {
   showToolDetails.value = next;
   await persist({ showToolDetails: next });
+}
+
+/** Shows or hides per-response telemetry (duration, tokens, tok/s, cost). */
+export async function setShowResponseMetrics(next: boolean): Promise<void> {
+  showResponseMetrics.value = next;
+  await persist({ showResponseMetrics: next });
 }
 
 /**
@@ -460,6 +473,7 @@ export function usePreferences() {
   return {
     showReasoning,
     showToolDetails,
+    showResponseMetrics,
     showChatPreviews,
     queueMessages,
     acpPreferences,

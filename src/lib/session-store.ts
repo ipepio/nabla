@@ -123,6 +123,19 @@ export interface SubagentCall {
  * `reasoning` is what pi streamed as `thinking_delta` for the same turn. Neither
  * crosses the contracts seam — the Rust DTOs stay exactly as pi wrote them.
  */
+/** Per-response performance & token telemetry attached to an assistant message. */
+export interface ResponseMetrics {
+  durationMs?: number;
+  ttftMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  reasoningTokens?: number;
+  totalTokens?: number;
+  tokensPerSecond?: number;
+  costUsd?: number;
+}
+
 export interface ChatMessage {
   /** Stable for as long as the store lives; keys the reasoning open/closed state. */
   id: string;
@@ -142,6 +155,8 @@ export interface ChatMessage {
   turnId?: string;
   /** The turn's reasoning, absent when pi streamed none. */
   reasoning?: string;
+  /** Timing, token counts, throughput and cost for this assistant reply. */
+  metrics?: ResponseMetrics;
   /**
    * Why this turn did not end on its own, when it did not (S3 of
    * `turn-continuity.md`): `aborted`, `length` or `error`, with pi's own
@@ -627,6 +642,144 @@ function ensureLiveMessageId(sessionId: string, buffer: SessionBuffer): string {
   return buffer.liveMessageId;
 }
 
+interface LiveTimingState {
+  startedAt: number | null;
+  firstTokenAt: number | null;
+  lastAssistantId: string | null;
+}
+
+/** Non-reactive per-session timing state so delta arrival stays zero-overhead. */
+const liveTimings = new Map<string, LiveTimingState>();
+
+function timingOf(sessionId: string): LiveTimingState {
+  let state = liveTimings.get(sessionId);
+  if (state === undefined) {
+    state = { startedAt: null, firstTokenAt: null, lastAssistantId: null };
+    liveTimings.set(sessionId, state);
+  }
+  return state;
+}
+
+function numericField(source: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const val = source[key];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;
+  }
+  return undefined;
+}
+
+function extractUsageFromMessage(message: unknown): Partial<ResponseMetrics> | null {
+  if (message === null || typeof message !== "object") return null;
+  const usage = (message as Record<string, unknown>).usage;
+  if (usage === null || typeof usage !== "object") return null;
+  const obj = usage as Record<string, unknown>;
+  const inputTokens = numericField(obj, ["input", "inputTokens", "input_tokens"]);
+  const outputTokens = numericField(obj, ["output", "outputTokens", "output_tokens"]);
+  const cacheReadTokens = numericField(obj, ["cacheRead", "cacheReadTokens", "cache_read_tokens"]);
+  const reasoningTokens = numericField(obj, ["reasoning", "reasoningTokens", "reasoning_tokens"]);
+  const totalTokens =
+    numericField(obj, ["totalTokens", "total_tokens"]) ??
+    (inputTokens !== undefined || outputTokens !== undefined || cacheReadTokens !== undefined
+      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cacheReadTokens ?? 0)
+      : undefined);
+  let costUsd: number | undefined;
+  const cost = obj.cost;
+  if (cost !== null && typeof cost === "object") {
+    costUsd = numericField(cost as Record<string, unknown>, ["total"]);
+  }
+  if (
+    totalTokens === undefined &&
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    costUsd === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined && cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    ...(reasoningTokens !== undefined && reasoningTokens > 0 ? { reasoningTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined && costUsd > 0 ? { costUsd } : {}),
+  };
+}
+
+function attachTurnMetrics(
+  sessionId: string,
+  buffer: SessionBuffer,
+  wireMessage?: unknown,
+): void {
+  const timing = liveTimings.get(sessionId);
+  const now = Date.now();
+  const usage = extractUsageFromMessage(wireMessage);
+  const startedAt = timing?.startedAt ?? null;
+  const firstTokenAt = timing?.firstTokenAt ?? null;
+
+  let target: ChatMessage | undefined;
+  if (timing?.lastAssistantId) {
+    target = buffer.transcript.find((m) => m.id === timing.lastAssistantId);
+  }
+  if (target === undefined) {
+    for (let i = buffer.transcript.length - 1; i >= 0; i -= 1) {
+      const candidate = buffer.transcript[i];
+      if (candidate?.role === "assistant") {
+        if (buffer.turnId === null || candidate.turnId === buffer.turnId) {
+          target = candidate;
+        }
+        break;
+      }
+      if (candidate?.role === "user") break;
+    }
+  }
+
+  if (timing !== undefined) {
+    timing.startedAt = null;
+    timing.firstTokenAt = null;
+    timing.lastAssistantId = null;
+  }
+  if (target === undefined) return;
+
+  const durationMs =
+    startedAt !== null && now >= startedAt ? Math.max(1, now - startedAt) : undefined;
+  const ttftMs =
+    startedAt !== null && firstTokenAt !== null && firstTokenAt >= startedAt
+      ? firstTokenAt - startedAt
+      : undefined;
+  const outputTokens = usage?.outputTokens;
+  const genMs =
+    firstTokenAt !== null && now - firstTokenAt >= 50
+      ? now - firstTokenAt
+      : durationMs;
+  const tokensPerSecond =
+    outputTokens !== undefined && outputTokens > 0 && genMs !== undefined && genMs >= 50
+      ? outputTokens / (genMs / 1000)
+      : undefined;
+
+  const next: ResponseMetrics = {
+    ...(target.metrics ?? {}),
+    ...(usage ?? {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    ...(tokensPerSecond !== undefined ? { tokensPerSecond } : {}),
+  };
+  if (Object.keys(next).length > 0) {
+    target.metrics = next;
+  }
+}
+
+function parseTimestampMs(raw: string | null): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) return null;
+    return num > 10_000_000_000 ? num : num * 1000;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
 /**
  * Moves the streamed assistant turn into the completed transcript: text and
  * reasoning land as one message, and both live fields are emptied so the next
@@ -652,6 +805,7 @@ function flushStreaming(sessionId: string, buffer: SessionBuffer): void {
   // opened it (an agent resuming on its own), never invented.
   if (buffer.turnId !== null) message.turnId = buffer.turnId;
   buffer.transcript.push(message);
+  timingOf(sessionId).lastAssistantId = id;
 }
 
 /**
@@ -1294,10 +1448,22 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
     buffer.busy = nextBusy;
   }
   switch (event.type) {
+    case "agent_start":
+    case "turn_start": {
+      const timing = timingOf(sessionId);
+      timing.startedAt = Date.now();
+      timing.firstTokenAt = null;
+      timing.lastAssistantId = null;
+      return;
+    }
     case "message_update": {
       const slice = event.assistantMessageEvent;
       const delta = slice.delta;
       if (delta !== undefined && delta !== "") {
+        const timing = timingOf(sessionId);
+        const now = Date.now();
+        if (timing.startedAt === null) timing.startedAt = now;
+        if (timing.firstTokenAt === null) timing.firstTokenAt = now;
         // Both kinds of delta grow the same turn; the kind only decides whether
         // the text is the answer or the reasoning kept behind its own block.
         if (slice.type === "text_delta" || slice.type === "thinking_delta") {
@@ -1388,15 +1554,20 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
         // invoke the model for the next step. Commit any unflushed text for
         // this step without lowering `busy` or draining the prompt queue.
         flushStreaming(sessionId, buffer);
+        attachTurnMetrics(sessionId, buffer, event.message);
         return;
       }
       // S3 of `turn-continuity.md`: the turn that just ended may have been cut,
       // and pi sends the reason with it. Recorded as the turn closes, so the
       // notice and its button are part of that turn from the start.
       recordInterruption(buffer, event.stopReason, event.errorMessage);
+      flushStreaming(sessionId, buffer);
+      attachTurnMetrics(sessionId, buffer, event.message);
       finishTurn(sessionId, buffer);
       return;
     case "agent_end":
+      flushStreaming(sessionId, buffer);
+      attachTurnMetrics(sessionId, buffer);
       finishTurn(sessionId, buffer);
       return;
     case "process_status": {
@@ -1488,12 +1659,39 @@ function seedTranscript(
   if (history.length === 0) return;
   // pi's lines carry no id and no reasoning (it never stored them for us), so
   // each one gets a handle here: the panel needs a stable key per message.
-  const seeded: ChatMessage[] = history.map((message) => ({
-    id: nextMessageId(sessionId),
-    role: message.role,
-    text: message.text,
-    at: message.at,
-  }));
+  const seeded: ChatMessage[] = history.map((message, idx) => {
+    const entry: ChatMessage = {
+      id: nextMessageId(sessionId),
+      role: message.role,
+      text: message.text,
+      at: message.at,
+    };
+    if (message.role === "assistant" && message.usage) {
+      const u = message.usage;
+      const metrics: ResponseMetrics = {
+        inputTokens: u.inputTokens,
+        outputTokens: u.outputTokens,
+        ...(u.cacheReadTokens > 0 ? { cacheReadTokens: u.cacheReadTokens } : {}),
+        ...(u.reasoningTokens > 0 ? { reasoningTokens: u.reasoningTokens } : {}),
+        totalTokens: u.totalTokens,
+        ...(u.costUsd > 0 ? { costUsd: u.costUsd } : {}),
+      };
+      const prev = idx > 0 ? history[idx - 1] : undefined;
+      const startMs = prev ? parseTimestampMs(prev.at) : null;
+      const endMs = parseTimestampMs(message.at);
+      if (startMs !== null && endMs !== null) {
+        const diff = endMs - startMs;
+        if (diff >= 100 && diff <= 3_600_000) {
+          metrics.durationMs = diff;
+          if (u.outputTokens > 0) {
+            metrics.tokensPerSecond = u.outputTokens / (diff / 1000);
+          }
+        }
+      }
+      entry.metrics = metrics;
+    }
+    return entry;
+  });
   // History goes in front: anything already in the buffer arrived live while
   // the file was being read and is newer than what the file holds.
   buffer.transcript = [...seeded, ...buffer.transcript];
@@ -1739,6 +1937,7 @@ export function removeSession(sessionId: string | number): void {
   transcriptSeeded.delete(key);
   previewPainted.delete(key);
   transcriptLoading.delete(key);
+  liveTimings.delete(key);
   // A row that no longer exists can never be snapshotted again, so its stored
   // tail is not knowledge worth keeping.
   forgetSavedPreview(key);

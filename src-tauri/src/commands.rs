@@ -949,6 +949,33 @@ impl SessionModelSwitchEnv {
             Err(unknown_session(&session_id.to_string()))
         }
     }
+
+    /// Whether `(provider, model_id)` is present in the current on-disk
+    /// `models.json` or cached provider catalogue. Used to distinguish a
+    /// newly configured model (absent only from a live `pi` child's startup
+    /// snapshot) from an actually nonexistent model id.
+    fn model_exists_on_disk(&self, provider: &str, model_id: &str) -> bool {
+        crate::providers::read_provider_models_with_catalog(
+            &self.models,
+            &self.catalog,
+            &self.credentials,
+        )
+        .unwrap_or_default()
+        .iter()
+        .any(|entry| {
+            entry.provider == provider
+                && entry
+                    .models
+                    .iter()
+                    .any(|model| model.enabled && model.id == model_id)
+        })
+    }
+}
+
+/// Matches pi's RPC `set_model` error when the requested pair is missing from
+/// the child's startup `ModelRegistry` snapshot (`Model not found: <p>/<m>`).
+fn is_model_not_found_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("model not found")
 }
 
 /// Stem of the session file for one start: `<workspace>-<ts>`.
@@ -1374,10 +1401,24 @@ fn align_core_live(
     if let Some(current) = live_core_model_info(runtime, key)
         && (current.provider != pair.provider || current.id != pair.model)
     {
-        let info = set_session_model_for(runtime, key, &pair.provider, &pair.model)?;
-        store
-            .set_session_model(row.id, &info.provider, &info.id)
-            .map_err(display_err)?;
+        match set_session_model_for(runtime, key, &pair.provider, &pair.model) {
+            Ok(info) => {
+                store
+                    .set_session_model(row.id, &info.provider, &info.id)
+                    .map_err(display_err)?;
+            }
+            Err(err)
+                if snapshot.status == RuntimeStatus::Ready
+                    && is_model_not_found_error(&err) =>
+            {
+                // The live `pi` child predates a newly configured model or
+                // credential change in `models.json`/`auth.json`; drop it so
+                // the caller respawns a fresh process on the same JSONL.
+                let _ = runtime.stop_and_wait(key);
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(true)
 }
@@ -2223,9 +2264,40 @@ fn set_session_model_core(
     let info = match status {
         Some(RuntimeStatus::Ready) | Some(RuntimeStatus::Running) => {
             // pi answers with its own model, so an alias is stored resolved.
-            let info = set_session_model_for(&env.runtime, &key, &provider, &model_id)?;
-            env.persist(session_id, &info.provider, &info.id)?;
-            info
+            match set_session_model_for(&env.runtime, &key, &provider, &model_id) {
+                Ok(info) => {
+                    env.persist(session_id, &info.provider, &info.id)?;
+                    info
+                }
+                Err(err)
+                    if status == Some(RuntimeStatus::Ready)
+                        && is_model_not_found_error(&err)
+                        && env.model_exists_on_disk(&provider, &model_id) =>
+                {
+                    // `pi --mode rpc` caches `models.json` and `auth.json` at
+                    // startup and exposes no RPC reload command. When the user
+                    // configures a new model/provider while a session is already
+                    // live, transparently restart the idle child on the same
+                    // JSONL so it picks up the new config without losing history.
+                    reload_core_session_sync(
+                        &env.store,
+                        &env.runtime,
+                        &env.config_dir,
+                        &env.mcp_registration,
+                        workspace_id,
+                        session_id,
+                        &provider,
+                        &model_id,
+                    )?;
+                    let info = match live_core_model_info(&env.runtime, &key) {
+                        Some(live) if live.provider == provider && live.id == model_id => live,
+                        _ => set_session_model_for(&env.runtime, &key, &provider, &model_id)?,
+                    };
+                    env.persist(session_id, &info.provider, &info.id)?;
+                    info
+                }
+                Err(err) => return Err(err),
+            }
         }
         Some(RuntimeStatus::Spawning) => {
             // Same rule as the ACP branch: never queue against the child that is
@@ -2897,6 +2969,18 @@ const TRANSCRIPT_MESSAGE_LIMIT: usize = 400;
 /// plain message; the UI shows it as a short label, never a full dump.
 const TRANSCRIPT_LABEL_LIMIT: usize = 160;
 
+/// Token and cost usage attached to an assistant message in pi's JSONL file.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+}
+
 /// One normalized message of a pi session file, as the webview reads it back.
 /// camelCase like every other payload crossing the bridge (S3); `role` is only
 /// ever `"user"`, `"assistant"` or `"tool"`.
@@ -2906,6 +2990,8 @@ pub struct TranscriptMessage {
     pub role: String,
     pub text: String,
     pub at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TranscriptUsage>,
 }
 
 /// Message for an id that is not (or no longer) indexed, shared by every
@@ -3219,6 +3305,54 @@ fn tool_label(message: &serde_json::Value, outer: &serde_json::Value) -> Option<
     None
 }
 
+fn transcript_usage(object: &serde_json::Map<String, serde_json::Value>) -> Option<TranscriptUsage> {
+    let usage = object.get("usage").and_then(serde_json::Value::as_object)?;
+    let input_tokens = usage
+        .get("input")
+        .or_else(|| usage.get("inputTokens"))
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output")
+        .or_else(|| usage.get("outputTokens"))
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_read_tokens = usage
+        .get("cacheRead")
+        .or_else(|| usage.get("cache_read_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let reasoning_tokens = usage
+        .get("reasoning")
+        .or_else(|| usage.get("reasoningTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = usage
+        .get("totalTokens")
+        .or_else(|| usage.get("total_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(input_tokens + output_tokens + cache_read_tokens);
+    let cost_usd = usage
+        .get("cost")
+        .and_then(|c| c.get("total"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    if total_tokens == 0 && input_tokens == 0 && output_tokens == 0 && cost_usd == 0.0 {
+        return None;
+    }
+    Some(TranscriptUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        reasoning_tokens,
+        total_tokens,
+        cost_usd,
+    })
+}
+
 /// One JSONL line as a transcript message, or `None` when the line is not a
 /// message this contract exposes. Deliberately tolerant: pi owns the format, so
 /// only `role` + `content` of the `message` object are depended on.
@@ -3261,10 +3395,16 @@ fn transcript_message(value: &serde_json::Value) -> Option<TranscriptMessage> {
     } else {
         text
     };
+    let usage = if role == "assistant" {
+        transcript_usage(object)
+    } else {
+        None
+    };
     Some(TranscriptMessage {
         role: role.to_string(),
         text,
         at: transcript_at(message).or_else(|| transcript_at(value)),
+        usage,
     })
 }
 
@@ -6931,6 +7071,7 @@ exit 1
             role: "user".to_string(),
             text: "hola".to_string(),
             at: None,
+            usage: None,
         })
         .expect("serialize");
         assert_eq!(json["role"], serde_json::json!("user"));
@@ -7614,6 +7755,139 @@ exit 1
             process_attempts(&fixture),
             1,
             "the live switch is not a respawn"
+        );
+
+        env.runtime.stop_all();
+    }
+
+    // When a user adds a new model to `models.json` while a `pi --mode rpc`
+    // child is already running, that child's startup `ModelRegistry` snapshot
+    // does not contain the new model and answers `Model not found`. Nabla must
+    // transparently reload the idle child on the same JSONL instead of forcing
+    // the user to restart the session manually — while still rejecting truly
+    // unknown models without respawning.
+    #[cfg(unix)]
+    #[test]
+    fn set_session_model_reloads_live_child_for_newly_configured_model() {
+        let fixture = SessionFixture::new("set_model_reload_new");
+        let attempts_path = fixture.path("attempts");
+        let script_body = format!(
+            r#"#!/bin/sh
+printf 'attempt\n' >> '{attempts}'
+count=$(wc -l < '{attempts}' | tr -d ' ')
+printf '%s\n' '{{"type":"response","id":"__startup_probe__","command":"get_state","success":true,"data":{{}}}}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      if [ "$count" -ge 2 ]; then
+        printf '%s\n' "{{\"type\":\"response\",\"id\":\"$id\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"model\":{{\"provider\":\"custom\",\"id\":\"new-model\",\"name\":\"New Model\"}}}}}}"
+      else
+        printf '%s\n' "{{\"type\":\"response\",\"id\":\"$id\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"model\":{{\"provider\":\"anthropic\",\"id\":\"claude-sonnet-4-5\",\"name\":\"Claude Sonnet 4.5\"}}}}}}"
+      fi ;;
+    *'"type":"set_model"'*)
+      case "$line" in
+        *'"modelId":"new-model"'*)
+          if [ "$count" -ge 2 ]; then
+            printf '%s\n' "{{\"type\":\"response\",\"id\":\"$id\",\"command\":\"set_model\",\"success\":true,\"data\":{{\"provider\":\"custom\",\"id\":\"new-model\",\"name\":\"New Model\"}}}}"
+          else
+            printf '%s\n' "{{\"type\":\"response\",\"id\":\"$id\",\"command\":\"set_model\",\"success\":false,\"error\":\"Model not found: custom/new-model\"}}"
+          fi ;;
+        *)
+          printf '%s\n' "{{\"type\":\"response\",\"id\":\"$id\",\"command\":\"set_model\",\"success\":false,\"error\":\"Model not found: custom/missing\"}}" ;;
+      esac ;;
+    *)
+      printf '%s\n' "{{\"type\":\"response\",\"id\":\"$id\",\"success\":true,\"data\":{{}}}}" ;;
+  esac
+done
+"#,
+            attempts = attempts_path.display()
+        );
+        let script = fixture.write_script("fake-pi-reload.sh", &script_body);
+        fixture.write_settings(&script);
+        let row = fixture.add_session("s1.jsonl", true, "");
+        let key = row.id.to_string();
+        let (config_dir, models, catalog, credentials) = image_paths(&fixture);
+        let sink: crate::process::EventSink = Arc::new(|_, _| {});
+        let env = SessionModelSwitchEnv {
+            store: fixture.store.clone(),
+            runtime: lifecycle_runtime(),
+            acp: crate::acp::AcpManager::new(sink, config_dir.clone(), fixture.dir.clone()),
+            config_dir,
+            data_dir: fixture.dir.clone(),
+            mcp_registration: registered_gate(),
+            mcp: None,
+            models: models.clone(),
+            catalog,
+            credentials,
+        };
+
+        block_on(open_session_core(
+            &fixture.store,
+            &env.runtime,
+            &env.config_dir,
+            &env.mcp_registration,
+            &key,
+        ))
+        .expect("open session");
+        assert_eq!(process_attempts(&fixture), 1);
+
+        // Configure `custom/new-model` in models.json AFTER the child already booted.
+        std::fs::create_dir_all(models.parent().expect("models parent")).unwrap();
+        std::fs::write(
+            &models,
+            serde_json::json!({
+                "providers": {
+                    "custom": {
+                        "baseUrl": "http://127.0.0.1:11434/v1",
+                        "api": "openai-completions",
+                        "models": [
+                            { "id": "new-model", "name": "New Model" }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let info = set_session_model_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "custom".to_string(),
+            "new-model".to_string(),
+        )
+        .expect("switching to a newly configured model must reload and succeed");
+        assert_eq!(info.provider, "custom");
+        assert_eq!(info.id, "new-model");
+        assert_eq!(
+            process_attempts(&fixture),
+            2,
+            "child must be respawned once to load the updated models.json"
+        );
+        assert_eq!(
+            fixture.store.session_model(row.id).expect("read persisted pair"),
+            Some(SessionModelPair {
+                provider: "custom".to_string(),
+                model: "new-model".to_string(),
+            })
+        );
+
+        // A genuinely unconfigured model must still fail without respawning.
+        let err = set_session_model_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "custom".to_string(),
+            "missing".to_string(),
+        )
+        .expect_err("unconfigured model must fail");
+        assert!(err.contains("Model not found"), "unexpected error: {err}");
+        assert_eq!(
+            process_attempts(&fixture),
+            2,
+            "an unconfigured model must not trigger a respawn"
         );
 
         env.runtime.stop_all();
