@@ -26,7 +26,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const NODE_VERSION = process.env.NABLA_NODE_VERSION || "22.23.1";
-const PI_PKG_VERSION = process.env.NABLA_PI_VERSION || "latest";
+// Pin the default so all release platforms bundle the same Pi runtime.
+const PI_PKG_VERSION = process.env.NABLA_PI_VERSION || "1.10.0";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const RUNTIME_DIR = join(ROOT, "src-tauri", "resources", "pi-runtime");
