@@ -872,12 +872,7 @@ fn session_model_info_for(
     workspace_id: i64,
     session_id: i64,
 ) -> Result<SessionModelInfo, String> {
-    ensure_session_in_workspace(lookup.store, workspace_id, session_id)?;
-    let row = lookup
-        .store
-        .session_by_id(session_id)
-        .map_err(display_err)?
-        .ok_or_else(|| unknown_session(&session_id.to_string()))?;
+    let row = ensure_session_in_workspace(lookup.store, workspace_id, session_id)?;
     let pair = resolve_session_model_pair(lookup.store, lookup.config_dir, &row)?;
     let key = row.id.to_string();
 
@@ -1051,19 +1046,25 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// Guards that a session the caller names is indexed in the workspace it names.
 /// Every session command is scoped this way: the runtime key is the row id, and
 /// a row from another workspace must never reach it.
+///
+/// The lookup is the primary-key read, not a workspace listing: the id is the
+/// runtime key, so one indexed row is the whole question. The row comes back so
+/// the caller does not read it again, but it is still resolved here from the id —
+/// no supplied row ever crosses the bridge. A child is rejected exactly like an
+/// unknown id: `list_sessions` hid children under their parent, and this guard
+/// keeps that rule (only a chat the human started is a session of its own).
 fn ensure_session_in_workspace(
     store: &Store,
     workspace_id: i64,
     session_id: i64,
-) -> Result<(), String> {
-    let sessions = store.list_sessions(workspace_id).map_err(display_err)?;
-    if sessions.iter().any(|session| session.id == session_id) {
-        Ok(())
-    } else {
-        Err(format!(
-            "session {session_id} is not indexed in workspace {workspace_id}"
-        ))
-    }
+) -> Result<SessionRow, String> {
+    store
+        .session_by_id(session_id)
+        .map_err(display_err)?
+        .filter(|row| row.workspace_id == workspace_id && row.parent_session_id.is_none())
+        .ok_or_else(|| {
+            format!("session {session_id} is not indexed in workspace {workspace_id}")
+        })
 }
 
 /// The spawn one created session still owes, with everything the worker thread
@@ -1544,16 +1545,27 @@ pub async fn send_prompt(
     let credentials_file = credentials_path(&state);
 
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_session_in_workspace(&store, workspace_id, session_id)?;
+        let paths = ImageCapabilityPaths {
+            config_dir: &config_dir,
+            models: &models_file,
+            catalog: &catalog_file,
+            credentials: &credentials_file,
+        };
+        let (row, pair, images) = prepare_prompt(
+            &store,
+            &paths,
+            workspace_id,
+            session_id,
+            &text,
+            &images.unwrap_or_default(),
+        )?;
         let key = session_id.to_string();
-        let row = session_row_by_id(&store, &key)?;
         if let Ok(mut guard) = active_session_path.lock() {
             *guard = Some(PathBuf::from(&row.pi_session_path));
         }
 
         // v8: routing belongs to the session, not to the selector. A global model
         // change must never move an existing conversation to another engine.
-        let pair = resolve_session_model_pair(&store, &config_dir, &row)?;
         if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
             let workspace = workspace_by_id(&store, workspace_id)?;
             // A core child and an ACP child must never write the same JSONL at once.
@@ -1571,8 +1583,7 @@ pub async fn send_prompt(
                     mcp_endpoint.as_ref(),
                 )?;
             }
-            let img_pairs: Vec<(String, String)> = images
-                .unwrap_or_default()
+            let img_pairs = images
                 .into_iter()
                 .map(|img| (img.data, img.mime_type))
                 .collect();
@@ -1603,21 +1614,7 @@ pub async fn send_prompt(
             )?;
         }
 
-        let paths = ImageCapabilityPaths {
-            config_dir: &config_dir,
-            models: &models_file,
-            catalog: &catalog_file,
-            credentials: &credentials_file,
-        };
-        send_prompt_for(
-            &store,
-            &paths,
-            &runtime,
-            workspace_id,
-            session_id,
-            text,
-            images.unwrap_or_default(),
-        )
+        send_core_prompt(&store, &paths, &runtime, &row, &pair, text, images)
     })
     .await
     .map_err(|err| format!("send_prompt task failed: {err}"))?
@@ -1734,33 +1731,38 @@ fn image_only_title(count: usize) -> String {
     }
 }
 
-/// The body of `send_prompt`, split out so the tests drive the real validation and
-/// the real wire line without a Tauri `State`.
-fn send_prompt_for(
+/// Both routes use the same validated row, model and image bounds. Resolve them
+/// once before starting a process, not again when dispatching the core prompt.
+fn prepare_prompt(
     store: &Store,
     paths: &ImageCapabilityPaths<'_>,
-    runtime: &ProcessManager,
     workspace_id: i64,
     session_id: i64,
-    text: String,
-    images: Vec<PromptImage>,
-) -> Result<(), String> {
-    let images = image_input::validate_prompt_images(&images).map_err(display_err)?;
+    text: &str,
+    images: &[PromptImage],
+) -> Result<(SessionRow, SessionModelPair, Vec<PromptImage>), String> {
+    let images = image_input::validate_prompt_images(images).map_err(display_err)?;
     // S2: a turn needs something to say, and images are something. An image-only
     // prompt is allowed ("image-only"); an empty turn is still refused.
     if text.trim().is_empty() && images.is_empty() {
         return Err("prompt text is empty".to_string());
     }
-    ensure_session_in_workspace(store, workspace_id, session_id)?;
+    let row = ensure_session_in_workspace(store, workspace_id, session_id)?;
+    let pair = resolve_session_model_pair(store, paths.config_dir, &row)?;
+    Ok((row, pair, images))
+}
 
+fn send_core_prompt(
+    store: &Store,
+    paths: &ImageCapabilityPaths<'_>,
+    runtime: &ProcessManager,
+    row: &SessionRow,
+    pair: &SessionModelPair,
+    text: String,
+    images: Vec<PromptImage>,
+) -> Result<(), String> {
+    let session_id = row.id;
     if !images.is_empty() {
-        // v8: the fallback names THIS session's model. The global selector is
-        // only read for a legacy row with no stored pair, inside the resolver.
-        let pair = store
-            .session_by_id(session_id)
-            .map_err(display_err)?
-            .ok_or_else(|| unknown_session(&session_id.to_string()))
-            .and_then(|row| resolve_session_model_pair(store, paths.config_dir, &row))?;
         let supported = match live_model_accepts_images(runtime, &session_id.to_string()) {
             Some(supported) => supported,
             None => catalogue_model_accepts_images(paths, &pair.provider, &pair.model)
@@ -1780,11 +1782,9 @@ fn send_prompt_for(
     }
 
     // The first prompt names the session: the drawer shows this alias instead of
-    // a generic label, and the row keeps `title = None` until then. A failure
-    // here must never block the prompt, so it is deliberately ignored.
-    if let Ok(Some(row)) = store.session_by_id(session_id)
-        && row.title.is_none()
-    {
+    // a generic label, and the row keeps `title = None` until then. The write
+    // failure is deliberately ignored: it must never block the prompt.
+    if row.title.is_none() {
         let title = derive_session_title(&text);
         let title = if title.is_empty() && !images.is_empty() {
             image_only_title(images.len())
@@ -2089,9 +2089,8 @@ pub fn session_thinking_levels(
     workspace_id: i64,
     session_id: i64,
 ) -> Result<Vec<String>, String> {
-    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
+    let row = ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
     let key = session_id.to_string();
-    let row = session_row_by_id(&state.store, &key)?;
     let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
     if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
         return Ok(crate::acp::catalog::thinking_levels_for(
@@ -2112,9 +2111,8 @@ pub fn set_session_thinking_level(
     session_id: i64,
     level: String,
 ) -> Result<String, String> {
-    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
+    let row = ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
     let key = session_id.to_string();
-    let row = session_row_by_id(&state.store, &key)?;
     let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
     if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider).map(str::to_string)
     {
@@ -2155,9 +2153,8 @@ fn set_session_model_core(
     provider: String,
     model_id: String,
 ) -> Result<SessionModelInfo, String> {
-    ensure_session_in_workspace(&env.store, workspace_id, session_id)?;
+    let row = ensure_session_in_workspace(&env.store, workspace_id, session_id)?;
     let key = session_id.to_string();
-    let row = session_row_by_id(&env.store, &key)?;
 
     if provider.trim().is_empty() || model_id.trim().is_empty() {
         return Err("a model switch needs both a provider and a model id".to_string());
@@ -2935,6 +2932,8 @@ fn delete_session_core(
     archive_session_file(data_dir, Path::new(&row.pi_session_path))
         .map_err(|err| format!("cannot archive session file {}: {err}", row.pi_session_path))?;
 
+    // A snapshot taken before dismissal must finish indexing before deletion.
+    let _index = lock(&SUBAGENT_INDEX);
     if row.parent_session_id.is_some() {
         dismiss_subagent_path(data_dir, &row.pi_session_path);
     }
@@ -3545,6 +3544,10 @@ pub async fn session_transcript(
 
 // ── subagent sessions (H3 of `subagent-helpers.md`) ─────────────────────────
 
+/// Serialize manifest snapshot + indexing against dismissal + row deletion.
+/// Never hold this while waiting for a runtime to stop or a file to be archived.
+static SUBAGENT_INDEX: Mutex<()> = Mutex::new(());
+
 /// One child as the extension's manifest describes it.
 ///
 /// Every field is optional on purpose: the manifest is written by an extension
@@ -3751,7 +3754,7 @@ fn manifest_status(raw: &str) -> String {
 /// manifest twice per query (`subagent_sessions_for`).
 fn sync_subagent_children(
     store: &Store,
-    manifests: &[SubagentManifestEntry],
+    manifests: &[&SubagentManifestEntry],
     parent: &SessionRow,
 ) -> Result<Vec<SessionRow>, String> {
     for entry in manifests {
@@ -3784,17 +3787,16 @@ fn sync_subagent_children(
     store.child_sessions(parent.id).map_err(display_err)
 }
 
-/// H3: the children of one chat, with the status the manifest holds right now.
+/// H3: resolves one requested chat inside a workspace.
 ///
-/// The database contributes identity (the row, its file) and the manifest
-/// contributes state, so the answer is live without a write per call: the sync
-/// above only inserts a child it has never seen.
-fn subagent_sessions_for(
+/// The workspace check is part of the key, not an afterthought: the sidebar asks
+/// for ids it just read from the same workspace, so a mismatch means a stale id,
+/// and answering it would nest another workspace's children under this one.
+fn subagent_parent(
     store: &Store,
-    data_dir: &Path,
     workspace_id: i64,
     parent_session_id: i64,
-) -> Result<Vec<SubagentSession>, String> {
+) -> Result<SessionRow, String> {
     let parent = store
         .session_by_id(parent_session_id)
         .map_err(display_err)?
@@ -3804,17 +3806,29 @@ fn subagent_sessions_for(
             "session {parent_session_id} is not indexed in workspace {workspace_id}"
         ));
     }
-    // One scan per query: the rows are indexed from this snapshot and the status
-    // of every child is read from it, so the extension's directory is never walked
-    // twice for one listing.
-    let manifests = read_manifests(data_dir);
-    let rows = sync_subagent_children(store, &manifests, &parent)?;
+    Ok(parent)
+}
+
+/// H3: the children of one chat, with the status the manifest holds right now.
+///
+/// The database contributes identity (the row, its file) and the manifest
+/// contributes state, so the answer is live without a write per call: the sync
+/// above only inserts a child it has never seen.
+///
+/// `manifests` is the snapshot its caller already read: one listing costs one scan
+/// and this function only filters it, so the single-chat and the batch query share
+/// the same interpretation of a manifest.
+fn subagent_children_for(
+    store: &Store,
+    manifests: &[&SubagentManifestEntry],
+    by_path: &HashMap<&str, &SubagentManifestEntry>,
+    parent: &SessionRow,
+) -> Result<Vec<SubagentSession>, String> {
+    let rows = sync_subagent_children(store, manifests, parent)?;
     Ok(rows
         .into_iter()
         .map(|row| {
-            let live = manifests
-                .iter()
-                .find(|entry| entry.session_path == row.pi_session_path);
+            let live = by_path.get(row.pi_session_path.as_str()).copied();
             SubagentSession {
                 session_id: row.id,
                 name: live
@@ -3841,21 +3855,131 @@ fn subagent_sessions_for(
         .collect())
 }
 
+/// H3: the children of one chat from one manifest snapshot.
+fn subagent_sessions_for(
+    store: &Store,
+    data_dir: &Path,
+    workspace_id: i64,
+    parent_session_id: i64,
+) -> Result<Vec<SubagentSession>, String> {
+    let group = subagent_sessions_batch_for(store, data_dir, workspace_id, &[parent_session_id])
+        .pop()
+        .ok_or_else(|| unknown_session(&parent_session_id.to_string()))?;
+    match group.error {
+        Some(error) => Err(error),
+        None => Ok(group.children),
+    }
+}
+
+/// One chat's children in a batch answer.
+///
+/// `error` is per parent on purpose: the sidebar lists many chats in one IPC, so a
+/// parent deleted in the meantime, indexed in another workspace or failed by the
+/// store must not blank every other row. `None` means the children below are the
+/// answer.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentParentGroup {
+    pub parent_session_id: i64,
+    pub children: Vec<SubagentSession>,
+    pub error: Option<String>,
+}
+
+/// H4 (batching): the children of many chats of one workspace in a single scan.
+///
+/// The sidebar knows the whole visible list at once, so asking per parent cost one
+/// command and one directory walk per row. Here the manifests are read once and
+/// grouped by the parent path they name, and each requested chat answers from its
+/// own group. Request order is kept (the sidebar maps rows by id, not position)
+/// and duplicate ids are answered once.
+fn subagent_sessions_batch_for(
+    store: &Store,
+    data_dir: &Path,
+    workspace_id: i64,
+    parent_session_ids: &[i64],
+) -> Vec<SubagentParentGroup> {
+    if parent_session_ids.is_empty() {
+        return Vec::new();
+    }
+    let _index = lock(&SUBAGENT_INDEX);
+    let manifests = read_manifests(data_dir);
+    let mut by_parent: HashMap<&str, Vec<&SubagentManifestEntry>> = HashMap::new();
+    let mut by_path = HashMap::new();
+    for entry in &manifests {
+        // Older manifests may omit the parent but still describe a known child.
+        by_path.entry(entry.session_path.as_str()).or_insert(entry);
+        if let Some(parent_path) = entry.parent_session_path.as_deref() {
+            by_parent.entry(parent_path).or_default().push(entry);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut groups = Vec::new();
+    for parent_session_id in parent_session_ids {
+        if !seen.insert(*parent_session_id) {
+            continue;
+        }
+        let answer = subagent_parent(store, workspace_id, *parent_session_id).and_then(|parent| {
+            let entries = by_parent
+                .get(parent.pi_session_path.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            subagent_children_for(store, entries, &by_path, &parent)
+        });
+        groups.push(match answer {
+            Ok(children) => SubagentParentGroup {
+                parent_session_id: *parent_session_id,
+                children,
+                error: None,
+            },
+            Err(error) => SubagentParentGroup {
+                parent_session_id: *parent_session_id,
+                children: Vec::new(),
+                error: Some(error),
+            },
+        });
+    }
+    groups
+}
+
 /// H3.3: the children the chat at `parent_session_id` started, so the sidebar can
 /// nest them under it and each one can open its own transcript (a child's JSONL is
 /// a normal pi session file — `session_transcript` reads it as-is).
+///
+/// The individual read stays: a card opening or a row expanded asks for exactly one
+/// chat and must not wait for the workspace-wide batch.
 #[tauri::command]
-pub fn subagent_sessions(
+pub async fn subagent_sessions(
     state: State<'_, AppState>,
     workspace_id: i64,
     parent_session_id: i64,
 ) -> Result<Vec<SubagentSession>, String> {
-    subagent_sessions_for(
-        &state.store,
-        &state.data_dir,
-        workspace_id,
-        parent_session_id,
-    )
+    let store = state.store.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        subagent_sessions_for(&store, &data_dir, workspace_id, parent_session_id)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+/// H4 (batching): every requested chat's children for one workspace, in one IPC
+/// and one manifest scan.
+///
+/// The answer carries an entry for every requested id, so the sidebar replaces its
+/// cache per chat instead of guessing what a missing entry meant. Per-parent
+/// failures ride `error`. Scan and index off the UI thread.
+#[tauri::command]
+pub async fn subagent_sessions_batch(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    parent_session_ids: Vec<i64>,
+) -> Result<Vec<SubagentParentGroup>, String> {
+    let store = state.store.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        subagent_sessions_batch_for(&store, &data_dir, workspace_id, &parent_session_ids)
+    })
+    .await
+    .map_err(display_err)
 }
 
 // ── session preview: the instant first paint ────────────────────────────────
@@ -5306,14 +5430,63 @@ pub fn doc_set_active(state: State<'_, AppState>, path: Option<String>) -> Resul
     Ok(())
 }
 
-/// Reads a Markdown document from disk for the Document drawer tool.
+/// A document snapshot. A missing revision disables the metadata fast path.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRead {
+    content: String,
+    revision: Option<String>,
+}
+
+/// A hint, not a content hash: the editor periodically requests an unconditional
+/// read as well. Include file identity on Unix to detect atomic replacements.
+fn file_revision(meta: &std::fs::Metadata) -> Option<String> {
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let stamp = format!("{}:{}", meta.len(), modified.as_nanos());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{stamp}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(stamp)
+    }
+}
+
+/// On an unchanged poll, neither read the contents nor send them to the editor.
+/// A write racing the read must not let us cache an inconsistent snapshot.
 #[tauri::command]
-pub fn doc_read(path: String) -> Result<String, String> {
+pub fn doc_read(
+    path: String,
+    known_revision: Option<String>,
+) -> Result<Option<DocumentRead>, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
     }
-    std::fs::read_to_string(trimmed).map_err(|e| format!("failed to read {trimmed}: {e}"))
+    let error = |e| format!("failed to read {trimmed}: {e}");
+    let metadata = std::fs::metadata(trimmed).map_err(error)?;
+    let revision = file_revision(&metadata);
+    if revision.is_some() && revision == known_revision {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(trimmed).map_err(error)?;
+    let after = std::fs::metadata(trimmed).map_err(error)?;
+    if file_revision(&after) != revision {
+        return Err(format!("document changed while reading {trimmed}"));
+    }
+    Ok(Some(DocumentRead { content, revision }))
 }
 
 /// Saves a Markdown document to disk from the Document drawer tool.
@@ -5676,10 +5849,10 @@ mod tests {
 
     /// Scratch directory in the system temp dir (never the worktree): one fresh
     /// Store plus a `home` folder to seed, removed in teardown.
-    struct TempSeedDir(std::path::PathBuf);
+    pub(super) struct TempSeedDir(std::path::PathBuf);
 
     impl TempSeedDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let mut path = std::env::temp_dir();
             path.push(format!(
                 "nabla_seed_{}_{}_{tag}",
@@ -5693,13 +5866,49 @@ mod tests {
             TempSeedDir(path)
         }
 
-        fn home(&self) -> std::path::PathBuf {
+        pub(super) fn home(&self) -> std::path::PathBuf {
             self.0.join("home")
         }
 
         fn store(&self) -> Store {
             Store::open(&self.0.join("nabla.db")).expect("open store")
         }
+    }
+
+    #[test]
+    fn doc_read_skips_unchanged_content_and_detects_external_updates() {
+        let dir = TempSeedDir::new("doc_read");
+        let file = dir.0.join("note.md");
+        let path = file.display().to_string();
+        std::fs::write(&file, "first").unwrap();
+        let first = doc_read(path.clone(), None).unwrap().unwrap();
+        assert_eq!(first.content, "first");
+        assert!(first.revision.is_some());
+        assert!(doc_read(path.clone(), first.revision.clone()).unwrap().is_none());
+        std::fs::write(&file, "second").unwrap();
+        let second = doc_read(path.clone(), first.revision).unwrap().unwrap();
+        assert_eq!(second.content, "second");
+        std::fs::remove_file(&file).unwrap();
+        assert!(doc_read(path.clone(), second.revision.clone()).is_err());
+        std::fs::write(&file, "third!").unwrap();
+        // An unconditional check also covers filesystems with coarse timestamps.
+        assert_eq!(doc_read(path, None).unwrap().unwrap().content, "third!");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doc_read_detects_atomic_replacement_with_same_length_and_mtime() {
+        let dir = TempSeedDir::new("doc_replace");
+        let file = dir.0.join("note.md");
+        let path = file.display().to_string();
+        std::fs::write(&file, "old").unwrap();
+        let first = doc_read(path.clone(), None).unwrap().unwrap();
+        let replacement = dir.0.join("external.md");
+        std::fs::write(&replacement, "new").unwrap();
+        std::fs::File::options().write(true).open(&replacement).unwrap()
+            .set_modified(file.metadata().unwrap().modified().unwrap()).unwrap();
+        std::fs::rename(replacement, file).unwrap();
+        assert_eq!(doc_read(path, first.revision).unwrap().unwrap().content, "new");
     }
 
     #[test]
@@ -8488,6 +8697,51 @@ done
             .expect("own workspace");
     }
 
+    // The guard's direct read keeps the listing's rule: only a top-level chat of
+    // the named workspace passes. A child lives under its parent, so naming it as
+    // a session fails exactly like an unknown id, and a valid call hands the row
+    // back so the caller does not read it a second time.
+    #[test]
+    fn ensure_session_in_workspace_rejects_children_and_unknown_ids() {
+        let fixture = SessionFixture::new("guard_direct");
+        let parent = fixture.add_session("guard-parent.jsonl", true, "");
+        let child_path = fixture
+            .path("guard-child.jsonl")
+            .to_string_lossy()
+            .to_string();
+        let child = fixture
+            .store
+            .ensure_child_session(&crate::store::ChildSessionNew {
+                parent: &parent,
+                pi_session_path: &child_path,
+                title: "review",
+                started_at: "2026-11-14T10:00:00Z",
+                updated_at: "2026-11-14T10:00:00Z",
+            })
+            .expect("index child");
+
+        let child_err =
+            ensure_session_in_workspace(&fixture.store, fixture.workspace_id, child.id)
+                .expect_err("child is not a session of its own");
+        assert!(
+            child_err.contains("is not indexed in workspace"),
+            "got: {child_err}"
+        );
+
+        let unknown_id = parent.id + 10_000;
+        let unknown_err =
+            ensure_session_in_workspace(&fixture.store, fixture.workspace_id, unknown_id)
+                .expect_err("unknown id");
+        assert!(
+            unknown_err.contains("is not indexed in workspace"),
+            "got: {unknown_err}"
+        );
+
+        let row = ensure_session_in_workspace(&fixture.store, fixture.workspace_id, parent.id)
+            .expect("own chat");
+        assert_eq!(row, parent, "the guard returns the row it validated");
+    }
+
     // v8: the read is exact for one id, and the global selector cannot move a
     // session that already has its own pair. Two sessions answer two pairs while
     // `settings.json` says a third.
@@ -9145,6 +9399,21 @@ done
             self.dir.0.join("data")
         }
 
+        /// A second chat of the same workspace: batching is about many parents, so
+        /// the fixture has to be able to hold more than one.
+        fn add_parent(&self, path: &str) -> SessionRow {
+            self.store
+                .upsert_session(&SessionNew {
+                    workspace_id: self.workspace_id,
+                    pi_session_path: path.into(),
+                    title: Some("another chat".into()),
+                    model: Some("gpt-6.1-sol".into()),
+                    started_at: "2026-07-01T09:05:00Z".into(),
+                    updated_at: "2026-07-01T09:35:00Z".into(),
+                })
+                .expect("second parent session")
+        }
+
         /// The manifest the extension writes, under a name that does NOT encode
         /// the parent: the link is the `parentSessionPath` field, never the file
         /// name, so a rename cannot silently unparent a child.
@@ -9419,6 +9688,240 @@ done
         );
     }
 
+    // H4 (batching): the sidebar lists a whole workspace at once, so one batch is
+    // one scan of the extension's directory however many chats it names — versus
+    // one scan per chat before. The grouping is pinned at the same time: each
+    // parent gets only its own children, with their live status.
+    #[test]
+    fn subagent_sessions_batch_scans_the_manifests_once_for_many_parents() {
+        let fixture = SubagentFixture::new("subagent_batch_scan");
+        let second = fixture.add_parent("/sessions/parent-two.jsonl");
+        fixture.write_manifest(
+            "parent-chat.json",
+            r#"[
+              {
+                "name": "review",
+                "agent": "reviewer",
+                "sessionPath": "/data/sessions/subagents/child-a.jsonl",
+                "status": "running",
+                "startedAt": "2026-07-01T10:00:00Z",
+                "endedAt": null,
+                "parentSessionPath": "/sessions/parent-chat.jsonl"
+              }
+            ]"#,
+        );
+        fixture.write_manifest(
+            "parent-two.json",
+            r#"[
+              {
+                "name": "tests",
+                "agent": "tester",
+                "sessionPath": "/data/sessions/subagents/child-b.jsonl",
+                "status": "done",
+                "startedAt": "2026-07-01T10:01:00Z",
+                "endedAt": "2026-07-01T10:04:00Z",
+                "parentSessionPath": "/sessions/parent-two.jsonl"
+              }
+            ]"#,
+        );
+
+        // What individual reads cost: one scan each, per chat.
+        let before = manifest_scan_count();
+        for parent in [fixture.parent.id, second.id] {
+            subagent_sessions_for(
+                &fixture.store,
+                &fixture.data_dir(),
+                fixture.workspace_id,
+                parent,
+            )
+            .expect("individual listing");
+        }
+        assert_eq!(
+            manifest_scan_count() - before,
+            2,
+            "one individual query scans once per chat"
+        );
+
+        let before = manifest_scan_count();
+        let groups = subagent_sessions_batch_for(
+            &fixture.store,
+            &fixture.data_dir(),
+            fixture.workspace_id,
+            &[fixture.parent.id, second.id],
+        );
+        assert_eq!(
+            manifest_scan_count() - before,
+            1,
+            "one batch scans once, however many chats it answers"
+        );
+
+        assert_eq!(groups.len(), 2, "got {groups:?}");
+        assert_eq!(groups[0].parent_session_id, fixture.parent.id);
+        assert!(groups[0].error.is_none(), "got {groups:?}");
+        assert_eq!(groups[0].children.len(), 1);
+        assert_eq!(groups[0].children[0].agent, "reviewer");
+        assert_eq!(groups[0].children[0].status, "running");
+        assert_eq!(
+            groups[0].children[0].session_path,
+            "/data/sessions/subagents/child-a.jsonl"
+        );
+        assert_eq!(groups[1].parent_session_id, second.id);
+        assert!(groups[1].error.is_none(), "got {groups:?}");
+        assert_eq!(groups[1].children.len(), 1);
+        assert_eq!(groups[1].children[0].agent, "tester");
+        assert_eq!(groups[1].children[0].status, "done");
+        assert_eq!(
+            groups[1].children[0].ended_at.as_deref(),
+            Some("2026-07-01T10:04:00Z")
+        );
+    }
+
+    #[test]
+    fn batch_retains_live_status_when_a_known_child_loses_its_parent_field() {
+        let fixture = SubagentFixture::new("subagent_batch_legacy");
+        let read = || subagent_sessions_batch_for(
+            &fixture.store, &fixture.data_dir(), fixture.workspace_id, &[fixture.parent.id],
+        );
+        fixture.write_manifest("legacy.json", r#"[{"sessionPath":"/child.jsonl","parentSessionPath":"/sessions/parent-chat.jsonl","status":"running"}]"#);
+        assert_eq!(read()[0].children[0].status, "running");
+        fixture.write_manifest("legacy.json", r#"[{"sessionPath":"/child.jsonl","status":"done"}]"#);
+        assert_eq!(read()[0].children[0].status, "done");
+    }
+
+    // The batch must not turn one stale id into a failed sidebar: every parent
+    // answers on its own, a repeated id is answered once, and a bad parent carries
+    // the same error the individual query would have raised.
+    #[test]
+    fn subagent_sessions_batch_answers_the_good_parents_and_errors_only_the_bad() {
+        let fixture = SubagentFixture::new("subagent_batch_errors");
+        fixture.write_manifest(
+            "parent-chat.json",
+            r#"[
+              {
+                "name": "review",
+                "agent": "reviewer",
+                "sessionPath": "/data/sessions/subagents/child-a.jsonl",
+                "status": "running",
+                "startedAt": "2026-07-01T10:00:00Z",
+                "endedAt": null,
+                "parentSessionPath": "/sessions/parent-chat.jsonl"
+              }
+            ]"#,
+        );
+        let elsewhere = fixture
+            .store
+            .add_workspace("/tmp/proj-subagents-elsewhere", None)
+            .expect("another workspace");
+        let stranger = fixture
+            .store
+            .upsert_session(&SessionNew {
+                workspace_id: elsewhere.id,
+                pi_session_path: "/sessions/elsewhere-parent.jsonl".into(),
+                title: Some("elsewhere".into()),
+                model: None,
+                started_at: "2026-07-01T09:00:00Z".into(),
+                updated_at: "2026-07-01T09:00:00Z".into(),
+            })
+            .expect("parent of another workspace");
+
+        let groups = subagent_sessions_batch_for(
+            &fixture.store,
+            &fixture.data_dir(),
+            fixture.workspace_id,
+            &[fixture.parent.id, 424242, fixture.parent.id, stranger.id],
+        );
+
+        assert_eq!(
+            groups.len(),
+            3,
+            "the repeated id is answered once: {groups:?}"
+        );
+        assert_eq!(groups[0].parent_session_id, fixture.parent.id);
+        assert_eq!(groups[0].children.len(), 1, "got {groups:?}");
+        assert!(groups[0].error.is_none());
+        assert_eq!(groups[1].parent_session_id, 424242);
+        assert!(groups[1].children.is_empty());
+        assert!(
+            groups[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown session"),
+            "got {:?}",
+            groups[1].error
+        );
+        assert_eq!(groups[2].parent_session_id, stranger.id);
+        assert!(groups[2].children.is_empty());
+        assert!(
+            groups[2]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not indexed in workspace"),
+            "got {:?}",
+            groups[2].error
+        );
+    }
+
+    // Deletion tombstones apply to the batch exactly as to the individual read: a
+    // dismissed child stays gone even while a live parent rewrites its manifest
+    // from memory with the old entry.
+    #[test]
+    fn subagent_sessions_batch_keeps_a_dismissed_child_gone() {
+        let fixture = SubagentFixture::new("subagent_batch_dismiss");
+        let manifest = r#"[
+          {
+            "name": "review",
+            "agent": "reviewer",
+            "sessionPath": "/data/sessions/subagents/child-a.jsonl",
+            "status": "done",
+            "startedAt": "2026-07-01T10:00:00Z",
+            "endedAt": "2026-07-01T10:02:00Z",
+            "parentSessionPath": "/sessions/parent-chat.jsonl"
+          },
+          {
+            "name": "worker",
+            "agent": "worker",
+            "sessionPath": "/data/sessions/subagents/child-gone.jsonl",
+            "status": "done",
+            "startedAt": "2026-07-01T10:03:00Z",
+            "endedAt": "2026-07-01T10:05:00Z",
+            "parentSessionPath": "/sessions/parent-chat.jsonl"
+          }
+        ]"#;
+        fixture.write_manifest("parent-chat.json", manifest);
+        dismiss_subagent_path(
+            &fixture.data_dir(),
+            "/data/sessions/subagents/child-gone.jsonl",
+        );
+        // The parent process still holds the entry in memory and rewrites it.
+        fixture.write_manifest("parent-chat.json", manifest);
+
+        let groups = subagent_sessions_batch_for(
+            &fixture.store,
+            &fixture.data_dir(),
+            fixture.workspace_id,
+            &[fixture.parent.id],
+        );
+
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].error.is_none(), "got {groups:?}");
+        assert_eq!(groups[0].children.len(), 1, "got {groups:?}");
+        assert_eq!(
+            groups[0].children[0].session_path,
+            "/data/sessions/subagents/child-a.jsonl"
+        );
+        assert!(
+            fixture
+                .store
+                .list_sessions(fixture.workspace_id)
+                .expect("list")
+                .iter()
+                .all(|row| row.pi_session_path != "/data/sessions/subagents/child-gone.jsonl"),
+            "a dismissed child must never be indexed back"
+        );
+    }
+
     // H3.6 negative case: a manifest whose parent path matches no indexed session
     // links nothing. Attaching the child to "the workspace's active chat" would
     // be a guess, and a wrong guess shows a stranger's work under this turn.
@@ -9518,6 +10021,21 @@ done
     }
 
     // ── S1-S2 of `composer-image-input.md`: prompts that carry images ─────────
+
+    /// Exercise both prompt preparation and core dispatch without a Tauri state.
+    fn send_prompt_for(
+        store: &Store,
+        paths: &ImageCapabilityPaths<'_>,
+        runtime: &ProcessManager,
+        workspace_id: i64,
+        session_id: i64,
+        text: String,
+        images: Vec<PromptImage>,
+    ) -> Result<(), String> {
+        let (row, pair, images) =
+            prepare_prompt(store, paths, workspace_id, session_id, &text, &images)?;
+        send_core_prompt(store, paths, runtime, &row, &pair, text, images)
+    }
 
     /// The paths the image preflight reads, rooted in the fixture's own home.
     fn image_paths(

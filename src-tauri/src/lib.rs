@@ -389,6 +389,9 @@ pub fn run() {
             // links to it, so the sidebar can nest them under the turn that
             // started them.
             commands::subagent_sessions,
+            // H4 (batching): the same children for every chat of one workspace in
+            // one IPC and one manifest scan, which is what the sidebar sync reads.
+            commands::subagent_sessions_batch,
             // The preview: the newest turns as the app last streamed them, with
             // their reasoning, so a session paints before pi boots.
             commands::save_session_preview,

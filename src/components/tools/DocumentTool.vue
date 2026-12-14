@@ -56,6 +56,7 @@ import {
   readImageAttachment,
 } from "@/contracts/commands";
 import type { WorkspaceInfo } from "@/contracts/types";
+import { createDocumentSync } from "./document-sync";
 import { t, type MessageKey } from "@/lib/i18n";
 import {
   requestAgentWithDocumentSelection,
@@ -85,7 +86,9 @@ const isPaneVisible = computed(
   () => props.active !== false && props.visible !== false,
 );
 
-const currentPath = ref<string>(props.path || "");
+const currentPath = ref("");
+const diskSync = createDocumentSync(docRead);
+let loadGeneration = 0;
 const isTempDoc = ref(false);
 const blocks = ref<DocBlock[]>([]);
 const savedSnapshot = ref<string>("");
@@ -386,8 +389,11 @@ function numberedIndexAt(index: number): number {
 // ── File I/O ─────────────────────────────────────────────────────────────────
 
 async function loadDocument(path: string): Promise<void> {
+  const generation = ++loadGeneration;
+  diskSync.reset();
   const trimmed = path.trim();
   if (!trimmed) {
+    loading.value = false;
     currentPath.value = "";
     isTempDoc.value = false;
     blocks.value = [];
@@ -397,7 +403,10 @@ async function loadDocument(path: string): Promise<void> {
   loading.value = true;
   error.value = null;
   try {
-    const text = await docRead(trimmed);
+    const snapshot = await docRead(trimmed);
+    if (generation !== loadGeneration || !snapshot) return;
+    const text = snapshot.content;
+    diskSync.reset(snapshot.revision);
     currentPath.value = trimmed;
     isTempDoc.value = looksLikeTempPath(trimmed);
     lastDiskContent.value = text;
@@ -407,16 +416,16 @@ async function loadDocument(path: string): Promise<void> {
     savedSnapshot.value = serializeBlocksToMarkdown(parsed);
     focusedBlockId.value = parsed[0]?.id ?? null;
   } catch (cause) {
-    error.value = commandErrorMessage(cause);
+    if (generation === loadGeneration) error.value = commandErrorMessage(cause);
   } finally {
-    loading.value = false;
+    if (generation === loadGeneration) loading.value = false;
   }
 }
 
 watch(
   () => props.path,
   (nextPath) => {
-    if (nextPath && nextPath !== currentPath.value) {
+    if (nextPath && (nextPath !== currentPath.value || loading.value)) {
       void loadDocument(nextPath);
     }
   },
@@ -438,8 +447,16 @@ async function handleOpen(): Promise<void> {
 
 async function handleNew(): Promise<void> {
   error.value = null;
+  const generation = ++loadGeneration;
+  loading.value = true;
   try {
     const tempPath = await docCreateTemp();
+    const initial = await docRead(tempPath);
+    if (generation !== loadGeneration || !initial) return;
+    // The disk template is not an external edit to the blank scratch editor.
+    diskSync.reset(initial.revision);
+    lastDiskContent.value = initial.content;
+    externalUpdatePending.value = false;
     currentPath.value = tempPath;
     isTempDoc.value = true;
     const initialBlocks: DocBlock[] = [
@@ -452,7 +469,9 @@ async function handleNew(): Promise<void> {
     await nextTick();
     focusBlock(initialBlocks[0].id, true);
   } catch (cause) {
-    error.value = commandErrorMessage(cause);
+    if (generation === loadGeneration) error.value = commandErrorMessage(cause);
+  } finally {
+    if (generation === loadGeneration) loading.value = false;
   }
 }
 
@@ -468,7 +487,11 @@ async function handleSaveAs(): Promise<boolean> {
     );
     if (!picked) return false;
     const md = serializedMarkdown.value;
+    const generation = loadGeneration;
     await docWrite(picked, md);
+    if (generation !== loadGeneration) return false;
+    loadGeneration++;
+    diskSync.reset();
     currentPath.value = picked;
     isTempDoc.value = false;
     savedSnapshot.value = md;
@@ -492,7 +515,10 @@ async function handleSave(): Promise<boolean> {
   error.value = null;
   try {
     const md = serializedMarkdown.value;
+    const generation = loadGeneration;
     await docWrite(currentPath.value, md);
+    if (generation !== loadGeneration) return false;
+    diskSync.reset();
     savedSnapshot.value = md;
     lastDiskContent.value = md;
     externalUpdatePending.value = false;
@@ -510,12 +536,15 @@ async function handleSave(): Promise<boolean> {
 watch(serializedMarkdown, (md) => {
   if (!isTempDoc.value || !currentPath.value || md === savedSnapshot.value) return;
   if (autoSaveTimer !== null) window.clearTimeout(autoSaveTimer);
+  const generation = loadGeneration;
   autoSaveTimer = window.setTimeout(() => {
     autoSaveTimer = null;
-    if (isTempDoc.value && currentPath.value) {
+    if (generation === loadGeneration && isTempDoc.value && currentPath.value && isDirty.value) {
       const latest = serializedMarkdown.value;
       void docWrite(currentPath.value, latest)
         .then(() => {
+          if (generation !== loadGeneration) return;
+          diskSync.reset();
           savedSnapshot.value = latest;
           lastDiskContent.value = latest;
         })
@@ -1076,29 +1105,33 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-async function syncFromDiskIfChanged(): Promise<void> {
-  if (!isPaneVisible.value || document.visibilityState !== "visible") return;
+async function syncFromDiskIfChanged(force = false): Promise<void> {
   const path = currentPath.value;
-  if (!path || loading.value || saving.value) return;
-  try {
-    const diskText = await docRead(path);
-    if (diskText === lastDiskContent.value) return;
+  const stillCurrent = () => currentPath.value === path && isPaneVisible.value &&
+    document.visibilityState === "visible" && !loading.value && !saving.value;
+  if (!path || !stillCurrent()) return;
+  // When local edits are undone, reconsider the external version even if its
+  // revision has not changed since we first warned about the conflict.
+  const verify = force || (externalUpdatePending.value && !isDirty.value);
+  await diskSync.poll(path, stillCurrent, (diskText) => {
+    if (diskText === lastDiskContent.value) {
+      externalUpdatePending.value = false;
+      return;
+    }
     if (isDirty.value) {
       externalUpdatePending.value = true;
       return;
     }
-    lastDiskContent.value = diskText;
-    externalUpdatePending.value = false;
     const parsed = parseMarkdownToBlocks(diskText);
     blocks.value = parsed;
     savedSnapshot.value = serializeBlocksToMarkdown(parsed);
-  } catch {
-    // Ignore transient read errors while an external tool is mid-write.
-  }
+    lastDiskContent.value = diskText;
+    externalUpdatePending.value = false;
+  }, verify);
 }
 
 function handleWindowFocus(): void {
-  void syncFromDiskIfChanged();
+  void syncFromDiskIfChanged(true);
 }
 
 watch(
@@ -1120,6 +1153,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  loadGeneration++;
+  diskSync.reset();
   void docSetActive(null);
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("focus", handleWindowFocus);

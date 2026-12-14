@@ -4,8 +4,9 @@
 // Two rules shape this module, and both are structural rather than advisory:
 //
 // 1. **A child is read, never driven.** Everything here goes through
-//    `subagentSessions` (the children of a chat, status merged live from the
-//    extension's manifest) and `sessionTranscript` (the child's own pi JSONL).
+//    `subagentSessions` (one chat's children), `subagentSessionsBatch` (every
+//    chat of a workspace, in one IPC and one manifest scan) and `subagentTranscriptDelta`
+//    (new records in the child's own pi JSONL).
 //    This module deliberately does not import `openSession`, `startSession` or
 //    `sendPrompt`: opening a child can therefore never spawn a pi for it, and the
 //    command path stays in the parent chat (S3). `src/lib/session-store.ts` is not
@@ -29,8 +30,10 @@ import {
   commandErrorMessage,
   sessionTranscript,
   subagentSessions,
+  subagentSessionsBatch,
 } from "../contracts/commands";
 import type {
+  SubagentParentGroup,
   SubagentSession,
   SubagentStatus,
   TranscriptMessage,
@@ -61,12 +64,31 @@ interface ParentChildren {
 const parents = reactive(new Map<string, ParentChildren>());
 
 /**
- * Reads in flight, per parent. `subagent_sessions` is a directory read of the
- * extension's manifests on the Rust side, and both the sidebar poll and a card's
- * mount can ask for the same parent in the same tick — the second caller joins
- * the first instead of asking twice.
+ * Reads in flight, per parent. `subagent_sessions` and `subagent_sessions_batch`
+ * are directory reads of the extension's manifests on the Rust side, and both the
+ * sidebar sync and a card's mount can ask for the same parent in the same tick —
+ * the second caller joins the first instead of asking twice. A batch registers
+ * its one promise under every parent it answers.
  */
 const pending = new Map<string, Promise<void>>();
+
+/**
+ * Read generation per parent. Only the newest read of a parent may land, which is
+ * what keeps a slower individual answer from overwriting the fresher batch (or
+ * the reverse) when the two cross.
+ */
+const readGeneration = new Map<string, number>();
+let nextGeneration = 0;
+
+function beginRead(parentSessionId: string): number {
+  const generation = ++nextGeneration;
+  readGeneration.set(parentSessionId, generation);
+  return generation;
+}
+
+function isLatestRead(parentSessionId: string, generation: number): boolean {
+  return readGeneration.get(parentSessionId) === generation;
+}
 
 /** How often a running child's state (and the open child's file) is re-read. */
 const POLL_MS = 2000;
@@ -283,6 +305,47 @@ function sameChildren(current: SubagentSession[], next: SubagentSession[]): bool
 }
 
 /**
+ * Replaces one chat's cached children with a fresh answer, notifying for each
+ * child that finished since the previous read. Nothing is written until the
+ * answer is known, so a poll that changes nothing re-renders nothing.
+ */
+function applyChildren(entry: ParentChildren, children: SubagentSession[]): void {
+  if (!sameChildren(entry.children, children)) {
+    const previousStatus = openSubagentStatus.value;
+    if (entry.loaded) {
+      const previousById = new Map(
+        entry.children.map((child) => [child.sessionId, child.status] as const),
+      );
+      for (const child of children) {
+        const prev = previousById.get(child.sessionId);
+        if (
+          prev !== undefined &&
+          isSubagentActive(prev) &&
+          (child.status === "done" || child.status === "failed")
+        ) {
+          void sendAppNotification(
+            "subagentFinish",
+            t("notify.subagentFinished.title", { agent: child.agent }),
+            child.status === "failed"
+              ? t("notify.subagentFinished.failed", { agent: child.agent })
+              : t("notify.subagentFinished.done", { agent: child.agent }),
+          );
+        }
+      }
+    }
+    entry.children = children;
+    const status = openSubagentStatus.value;
+    if (status !== previousStatus && (status === "done" || status === "failed")) {
+      // A final append can race the last regular poll. Read after the status
+      // transition, even if this update came from the sidebar, not the timer.
+      void follower?.refresh(true);
+    }
+  }
+  entry.loaded = true;
+  entry.error = null;
+}
+
+/**
  * Reads one chat's children. The cache is replaced only when the answer differs,
  * so a poll that changes nothing does not re-render a single row; a status that
  * changed does, immediately.
@@ -295,10 +358,12 @@ async function loadOne(
   const entry = ensureParentEntry(workspaceId, parentSessionId);
   if (!force && entry.loaded) return;
   const running = pending.get(parentSessionId);
-  if (running !== undefined) {
+  // Explicit refreshes (notably after a deletion) supersede earlier snapshots.
+  if (!force && running !== undefined) {
     await running;
     return;
   }
+  const generation = beginRead(parentSessionId);
   const request = (async () => {
     try {
       const children = await subagentSessions(workspaceId, Number(parentSessionId));
@@ -306,35 +371,13 @@ async function loadOne(
       // A workspace change or a workspace removal in the meantime: this answer
       // describes children nobody is looking at any more.
       if (current === undefined || current.workspaceId !== workspaceId) return;
-      const previousById = new Map(
-        current.children.map((child) => [child.sessionId, child.status] as const),
-      );
-      if (!sameChildren(current.children, children)) {
-        if (current.loaded) {
-          for (const child of children) {
-            const prev = previousById.get(child.sessionId);
-            if (
-              prev !== undefined &&
-              isSubagentActive(prev) &&
-              (child.status === "done" || child.status === "failed")
-            ) {
-              void sendAppNotification(
-                "subagentFinish",
-                t("notify.subagentFinished.title", { agent: child.agent }),
-                child.status === "failed"
-                  ? t("notify.subagentFinished.failed", { agent: child.agent })
-                  : t("notify.subagentFinished.done", { agent: child.agent }),
-              );
-            }
-          }
-        }
-        current.children = children;
-      }
-      current.loaded = true;
-      current.error = null;
+      // A newer read of the same parent already decided: this snapshot is older.
+      if (!isLatestRead(parentSessionId, generation)) return;
+      applyChildren(current, children);
     } catch (cause) {
       const current = parents.get(parentSessionId);
       if (current === undefined || current.workspaceId !== workspaceId) return;
+      if (!isLatestRead(parentSessionId, generation)) return;
       // Not fatal and not sticky: `loaded` stays down so the next read tries
       // again, and the message is rendered where children would be.
       current.error = commandErrorMessage(cause);
@@ -344,16 +387,87 @@ async function loadOne(
   try {
     await request;
   } finally {
-    pending.delete(parentSessionId);
+    // A batch may have replaced this entry while the request ran; only the owner
+    // of the pending slot may clear it.
+    if (pending.get(parentSessionId) === request) pending.delete(parentSessionId);
     // Whatever landed may have started or ended a run, so the poll follows it.
     syncPolling();
   }
 }
 
 /**
+ * Reads many chats' children in one IPC, and therefore in one manifest scan on
+ * the Rust side (`subagent_sessions_batch`).
+ *
+ * This is the sidebar path: the visible list of a workspace is one answer, so it
+ * is one request. The per-parent generations keep it honest against the
+ * individual reads a card or a row can start at the same time — only the newest
+ * read of a parent may land, so neither side overwrites the other with an older
+ * snapshot. A failure of the whole call lands on every parent it asked for; a
+ * failure of one parent rides its own `error` and leaves the others intact.
+ */
+async function loadBatch(
+  workspaceId: number,
+  parentSessionIds: string[],
+): Promise<void> {
+  if (parentSessionIds.length === 0) return;
+  const generations = new Map<string, number>();
+  for (const key of parentSessionIds) {
+    ensureParentEntry(workspaceId, key);
+    generations.set(key, beginRead(key));
+  }
+  const request = (async () => {
+    let answers: SubagentParentGroup[];
+    try {
+      answers = await subagentSessionsBatch(
+        workspaceId,
+        parentSessionIds.map((id) => Number(id)),
+      );
+    } catch (cause) {
+      const message = commandErrorMessage(cause);
+      for (const key of parentSessionIds) {
+        if (!isLatestRead(key, generations.get(key) ?? 0)) continue;
+        const current = parents.get(key);
+        if (current === undefined || current.workspaceId !== workspaceId) continue;
+        current.error = message;
+      }
+      return;
+    }
+    const byParent = new Map(
+      answers.map((answer) => [String(answer.parentSessionId), answer] as const),
+    );
+    for (const key of parentSessionIds) {
+      if (!isLatestRead(key, generations.get(key) ?? 0)) continue;
+      const current = parents.get(key);
+      if (current === undefined || current.workspaceId !== workspaceId) continue;
+      const answer = byParent.get(key);
+      // The contract answers every requested id. A missing one is not an empty
+      // answer, so the last known children stay rather than being claimed empty.
+      if (answer === undefined) continue;
+      if (answer.error !== null) {
+        current.error = answer.error;
+        continue;
+      }
+      applyChildren(current, answer.children);
+    }
+  })();
+  for (const key of parentSessionIds) pending.set(key, request);
+  try {
+    await request;
+  } finally {
+    for (const key of parentSessionIds) {
+      if (pending.get(key) === request) pending.delete(key);
+    }
+    syncPolling();
+  }
+}
+
+/**
  * Reads the children of the given chats, reusing what is already known unless
- * `force` says the answer must be fresh (the sidebar's list load and the poll both
- * do: a manifest written a moment ago is exactly what they are looking for).
+ * `force` says the answer must be fresh (a row refresh and the poll both do: a
+ * manifest written a moment ago is exactly what they are looking for). The
+ * workspace-wide read is `syncWorkspaceSubagents`, which batches this into one
+ * IPC; this one stays for a single card or row.
  *
  * A failed read never rejects: it lands on the entry's `error`, because a sidebar
  * row must keep rendering and a card must keep its status while the extension's
@@ -373,9 +487,12 @@ export async function loadSubagentChildren(
  * Reads the children of every chat in one workspace's list, and forgets the ones
  * whose chat is no longer there.
  *
- * This is the sidebar's entry point: the list it just read *is* the set of visible
- * chats, so a parent that disappeared (a deleted session) must take its cached
- * children with it instead of leaving an orphan block under nothing.
+ * This is the sidebar's entry point, and the whole list is one answer: it is one
+ * typed IPC (`subagent_sessions_batch`) and one fresh manifest scan on the Rust
+ * side, instead of a command and a directory walk per row. The list it just read
+ * *is* the set of visible chats, so a parent that disappeared (a deleted session)
+ * must take its cached children with it instead of leaving an orphan block under
+ * nothing.
  */
 export async function syncWorkspaceSubagents(
   workspaceId: number,
@@ -384,9 +501,19 @@ export async function syncWorkspaceSubagents(
   const keys = new Set(parentSessionIds.map((id) => String(id)));
   for (const [parentSessionId, entry] of [...parents.entries()]) {
     if (entry.workspaceId !== workspaceId) continue;
-    if (!keys.has(parentSessionId)) parents.delete(parentSessionId);
+    if (!keys.has(parentSessionId)) {
+      parents.delete(parentSessionId);
+      readGeneration.delete(parentSessionId);
+      pending.delete(parentSessionId);
+    }
   }
-  await loadSubagentChildren(workspaceId, [...keys], { force: true });
+  if (keys.size === 0) {
+    // Nothing left to ask: a workspace removal must also stop the poll that was
+    // following the children it just pruned.
+    syncPolling();
+    return;
+  }
+  await loadBatch(workspaceId, [...keys]);
 }
 
 // ── the read-only view (S3) ──────────────────────────────────────────────────
@@ -544,9 +671,15 @@ async function pollRunningChildren(): Promise<void> {
   }
   if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
   const tasks: Promise<void>[] = [];
-  for (const [parentSessionId, entry] of [...parents.entries()]) {
-    if (!entry.children.some((child) => isSubagentActive(child.status))) continue;
-    tasks.push(loadOne(entry.workspaceId, parentSessionId, true));
+  const activeByWorkspace = new Map<number, string[]>();
+  for (const [id, entry] of parents) {
+    if (pending.has(id) || !entry.children.some((child) => isSubagentActive(child.status))) continue;
+    const ids = activeByWorkspace.get(entry.workspaceId) ?? [];
+    ids.push(id);
+    activeByWorkspace.set(entry.workspaceId, ids);
+  }
+  for (const [workspaceId, ids] of activeByWorkspace) {
+    tasks.push(loadBatch(workspaceId, ids));
   }
   if (openSubagent.value !== null && isSubagentActive(openSubagentStatus.value)) {
     tasks.push(refreshSubagentTranscript());

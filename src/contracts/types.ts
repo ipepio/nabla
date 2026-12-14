@@ -4,6 +4,12 @@
 
 import type { RuntimeStatus } from "./agent-events";
 
+/** Snapshot for the Markdown editor. The revision is opaque and path-local. */
+export interface DocumentRead {
+  content: string;
+  revision: string | null;
+}
+
 /** A workspace owned by the app store (SQLite). */
 export interface WorkspaceInfo {
   id: number;
@@ -434,6 +440,22 @@ export interface SubagentSession {
   status: SubagentStatus;
   startedAt: string | null;
   endedAt: string | null;
+}
+
+/**
+ * One chat's children in a workspace batch, as `subagent_sessions_batch` answers
+ * it (H4 of `odd/tasks/subagent-helpers.md`). Mirrors `SubagentParentGroup` in
+ * `src-tauri/src/commands.rs`.
+ *
+ * The batch is one IPC and one manifest scan for a whole sidebar, so `error`
+ * belongs to the parent it names: a deleted chat or a store failure on one row
+ * must not blank every other chat's children.
+ */
+export interface SubagentParentGroup {
+  parentSessionId: number;
+  children: SubagentSession[];
+  /** Why this parent could not be answered, or `null`. */
+  error: string | null;
 }
 
 /** The states the manifest can report, plus the honest "we cannot tell". */

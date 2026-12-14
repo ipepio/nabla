@@ -12,6 +12,7 @@ import type { AgentEventEnvelope } from "./agent-events";
 import type {
   AcpAgentStatus,
   AgentsConfig,
+  DocumentRead,
   AppSettings,
   CustomAcpAgentDraft,
   CustomVoiceModelDraft,
@@ -60,6 +61,7 @@ import type {
   ShellOutputEvent,
   ShellSession,
   SkillEntry,
+  SubagentParentGroup,
   SubagentSession,
   ThinkingLevel,
   TranscriptMessage,
@@ -1068,6 +1070,25 @@ export function subagentSessions(
 }
 
 /**
+ * H4 of `odd/tasks/subagent-helpers.md`: the children of many chats of one
+ * workspace, in one IPC and one manifest scan.
+ *
+ * The sidebar knows every visible chat of a workspace at once, so asking per
+ * parent cost one command and one directory walk per row. The answer carries an
+ * entry for every requested id, in request order, and the live status is read
+ * from the same fresh snapshot — one batch, one scan.
+ */
+export function subagentSessionsBatch(
+  workspaceId: number,
+  parentSessionIds: number[],
+): Promise<SubagentParentGroup[]> {
+  return invoke<SubagentParentGroup[]>("subagent_sessions_batch", {
+    workspaceId,
+    parentSessionIds,
+  });
+}
+
+/**
  * S1 of `odd/tasks/agent-profiles.md`: the subagent profiles, read from Nabla's
  * own `<data dir>/agents.json`. A missing file answers the off state — master
  * switch off, no profiles — and never an error, because that is what a fresh
@@ -1493,9 +1514,9 @@ export function notifyDesktop(title: string, body: string): Promise<void> {
   return invoke<void>("notify_desktop", { title, body });
 }
 
-/** Reads a Markdown document from disk for the Document drawer tool. */
-export function docRead(path: string): Promise<string> {
-  return invoke<string>("doc_read", { path });
+/** Null means the editor already has this revision; omit it to force a read. */
+export function docRead(path: string, knownRevision: string | null = null): Promise<DocumentRead | null> {
+  return invoke<DocumentRead | null>("doc_read", { path, knownRevision });
 }
 
 /** Saves a Markdown document to disk from the Document drawer tool. */
