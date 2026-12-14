@@ -2330,6 +2330,168 @@ fn set_session_model_core(
     Ok(info)
 }
 
+// ── opt-in AI next-prompt suggestion ───────────────────────────────────────
+
+/// Inputs the suggestion core needs, owned so the helper child can run on a
+/// blocking worker without borrowing Tauri state.
+struct SuggestNextPromptEnv {
+    store: Store,
+    config_dir: PathBuf,
+    runtime: ProcessManager,
+    acp: crate::acp::AcpManager,
+    pi_agent_dir: PathBuf,
+    models: PathBuf,
+    /// Injectable SDK resolution for tests; production resolves the bundled
+    /// runtime through `pi_runtime`.
+    sdk: Option<crate::pi_runtime::ResolvedPiSdk>,
+    timeout: Duration,
+}
+
+/// The exact Pi model of one session for a suggestion. A live core child is the
+/// authority on what it really runs; a stopped or spawning core session uses its
+/// own persisted pair or legacy JSONL signal. ACP sessions and sessions with no
+/// Pi model are refused instead of falling back to the global selector or an ACP
+/// agent (no model substitution).
+fn resolve_suggestion_session_model(
+    store: &Store,
+    runtime: &ProcessManager,
+    row: &SessionRow,
+) -> Result<Option<SessionModelPair>, String> {
+    let key = row.id.to_string();
+    if let Some(pair) = store.session_model(row.id).map_err(display_err)?
+        && crate::acp::catalog::acp_agent_id(&pair.provider).is_some()
+    {
+        return Ok(None);
+    }
+
+    let status = runtime.status(&key).map(|snapshot| snapshot.status);
+    if matches!(status, Some(RuntimeStatus::Ready) | Some(RuntimeStatus::Running)) {
+        let Some(info) = live_core_model_info(runtime, &key) else {
+            return Ok(None);
+        };
+        if crate::acp::catalog::acp_agent_id(&info.provider).is_some() {
+            return Ok(None);
+        }
+        return Ok(Some(SessionModelPair {
+            provider: info.provider,
+            model: info.id,
+        }));
+    }
+
+    if let Some(pair) = store.session_model(row.id).map_err(display_err)? {
+        return Ok(Some(pair));
+    }
+    if let Some((provider, model)) =
+        crate::acp::transcript::latest_model_signal(Path::new(&row.pi_session_path))
+    {
+        if crate::acp::catalog::acp_agent_id(&provider).is_some() {
+            return Ok(None);
+        }
+        return Ok(Some(SessionModelPair { provider, model }));
+    }
+    Ok(None)
+}
+
+/// Core of `suggest_next_prompt`, split out so tests can exercise opt-in
+/// enforcement, model choice and bounded execution without a Tauri app handle.
+fn suggest_next_prompt_core(
+    env: &SuggestNextPromptEnv,
+    workspace_id: i64,
+    session_id: i64,
+    user_text: &str,
+    assistant_text: &str,
+) -> Result<Option<String>, String> {
+    // Opt-in is enforced here, before validating or spawning anything: a
+    // disabled preference answers null without touching model state or a child.
+    let settings = settings::load(&settings_file(&env.config_dir)).map_err(display_err)?;
+    if !settings.suggest_next_prompt {
+        return Ok(None);
+    }
+
+    let row = ensure_session_in_workspace(&env.store, workspace_id, session_id)?;
+    let key = row.id.to_string();
+    if env.acp.has_session(&key) {
+        return Ok(None);
+    }
+    let Some(context) =
+        crate::suggest_next_prompt::bound_context(user_text, assistant_text)
+    else {
+        return Ok(None);
+    };
+    let Some(pair) = resolve_suggestion_session_model(&env.store, &env.runtime, &row)? else {
+        return Ok(None);
+    };
+    if pair.provider.trim().is_empty()
+        || pair.model.trim().is_empty()
+        || crate::acp::catalog::acp_agent_id(&pair.provider).is_some()
+    {
+        return Ok(None);
+    }
+
+    let Some(sdk) = env.sdk.clone().or_else(crate::pi_runtime::resolve_pi_sdk) else {
+        return Ok(None);
+    };
+    let Ok(helper_script) = crate::suggest_next_prompt::materialize_helper(&env.pi_agent_dir)
+    else {
+        return Ok(None);
+    };
+    let runtime = crate::suggest_next_prompt::HelperRuntime {
+        program: sdk.node,
+        helper_script,
+        coding_agent_entry: sdk.coding_agent_entry,
+        agent_dir: env.pi_agent_dir.clone(),
+    };
+    let request = crate::suggest_next_prompt::HelperRequest {
+        provider: pair.provider,
+        model_id: pair.model,
+        user_text: context.user_text,
+        assistant_text: context.assistant_text,
+        auth_path: env.pi_agent_dir.join("auth.json").to_string_lossy().to_string(),
+        models_path: env.models.to_string_lossy().to_string(),
+        max_tokens: crate::suggest_next_prompt::MAX_OUTPUT_TOKENS,
+        timeout_ms: crate::suggest_next_prompt::REQUEST_TIMEOUT_MS,
+    };
+    match crate::suggest_next_prompt::run_helper(&runtime, &request, env.timeout) {
+        Ok(suggestion) => Ok(suggestion),
+        // An optional suggestion degrades to absence; it never turns a chat
+        // read into a failed command.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Opt-in AI next-prompt suggestion for the composer.
+///
+/// Server-side opt-in is the first check: when `settings.suggestNextPrompt` is
+/// false this returns `null` without spawning anything. The child is a bounded
+/// one-shot Node helper using the embedded Pi SDK, the session's actual Pi model
+/// (never ACP and never the global default), no tools and no session history
+/// mutation. Only the two supplied turn excerpts cross to it, never the composer
+/// draft.
+#[tauri::command]
+pub async fn suggest_next_prompt(
+    state: State<'_, AppState>,
+    workspace_id: i64,
+    session_id: i64,
+    user_text: String,
+    assistant_text: String,
+) -> Result<Option<String>, String> {
+    let env = SuggestNextPromptEnv {
+        store: state.store.clone(),
+        config_dir: state.config_dir.clone(),
+        runtime: state.runtime.clone(),
+        acp: state.acp.clone(),
+        pi_agent_dir: state.pi_agent_dir.clone(),
+        models: models_path(&state),
+        sdk: None,
+        timeout: crate::suggest_next_prompt::HELPER_TIMEOUT,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        suggest_next_prompt_core(&env, workspace_id, session_id, &user_text, &assistant_text)
+    })
+    .await
+    .map_err(|err| format!("suggest_next_prompt task failed: {err}"))?
+}
+
 /// v8: the model this exact session uses, even when it is stopped or spawning.
 /// The answer comes from the session's own metadata (or its legacy JSONL signal),
 /// never from the global selector, so two sessions can report two different
@@ -10575,5 +10737,241 @@ done
             "a model the catalogue does not describe is not guessed"
         );
         assert_eq!(catalogue_model_accepts_images(&paths, "", "vision"), None);
+    }
+
+    // ── opt-in AI next-prompt suggestion ───────────────────────────────────
+
+    #[cfg(unix)]
+    fn suggestion_fake_node(fixture: &SessionFixture, capture: &str, reply: &str) -> crate::pi_runtime::ResolvedPiSdk {
+        let body = format!(
+            "#!/bin/sh\ncat > '{capture}'\nprintf '%s\\n' '{{\"suggestion\":\"{reply}\"}}'\n"
+        );
+        let script = fixture.write_script("suggest-node.sh", &body);
+        crate::pi_runtime::ResolvedPiSdk {
+            node: script,
+            coding_agent_entry: fixture.path("sdk-index.js"),
+            node_modules: fixture.path("node_modules"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn suggestion_env(
+        fixture: &SessionFixture,
+        sdk: crate::pi_runtime::ResolvedPiSdk,
+        enabled: bool,
+    ) -> (SuggestNextPromptEnv, std::path::PathBuf) {
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "global-provider".to_string(),
+                model: "global-model".to_string(),
+                suggest_next_prompt: enabled,
+                ..Settings::default()
+            },
+        )
+        .expect("save settings");
+        let capture = fixture.path("suggest-request.json");
+        let env = SuggestNextPromptEnv {
+            store: fixture.store.clone(),
+            config_dir: fixture.config_dir(),
+            runtime: lifecycle_runtime(),
+            acp: {
+                let sink: crate::process::EventSink = Arc::new(|_, _| {});
+                crate::acp::AcpManager::new(sink, fixture.config_dir(), fixture.dir.clone())
+            },
+            pi_agent_dir: fixture.path("pi-agent"),
+            models: fixture.path("pi-agent/models.json"),
+            sdk: Some(sdk),
+            timeout: Duration::from_secs(5),
+        };
+        (env, capture)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suggest_next_prompt_is_opt_in_server_side_and_touches_no_child_or_history() {
+        let fixture = SessionFixture::new("suggest_opt_in");
+        let row = fixture.add_session("turn.jsonl", true, "original transcript\n");
+        let capture = fixture.path("suggest-request.json");
+        let sdk = suggestion_fake_node(&fixture, &capture.to_string_lossy(), "ignored");
+        let (env, _) = suggestion_env(&fixture, sdk, false);
+        let before = std::fs::read_to_string(fixture.path("turn.jsonl")).expect("read transcript");
+
+        let answer = suggest_next_prompt_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "user turn",
+            "assistant turn",
+        )
+        .expect("opt-out is null");
+        assert_eq!(answer, None);
+        assert!(!capture.exists(), "disabled opt-in must never spawn the helper");
+        assert_eq!(
+            std::fs::read_to_string(fixture.path("turn.jsonl")).expect("read transcript"),
+            before,
+            "history is untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suggest_next_prompt_uses_session_model_and_bounds_context() {
+        let fixture = SessionFixture::new("suggest_model");
+        let row = fixture.add_session("turn.jsonl", true, "original transcript\n");
+        fixture
+            .store
+            .set_session_model(row.id, "session-provider", "session-model")
+            .expect("session pair");
+        let capture = fixture.path("suggest-request.json");
+        let sdk = suggestion_fake_node(&fixture, &capture.to_string_lossy(), "next prompt");
+        let (env, _) = suggestion_env(&fixture, sdk, true);
+        let long_user = "u".repeat(crate::suggest_next_prompt::MAX_USER_CHARS + 100);
+        let long_assistant =
+            "a".repeat(crate::suggest_next_prompt::MAX_ASSISTANT_CHARS + 100);
+
+        let answer = suggest_next_prompt_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            &long_user,
+            &long_assistant,
+        )
+        .expect("suggestion");
+        assert_eq!(answer, Some("next prompt".to_string()));
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture).expect("captured"))
+                .expect("json");
+        assert_eq!(sent["provider"], "session-provider");
+        assert_eq!(sent["modelId"], "session-model");
+        assert_ne!(sent["provider"], "global-provider");
+        assert_ne!(sent["modelId"], "global-model");
+        assert_eq!(
+            sent["userText"].as_str().expect("user").chars().count(),
+            crate::suggest_next_prompt::MAX_USER_CHARS
+        );
+        assert_eq!(
+            sent["assistantText"].as_str().expect("assistant").chars().count(),
+            crate::suggest_next_prompt::MAX_ASSISTANT_CHARS
+        );
+        assert!(sent.get("draft").is_none(), "no composer draft is sent");
+        assert_eq!(
+            std::fs::read_to_string(fixture.path("turn.jsonl")).expect("read transcript"),
+            "original transcript\n",
+            "suggestion never mutates session history"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suggest_next_prompt_refuses_acp_sessions_without_falling_back() {
+        let fixture = SessionFixture::new("suggest_acp");
+        let row = fixture.add_session("acp.jsonl", true, "");
+        fixture
+            .store
+            .set_session_model(row.id, "acp:antigravity", "gemini-4-neon")
+            .expect("acp pair");
+        let capture = fixture.path("suggest-request.json");
+        let sdk = suggestion_fake_node(&fixture, &capture.to_string_lossy(), "ignored");
+        let (env, _) = suggestion_env(&fixture, sdk, true);
+
+        let answer = suggest_next_prompt_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "user turn",
+            "assistant turn",
+        )
+        .expect("acp refusal is graceful");
+        assert_eq!(answer, None);
+        assert!(!capture.exists(), "ACP sessions never reach the helper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suggest_next_prompt_prefers_the_live_pi_model_over_stored_and_global() {
+        let fixture = SessionFixture::new("suggest_live_model");
+        let script = fixture.write_image_pi("fake-pi.sh", r#"["text"]"#);
+        fixture.write_settings(&script);
+        let row = fixture.add_session("live.jsonl", true, "");
+        fixture
+            .store
+            .set_session_model(row.id, "openai", "stale-model")
+            .expect("stale pair");
+        let runtime = lifecycle_runtime();
+        let key = row.id.to_string();
+        block_on(open_session_core(
+            &fixture.store,
+            &runtime,
+            &fixture.config_dir(),
+            &registered_gate(),
+            &key,
+        ))
+        .expect("open session");
+
+        let capture = fixture.path("suggest-request.json");
+        let sdk = suggestion_fake_node(&fixture, &capture.to_string_lossy(), "live next");
+        settings::save(
+            &settings_file(&fixture.config_dir()),
+            &Settings {
+                provider: "global-provider".to_string(),
+                model: "global-model".to_string(),
+                suggest_next_prompt: true,
+                ..Settings::default()
+            },
+        )
+        .expect("save settings");
+        let env = SuggestNextPromptEnv {
+            store: fixture.store.clone(),
+            config_dir: fixture.config_dir(),
+            runtime: runtime.clone(),
+            acp: {
+                let sink: crate::process::EventSink = Arc::new(|_, _| {});
+                crate::acp::AcpManager::new(sink, fixture.config_dir(), fixture.dir.clone())
+            },
+            pi_agent_dir: fixture.path("pi-agent"),
+            models: fixture.path("pi-agent/models.json"),
+            sdk: Some(sdk),
+            timeout: Duration::from_secs(5),
+        };
+        let answer = suggest_next_prompt_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "question",
+            "answer",
+        )
+        .expect("live suggestion");
+        assert_eq!(answer, Some("live next".to_string()));
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture).expect("captured"))
+                .expect("json");
+        assert_eq!(sent["provider"], "nan");
+        assert_eq!(sent["modelId"], "vision");
+        runtime.stop_all();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suggest_next_prompt_has_no_model_substitution_without_a_session_model() {
+        let fixture = SessionFixture::new("suggest_no_model");
+        let row = fixture.add_session("empty.jsonl", true, "");
+        let capture = fixture.path("suggest-request.json");
+        let sdk = suggestion_fake_node(&fixture, &capture.to_string_lossy(), "ignored");
+        let (env, _) = suggestion_env(&fixture, sdk, true);
+
+        let answer = suggest_next_prompt_core(
+            &env,
+            fixture.workspace_id,
+            row.id,
+            "user turn",
+            "assistant turn",
+        )
+        .expect("missing model degrades to null");
+        assert_eq!(answer, None);
+        assert!(
+            !capture.exists(),
+            "global default model must not be substituted for a session model"
+        );
     }
 }

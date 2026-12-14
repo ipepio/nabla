@@ -926,6 +926,28 @@ export function getSessionModel(
 }
 
 /**
+ * Opt-in AI next-prompt suggestion for the composer. Rust enforces the
+ * `suggestNextPrompt` preference server-side and answers `null` when it is off,
+ * the session is an ACP session, no Pi model can be confirmed, or the bounded
+ * helper produces no suggestion. Only the last completed turn (`userText` and
+ * `assistantText`) is sent, never the composer draft, and session history is
+ * never mutated.
+ */
+export function suggestNextPrompt(
+  workspaceId: number,
+  sessionId: number,
+  userText: string,
+  assistantText: string,
+): Promise<string | null> {
+  return invoke<string | null>("suggest_next_prompt", {
+    workspaceId,
+    sessionId,
+    userText,
+    assistantText,
+  });
+}
+
+/**
  * S2 of `odd/tasks/models-by-provider.md` / v8: the human's model for THIS
  * session. A live engine is switched through pi's `set_model` and the answer is
  * the model pi confirmed; a paused or spawning session stores the pair for its

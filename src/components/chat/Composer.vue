@@ -144,6 +144,7 @@ const props = withDefaults(
     modelValue: string;
     /** Recent plain prompts of this chat, newest first, for inline prediction. */
     recentPrompts?: string[];
+    nextPrompt?: string;
     /**
      * Providers with their models, from `list_provider_models` (S1 of
      * `providers-pane-refinements.md`). The UI never hardcodes a model id: the
@@ -537,7 +538,7 @@ const prediction = computed<ComposerPrediction | null>(() =>
     caret: caret.value,
     selectionEnd: selectionEnd.value,
     candidates: props.recentPrompts ?? [],
-    emptySuggestion: t("chat.composer.placeholder"),
+    emptySuggestion: props.nextPrompt ?? "",
     disabled: props.disabled,
     composing: composing.value,
     menuOpen: suggestionsOpen.value,
@@ -588,6 +589,10 @@ function handleBlur(): void {
   focused.value = false;
   composing.value = false;
 }
+
+watch(prediction, () => {
+  if (ghostEl.value && textareaEl.value) ghostEl.value.scrollTop = textareaEl.value.scrollTop;
+}, { flush: "post" });
 
 function handleScroll(event: Event): void {
   if (event.target instanceof HTMLTextAreaElement && ghostEl.value) {
@@ -881,9 +886,14 @@ function moveActive(step: number): void {
  * yet) hijacks nothing: its keys fall through to rule 2.
  */
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing) return;
+  if (event.isComposing || composing.value || event.keyCode === 229) return;
   const element = event.target;
-  if (element instanceof HTMLTextAreaElement) textareaEl.value = element;
+  if (element instanceof HTMLTextAreaElement) {
+    textareaEl.value = element;
+    syncSelection(element);
+    if (element.value !== props.modelValue) return;
+  }
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
   if (suggestionsOpen.value) {
     switch (event.key) {
       case "ArrowDown":
@@ -1280,9 +1290,9 @@ watch(() => props.workspaceId, prewarmCommands);
         v-if="prediction"
         ref="ghostEl"
         aria-hidden="true"
-        class="pointer-events-none absolute inset-0 overflow-hidden px-3.5 pt-2 pb-1.5 text-sm whitespace-pre-wrap break-words select-none"
+        class="pointer-events-none absolute inset-0 z-20 overflow-hidden px-3.5 pt-2 pb-1.5 text-sm whitespace-pre-wrap break-words select-none"
       >
-        <span v-if="prediction.kind === 'inline'" class="invisible">{{ modelValue }}</span><span class="text-muted-foreground/60">{{ prediction.suffix }}</span>
+        <span v-if="prediction.kind === 'inline'" class="invisible">{{ modelValue }}</span><span class="text-muted-foreground">{{ prediction.suffix }}</span>
       </div>
       <Textarea
         :model-value="modelValue"
@@ -1296,6 +1306,8 @@ watch(() => props.workspaceId, prewarmCommands);
         @click="handleInput"
         @paste="handlePaste"
         @select="handleSelect"
+        @keyup="handleSelect"
+        @selectionchange="handleSelect"
         @focus="handleFocus"
         @blur="handleBlur"
         @scroll="handleScroll"

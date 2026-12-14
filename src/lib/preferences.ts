@@ -43,6 +43,13 @@ export const showReasoning = ref(true);
  * so turns stay compact chips until explicitly enabled in Settings.
  */
 export const showToolDetails = ref(false);
+export const nextPromptEnabled = ref(false);
+export async function setNextPromptEnabled(next: boolean): Promise<void> {
+  // Revoke immediately; only request suggestions once the opt-in is durable.
+  if (!next) nextPromptEnabled.value = false;
+  await persist({ suggestNextPrompt: next });
+  nextPromptEnabled.value = next;
+}
 
 /**
  * Opt-in per-response metrics strip under assistant replies (duration, tokens,
@@ -239,6 +246,7 @@ function normalizeEnabledTools(value: readonly string[] | undefined): string[] {
 export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
   showToolDetails.value = settings?.showToolDetails ?? false;
+  nextPromptEnabled.value = settings?.suggestNextPrompt ?? false;
   showResponseMetrics.value = settings?.showResponseMetrics ?? false;
   showChatPreviews.value = settings?.showChatPreviews ?? true;
   queueMessages.value = settings?.queueMessages ?? true;

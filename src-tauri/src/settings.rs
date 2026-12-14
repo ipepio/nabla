@@ -206,6 +206,11 @@ pub struct Settings {
     /// install.
     #[serde(default = "default_true")]
     pub show_chat_previews: bool,
+    /// Opt-in AI next-prompt suggestion. Off by default so no conversation
+    /// excerpt leaves the machine until the human explicitly enables it; the
+    /// command checks this field server-side on every call.
+    #[serde(default)]
+    pub suggest_next_prompt: bool,
     /// Behavior controls for external ACP CLI sessions.
     #[serde(default)]
     pub acp: AcpPreferences,
@@ -309,6 +314,7 @@ impl Default for Settings {
             show_tool_details: false,
             show_response_metrics: false,
             show_chat_previews: default_true(),
+            suggest_next_prompt: false,
             acp: AcpPreferences::default(),
         }
     }
@@ -1474,6 +1480,39 @@ mod tests {
             "an absent preference means previews on"
         );
         assert!(!s.show_reasoning, "the present preference is preserved");
+    }
+
+    #[test]
+    fn suggest_next_prompt_defaults_off_and_serializes_camel_case() {
+        let s = Settings::default();
+        assert!(!s.suggest_next_prompt, "AI suggestions are opt-in");
+        let json = serde_json::to_value(&s).expect("serialize");
+        assert_eq!(json["suggestNextPrompt"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn suggest_next_prompt_round_trips_true_and_legacy_files_read_false() {
+        let cfg = TempCfg::new("suggest_next_prompt");
+        let s = Settings {
+            suggest_next_prompt: true,
+            ..Settings::default()
+        };
+        save(&cfg.0, &s).expect("save");
+        let loaded = load(&cfg.0).expect("load");
+        assert!(loaded.suggest_next_prompt);
+        let json = serde_json::to_value(&loaded).expect("serialize");
+        assert_eq!(json["suggestNextPrompt"], serde_json::json!(true));
+
+        std::fs::write(
+            &cfg.0,
+            r#"{"theme":"light","piBinary":"pi","provider":"nan","model":"glm5.3"}"#,
+        )
+        .expect("write fixture");
+        let legacy = load(&cfg.0).expect("an older settings file must load");
+        assert!(
+            !legacy.suggest_next_prompt,
+            "an absent preference keeps AI suggestions off"
+        );
     }
 
     #[test]

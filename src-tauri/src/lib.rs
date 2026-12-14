@@ -27,6 +27,7 @@ mod settings;
 mod shell;
 mod skills;
 mod store;
+mod suggest_next_prompt;
 mod updater;
 mod usage;
 // Embedded local CPU voice models & downloader (TTS/STT).
@@ -415,6 +416,9 @@ pub fn run() {
             // open. The global default stays the webview's own settings write.
             commands::get_session_model,
             commands::set_session_model,
+            // Opt-in AI next-prompt suggestion using the session's Pi model,
+            // bounded context/timeout and no tools or history mutation.
+            commands::suggest_next_prompt,
             commands::session_commands,
             // The `/` list before a session exists: a short-lived pi that answers
             // `get_commands` and is killed, so no snapshot has to be stored.

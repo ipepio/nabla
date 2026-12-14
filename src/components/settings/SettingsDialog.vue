@@ -148,6 +148,8 @@ import {
   setShowChatPreviews,
   setShowResponseMetrics,
   setShowToolDetails,
+  nextPromptEnabled,
+  setNextPromptEnabled,
   setToolEnabled,
   setWebSearchCredentials,
   setWebSearchEnabled,
@@ -986,6 +988,7 @@ async function handleSaveAll(): Promise<void> {
       language: locale.value,
       showReasoning: showReasoning.value,
       showToolDetails: showToolDetails.value,
+      suggestNextPrompt: nextPromptEnabled.value,
       showResponseMetrics: showResponseMetrics.value,
       showChatPreviews: showChatPreviews.value,
       queueMessages: queueMessages.value,
@@ -1323,6 +1326,25 @@ watch(open, (isOpen) => {
                       ]"
                       aria-hidden="true"
                     />
+                  </button>
+                </div>
+
+                <div class="flex items-start justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                  <div class="min-w-0">
+                    <p class="text-xs font-medium text-foreground">
+                      {{ t("settings.general.nextPrompt") }}
+                    </p>
+                    <p class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ t("settings.general.nextPrompt.description") }}
+                    </p>
+                  </div>
+                  <button type="button" role="switch" :aria-checked="nextPromptEnabled"
+                    :aria-label="t('settings.general.nextPrompt')"
+                    class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors"
+                    :class="nextPromptEnabled ? 'bg-primary' : 'bg-muted-foreground/30'"
+                    @click="setNextPromptEnabled(!nextPromptEnabled)">
+                    <span aria-hidden="true" class="size-4 rounded-full bg-background transition-transform"
+                      :class="nextPromptEnabled ? 'translate-x-4' : 'translate-x-0'" />
                   </button>
                 </div>
 

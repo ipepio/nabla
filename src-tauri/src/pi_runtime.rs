@@ -64,6 +64,15 @@ const PI_CLI_REL: &[&str] = &[
 
 const PI_NODE_MODULES_REL: &[&str] = &["pi-runtime", "node_modules"];
 
+const PI_CODING_AGENT_ENTRY_REL: &[&str] = &[
+    "pi-runtime",
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+    "dist",
+    "index.js",
+];
+
 fn bundled_node_name() -> &'static str {
     if cfg!(windows) {
         "node.exe"
@@ -232,6 +241,73 @@ pub fn resolve_node() -> Option<PathBuf> {
     resolve_node_with_paths(exe_dir.as_deref(), res_dir)
 }
 
+/// Bundled Node + Pi SDK entry for lightweight one-shot helpers that must use
+/// the same runtime and credentials as the sessions, without spawning `pi`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPiSdk {
+    pub node: PathBuf,
+    pub coding_agent_entry: PathBuf,
+    pub node_modules: PathBuf,
+}
+
+/// Pure resolution helper for the bundled Pi SDK (injectable paths for tests).
+pub fn resolve_pi_sdk_with_paths(
+    exe_dir: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Option<ResolvedPiSdk> {
+    let mut candidate_roots: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidate_roots.push(res.join("resources"));
+        candidate_roots.push(res.to_path_buf());
+    }
+    if let Some(exe) = exe_dir {
+        candidate_roots.push(exe.join("resources"));
+        candidate_roots.push(exe.to_path_buf());
+        if let Some(parent) = exe.parent() {
+            candidate_roots.push(parent.join("Resources").join("resources"));
+            candidate_roots.push(parent.join("Resources"));
+        }
+    }
+
+    let legacy_sidecar = exe_dir
+        .map(|exe| exe.join(sidecar_node_name()))
+        .filter(|p| p.is_file());
+
+    for root in candidate_roots {
+        let entry = join_parts(&root, PI_CODING_AGENT_ENTRY_REL);
+        if !entry.is_file() {
+            continue;
+        }
+        let resource_node = root
+            .join("pi-runtime")
+            .join("bin")
+            .join(bundled_node_name());
+        let node = if resource_node.is_file() {
+            resource_node
+        } else if let Some(legacy) = legacy_sidecar.clone() {
+            legacy
+        } else {
+            continue;
+        };
+        let node_modules = join_parts(&root, PI_NODE_MODULES_REL);
+        return Some(ResolvedPiSdk {
+            node: strip_windows_verbatim_prefix(&node),
+            coding_agent_entry: strip_windows_verbatim_prefix(&entry),
+            node_modules: strip_windows_verbatim_prefix(&node_modules),
+        });
+    }
+    None
+}
+
+/// Resolves the bundled Pi SDK for the current running Nabla process.
+pub fn resolve_pi_sdk() -> Option<ResolvedPiSdk> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let res_dir = RESOURCE_DIR.get().map(PathBuf::as_path);
+    resolve_pi_sdk_with_paths(exe_dir.as_deref(), res_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +415,34 @@ mod tests {
         assert_eq!(resolved.program, PathBuf::from("pi"));
         assert!(resolved.prefix_args.is_empty());
         assert!(resolved.node_path.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_bundled_pi_sdk_for_embedded_helpers() {
+        let dir = temp_dir("sdk");
+        let exe_dir = dir.join("exe");
+        let res_dir = dir.join("res");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let root = res_dir.join("resources");
+        let node_bin = root.join("pi-runtime").join("bin").join(bundled_node_name());
+        fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        fs::write(&node_bin, b"node").unwrap();
+        let entry = join_parts(&root, PI_CODING_AGENT_ENTRY_REL);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, b"// sdk").unwrap();
+        let modules = join_parts(&root, PI_NODE_MODULES_REL);
+        fs::create_dir_all(&modules).unwrap();
+
+        let resolved = resolve_pi_sdk_with_paths(Some(&exe_dir), Some(&res_dir))
+            .expect("bundled sdk resolves");
+        assert_eq!(resolved.node, node_bin);
+        assert_eq!(resolved.coding_agent_entry, entry);
+        assert_eq!(resolved.node_modules, modules);
+        assert!(
+            resolve_pi_sdk_with_paths(Some(&exe_dir), Some(&dir.join("missing"))).is_none(),
+            "no runtime means no SDK resolution, never a global fallback"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -265,9 +265,13 @@ transcript and preview tests plus `tests/session-message-images.test.ts` and
 ## Composer ghost suggestions
 
 The composer shows one inline suggestion without turning the native `<textarea>` into a
-`contenteditable` (issue #8). An empty prompt shows the localized next-prompt phrase; a plain
-`ArrowRight` inserts it for editing. While typing, `composer-prediction.ts` completes the current
-prefix from recent plain prompts of the same conversation, shown as a non-interactive overlay and
+`contenteditable` (issue #8). The ordinary placeholder is never inserted. Settings → General →
+Suggest the next message with AI is off by default. When enabled, the last completed exchange
+is excerpted for a separate, bounded Pi SDK completion using the session model (no tools, drafts,
+ACP fallback, or history writes). This can cost tokens. Responses are cached per turn/model in
+memory and ignored after navigation. A plain `ArrowRight` inserts the suggestion for editing.
+While typing, `composer-prediction.ts` always works offline: recent plain prompts, common phrases
+and word prefixes supply a non-interactive overlay, independent of AI preferences, and are
 accepted with `Tab` or `ArrowRight`. IME composition, disabled input, an open `/` or `@` menu, a
 selection, or a caret away from the end suppresses prediction, so normal navigation and menus keep
 priority. The pure policy is pinned by `tests/composer-prediction.test.ts`.

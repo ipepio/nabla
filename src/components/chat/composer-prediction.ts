@@ -47,14 +47,37 @@ export function composerPrediction(input: PredictionInput): ComposerPrediction |
   if (input.focused === false) return null;
   const end = input.text.length;
   if ((input.caret ?? end) !== end || (input.selectionEnd ?? end) !== end) return null;
-  // A newline-bearing suggestion stays allowed; `whitespace-pre-wrap` paints it.
-  const match = input.candidates.find(
-    (candidate) =>
-      candidate.length > input.text.length && candidate.startsWith(input.text),
-  );
-  return match === undefined
-    ? null
-    : { kind: "inline", text: match, suffix: match.slice(input.text.length) };
+  if (/(?:^|\s)[/@]\S*$/.test(input.text)) return null;
+  const suffix = localSuffix(input.text, input.candidates);
+  return suffix ? { kind: "inline", text: input.text + suffix, suffix } : null;
+}
+
+// Common phrases also work in a new conversation. No model, network, or draft storage.
+const phrases = [
+  "continúa con el siguiente paso", "implementa los cambios", "revisa los cambios",
+  "analiza el código", "explica cómo funciona", "ejecuta las pruebas", "corrige los errores",
+  "puedes revisar", "quiero que", "haz un resumen", "crea una función", "cómo puedo", "hola, ¿puedes ayudarme con ",
+  "continue with the next step", "implement the changes", "review the changes", "explain how this works",
+  "run the tests", "fix the errors", "can you review", "please check", "create a function", "how do I", "hello, can you help me with ",
+];
+function localSuffix(text: string, recent: readonly string[]): string {
+  const prefix = text.toLowerCase();
+  for (const source of [recent, phrases]) {
+    const match = source.find(item => item.length > text.length && item.toLowerCase().startsWith(prefix));
+    if (match) return match.slice(text.length, text.length + 100);
+  }
+  // Complete a word even when the start of this sentence has never been typed.
+  const word = prefix.match(/(?:^|\s)(\p{L}{3,})$/u)?.[1];
+  if (!word) return "";
+  for (const source of [recent, phrases]) {
+    for (const item of source) {
+      for (const token of item.matchAll(/\p{L}+/gu)) {
+        if (token[0].length > word.length && token[0].toLowerCase().startsWith(word))
+          return token[0].slice(word.length);
+      }
+    }
+  }
+  return "";
 }
 
 /** Whether a key accepts the prediction. Empty → uses only →; inline uses Tab or →. */
@@ -85,7 +108,7 @@ export function recentPromptCandidates(
     const message = messages[i];
     if (message.role !== "user" || (message.images?.length ?? 0) > 0) continue;
     const text = message.text.trim();
-    if (text === "" || text.includes("\n") || seen.has(text)) continue;
+    if (!text || text.length > 500 || /[\r\n]/.test(text) || seen.has(text)) continue;
     seen.add(text);
     result.push(text);
   }

@@ -301,6 +301,12 @@ export interface AppSettings {
    * settings file written before this preference existed keeps showing them.
    */
   showChatPreviews?: boolean;
+  /**
+   * Mirrors `Settings.suggest_next_prompt`: opt-in AI next-prompt suggestions.
+   * Rust defaults it to `false` and enforces the opt-in server-side, so an
+   * absent or false value must never trigger a model call.
+   */
+  suggestNextPrompt: boolean;
   /** Model ids hidden from the composer picker (`Settings.hidden_models`). */
   hiddenModels?: string[];
   /** Behavior controls for external ACP CLI sessions. */

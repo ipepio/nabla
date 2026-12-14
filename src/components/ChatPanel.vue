@@ -52,6 +52,9 @@ import {
 import type { ComposerToolIntent } from "@/components/chat/composer-tools";
 import { composeTurnDisplay, composeTurnPrompt } from "@/components/chat/composer-turn";
 import { recentPromptCandidates } from "@/components/chat/composer-prediction";
+import { createNextPromptCache } from "@/components/chat/next-prompt";
+import { suggestNextPrompt } from "@/contracts/commands";
+import { nextPromptEnabled } from "@/lib/preferences";
 import { draftKeyFor, usePromptDraft } from "@/components/chat/use-prompt-draft";
 import { useThrottledText, type LiveTail } from "@/components/chat/use-throttled-text";
 import { createTranscriptFollow } from "@/components/chat/transcript-follow";
@@ -1427,6 +1430,33 @@ watch(
 
 /** The identity of the conversation on screen; `null` when there is none. */
 const activeSessionId = computed(() => currentSession.value?.sessionId ?? null);
+const nextPrompt = ref("");
+const followUps = createNextPromptCache(suggestNextPrompt);
+watch(
+  [nextPromptEnabled, activeSessionId, providerId, modelId, agentWorking, transcriptLoading,
+    () => transcript.value.at(-1)?.id, () => queuedCount(activeSessionId.value)],
+  (_, __, onCleanup) => {
+    nextPrompt.value = "";
+    if (!nextPromptEnabled.value) return followUps.clear();
+    const current = currentSession.value;
+    if (!current || agentWorking.value || transcriptLoading.value || queuedCount(current.sessionId)
+      || !providerId.value || !modelId.value) return;
+    const answer = transcript.value.at(-1);
+    if (answer?.role !== "assistant" || !answer.text.trim()) return;
+    const user = transcript.value.findLast(message => message.role === "user");
+    if (!user?.text.trim()) return;
+    const key = JSON.stringify([current.workspaceId, current.sessionId, providerId.value, modelId.value, answer.id]);
+    let stale = false;
+    // Let rapid tab changes settle before spending tokens. Never watch the draft.
+    const timer = setTimeout(async () => {
+      if (prompt.value) return;
+      const result = await followUps.get(key, current.workspaceId, Number(current.sessionId), user.text, answer.text);
+      if (!stale) nextPrompt.value = result ?? "";
+    }, 500);
+    onCleanup(() => { stale = true; clearTimeout(timer); });
+  }, { immediate: true },
+);
+
 
 /**
  * S4: opening a session seeds the view at its latest message — once per switch,
@@ -2140,6 +2170,7 @@ onUnmounted(() => {
             v-else
             v-model="prompt"
             :recent-prompts="recentPrompts"
+            :next-prompt="nextPrompt"
             :max-width="COMPOSER_MAX_WIDTH"
             :provider-id="providerId"
             :model-id="modelId"
@@ -2403,6 +2434,7 @@ onUnmounted(() => {
           v-else
           v-model="prompt"
           :recent-prompts="recentPrompts"
+          :next-prompt="nextPrompt"
           :max-width="CONVERSATION_COMPOSER_MAX_WIDTH"
           :provider-id="providerId"
           :model-id="modelId"
