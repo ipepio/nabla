@@ -1,8 +1,10 @@
 name: Release
 
-# Desktop bundles for the two non-macOS targets: an NSIS installer (.exe) for
-# Windows and a .deb for Linux. Triggered by pushing a tag `v*`, so publishing
-# stays an explicit human decision — a normal push to main never releases.
+# Desktop bundles for the non-macOS targets: an NSIS installer (.exe) for
+# Windows, a .deb and .AppImage for Linux, and a native nabla-bin pacman package
+# built from that .deb in an Arch container. Triggered by pushing a tag `v*`, so
+# publishing stays an explicit human decision — a normal push to main never
+# releases.
 
 on:
   push:
@@ -99,9 +101,10 @@ jobs:
             Standalone installers with embedded Node 22 and the pi runtime —
             no external pi installation required. Assets: macOS Apple silicon
             (.dmg, unsigned: right-click → Open the first time) built locally
-            on the tag, plus Windows (.exe, NSIS) and Linux (.deb & .AppImage,
-            amd64) built by this tag's workflow.
-          releaseDraft: false
+            on the tag, plus Windows (.exe, NSIS) and Linux (.deb, .AppImage &
+            Arch .pkg.tar.zst, amd64) built by this tag's workflow. Arch
+            native installs use `sudo pacman -U` on the verified package.
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
 
@@ -116,5 +119,52 @@ jobs:
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
+
+  arch-package:
+    # The Arch package is repacked from the .deb this run already built, inside
+    # an Arch container with an unprivileged makepkg user. Needs the bundle leg
+    # so the tag release exists before `gh release upload` attaches the asset.
+    needs: bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download Linux bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nabla-${{ github.ref_name }}-ubuntu-24.04
+          path: release-bundle
+
+      - name: Build native Arch package in Arch container
+        run: |
+          set -euo pipefail
+          deb="$(find release-bundle -type f -name '*.deb' -print -quit)"
+          if [ -z "$deb" ]; then
+            echo "no .deb found in the Linux bundle artifact" >&2
+            exit 1
+          fi
+          node scripts/build-arch-package.mjs --deb "$deb" --version "${GITHUB_REF_NAME#v}" --out dist-arch
+
+      - name: Attach Arch package to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" dist-arch/nabla-bin-*.pkg.tar.zst --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+
+      - name: Keep the Arch package as a run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nabla-${{ github.ref_name }}-arch
+          path: dist-arch/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 30

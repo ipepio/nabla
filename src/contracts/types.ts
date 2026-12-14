@@ -1276,3 +1276,8 @@ export interface UpdateProgressEvent {
   total: number | null;
   message: string | null;
 }
+
+export interface UpdateInstallResult {
+  manualCommand: string | null;
+  packagePath: string | null;
+}

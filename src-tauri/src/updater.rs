@@ -8,9 +8,7 @@
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
-#[cfg(not(target_os = "windows"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -48,6 +46,16 @@ pub struct UpdateProgressEvent {
     pub downloaded: u64,
     pub total: Option<u64>,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstallResult {
+    /// Set when the verified package must be installed by the human (Arch native):
+    /// the exact shell command to run.
+    pub manual_command: Option<String>,
+    /// Absolute path to the verified package kept for that manual command.
+    pub package_path: Option<String>,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -106,6 +114,52 @@ fn validate_download_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(parsed)
 }
 
+fn is_arch_os_release(content: &str) -> bool {
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_ascii_lowercase();
+        match key.trim() {
+            "ID" if value == "arch" => return true,
+            "ID_LIKE" if value.split_whitespace().any(|id| id == "arch") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_arch_native_install(exe: Option<&Path>, os_release: Option<&str>, appimage: bool) -> bool {
+    if appimage {
+        return false;
+    }
+    let in_usr_bin = exe.is_some_and(|path| path.parent() == Some(Path::new("/usr/bin")));
+    in_usr_bin && os_release.is_some_and(is_arch_os_release)
+}
+
+fn detect_arch_native() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let appimage = std::env::var_os("APPIMAGE").is_some();
+        if appimage {
+            return false;
+        }
+        let exe = std::env::current_exe().ok();
+        let os_release = fs::read_to_string("/etc/os-release")
+            .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
+            .ok();
+        is_arch_native_install(exe.as_deref(), os_release.as_deref(), appimage)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn pick_asset_for_target(
     assets: &[Value],
     os: &str,
@@ -151,6 +205,63 @@ fn pick_asset_for_target(
     None
 }
 
+fn pick_arch_native_asset(
+    assets: &[Value],
+    arch: &str,
+    version: &str,
+) -> Option<(String, String, Option<u64>, Option<String>)> {
+    let arch_tag = match arch {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => return None,
+    };
+    let version = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_ascii_lowercase();
+    let prefix = format!("nabla-bin-{version}-");
+    let suffix = format!("-{arch_tag}.pkg.tar.zst");
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with(&prefix) || !lower.ends_with(&suffix) {
+            continue;
+        }
+        let Some(url) = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let size = asset.get("size").and_then(Value::as_u64);
+        let sha256 = asset
+            .get("digest")
+            .and_then(Value::as_str)
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 64);
+        return Some((name.to_string(), url, size, sha256));
+    }
+    None
+}
+
+fn pick_asset_for_target_with_arch_native(
+    assets: &[Value],
+    os: &str,
+    arch: &str,
+    prefer_appimage: bool,
+    arch_native: bool,
+    latest_version: &str,
+) -> Option<(String, String, Option<u64>, Option<String>)> {
+    if os == "linux" && arch_native {
+        return pick_arch_native_asset(assets, arch, latest_version);
+    }
+    pick_asset_for_target(assets, os, arch, prefer_appimage)
+}
+
 pub fn parse_release_payload(body: &str, current_version: &str) -> Result<UpdateInfo, String> {
     let val: Value =
         serde_json::from_str(body).map_err(|e| format!("invalid GitHub release JSON: {e}"))?;
@@ -178,11 +289,14 @@ pub fn parse_release_payload(body: &str, current_version: &str) -> Result<Update
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let prefer_appimage = std::env::var_os("APPIMAGE").is_some();
-    let picked = pick_asset_for_target(
+    let arch_native = detect_arch_native();
+    let picked = pick_asset_for_target_with_arch_native(
         assets,
         std::env::consts::OS,
         std::env::consts::ARCH,
         prefer_appimage,
+        arch_native,
+        &latest_version,
     );
     let (asset_name, asset_url, asset_size, asset_sha256) = match picked {
         Some((n, u, s, h)) => (Some(n), Some(u), s, h),
@@ -377,7 +491,115 @@ impl Drop for InstallGuard {
     }
 }
 
-pub async fn install_update(app: &tauri::AppHandle, info: &UpdateInfo) -> Result<(), String> {
+fn is_arch_package_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().ends_with(".pkg.tar.zst")
+}
+
+fn is_arch_package_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_arch_package_name)
+}
+
+fn verify_downloaded_digest(
+    actual: &str,
+    expected: Option<&str>,
+    require_digest: bool,
+) -> Result<(), String> {
+    match expected.map(|digest| digest.trim().to_ascii_lowercase()) {
+        Some(normalized) if normalized.len() == 64 => {
+            if actual.eq_ignore_ascii_case(&normalized) {
+                Ok(())
+            } else {
+                Err("Downloaded update failed SHA-256 verification.".to_string())
+            }
+        }
+        Some(_) => Err("Downloaded update failed SHA-256 verification.".to_string()),
+        None if require_digest => Err(
+            "The release does not publish a SHA-256 digest for this Arch package; download it manually from the GitHub release page and install it with sudo pacman -U."
+                .to_string(),
+        ),
+        None => Ok(()),
+    }
+}
+
+fn shell_quote(value: &str) -> Option<String> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|ch| ch == '\0' || ch == '\n' || ch == '\r')
+    {
+        return None;
+    }
+    Some(format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+fn arch_manual_pacman_command(path: &Path) -> Result<String, String> {
+    let raw = path.to_str().ok_or_else(|| {
+        "The downloaded Arch package path is unusable; download it from the GitHub release page instead."
+            .to_string()
+    })?;
+    let quoted = shell_quote(raw).ok_or_else(|| {
+        "The downloaded Arch package path is unsafe for a shell command; download it from the GitHub release page instead."
+            .to_string()
+    })?;
+    Ok(format!("sudo pacman -U {quoted}"))
+}
+
+fn prepare_arch_package_handoff(
+    tmp_dir: &Path,
+    package_path: &Path,
+) -> Result<UpdateInstallResult, String> {
+    let canonical_tmp = fs::canonicalize(tmp_dir).map_err(|_| {
+        "The update staging directory is missing; download the package again from the GitHub release page."
+            .to_string()
+    })?;
+    let canonical = fs::canonicalize(package_path).map_err(|_| {
+        "The downloaded Arch package is missing; download it again from the GitHub release page and run sudo pacman -U."
+            .to_string()
+    })?;
+    if !canonical.is_file() || !canonical.starts_with(&canonical_tmp) {
+        return Err(
+            "The downloaded Arch package is missing or unsafe; download it from the GitHub release page and run sudo pacman -U."
+                .to_string(),
+        );
+    }
+    let command = arch_manual_pacman_command(&canonical)?;
+    Ok(UpdateInstallResult {
+        manual_command: Some(command),
+        package_path: Some(canonical.to_string_lossy().to_string()),
+    })
+}
+
+fn create_update_temp_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0..8u32 {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("nabla-update-{pid}-{stamp}-{attempt}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                }
+                return Ok(dir);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("cannot create temp dir: {err}")),
+        }
+    }
+    Err("cannot create temp dir".to_string())
+}
+
+pub async fn install_update(
+    app: &tauri::AppHandle,
+    info: &UpdateInfo,
+) -> Result<UpdateInstallResult, String> {
     if INSTALL_IN_PROGRESS
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -386,23 +608,38 @@ pub async fn install_update(app: &tauri::AppHandle, info: &UpdateInfo) -> Result
     }
     let _guard = InstallGuard;
 
-    let raw_url = info
-        .asset_url
-        .as_deref()
-        .ok_or_else(|| "No installer asset available for this platform.".to_string())?;
+    // A pacman handoff must be backed by GitHub metadata, not a digest and
+    // filename supplied together by the webview. Re-select the native asset.
+    let trusted;
+    let info = if detect_arch_native() || info.asset_name.as_deref().is_some_and(is_arch_package_name) {
+        trusted = check_for_update().await?;
+        if !trusted.available || trusted.latest_version != info.latest_version
+            || !trusted.asset_name.as_deref().is_some_and(is_arch_package_name)
+        {
+            return Err("No matching Arch update. Check for updates again.".into());
+        }
+        &trusted
+    } else {
+        info
+    };
+    let raw_url = info.asset_url.as_deref().ok_or_else(|| {
+        "No compatible installer asset is available for this platform. Open the GitHub release page to download it manually."
+            .to_string()
+    })?;
     let raw_name = info
         .asset_name
         .as_deref()
         .ok_or_else(|| "Missing installer filename.".to_string())?;
     let url = validate_download_url(raw_url)?;
     let name = validate_asset_name(raw_name)?;
+    if is_arch_package_name(name) && info.asset_sha256.is_none() {
+        return Err(
+            "The release does not publish a SHA-256 digest for this Arch package; download it manually from the GitHub release page and install it with sudo pacman -U."
+                .to_string(),
+        );
+    }
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dir = std::env::temp_dir().join(format!("nabla-update-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).map_err(|e| format!("cannot create temp dir: {e}"))?;
+    let tmp_dir = create_update_temp_dir()?;
     let dest_file = tmp_dir.join(name);
 
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -476,22 +713,24 @@ pub async fn install_update(app: &tauri::AppHandle, info: &UpdateInfo) -> Result
 
     emit_progress(app, "verifying", downloaded, total, None);
     let actual = hasher.finalize_hex();
-    if let Some(expected) = info.asset_sha256.as_deref() {
-        let normalized = expected.trim().to_ascii_lowercase();
-        if normalized.len() != 64 || actual != normalized {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err("Downloaded update failed SHA-256 verification.".to_string());
-        }
+    if let Err(err) = verify_downloaded_digest(
+        &actual,
+        info.asset_sha256.as_deref(),
+        is_arch_package_name(name),
+    ) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
     }
 
     emit_progress(app, "installing", downloaded, total, None);
     let app_clone = app.clone();
     let dest_clone = dest_file.clone();
     let tmp_clone = tmp_dir.clone();
-    tokio::task::spawn_blocking(move || apply_platform_installer(&app_clone, &dest_clone, &tmp_clone))
-        .await
-        .map_err(|e| format!("Installer task failed: {e}"))??;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        apply_platform_installer(&app_clone, &dest_clone, &tmp_clone)
+    })
+    .await
+    .map_err(|e| format!("Installer task failed: {e}"))?
 }
 
 #[cfg(target_os = "macos")]
@@ -511,7 +750,7 @@ fn apply_platform_installer(
     app: &tauri::AppHandle,
     dmg_path: &Path,
     tmp_dir: &Path,
-) -> Result<(), String> {
+) -> Result<UpdateInstallResult, String> {
     let mount_point = tmp_dir.join("mnt");
     let _ = std::process::Command::new("hdiutil")
         .args(["detach", "-force", mount_point.to_str().unwrap_or("")])
@@ -586,7 +825,7 @@ fn apply_platform_installer(
         .args(["-c", "sleep 0.5 && open -n \"$1\"", "_", &target_str])
         .spawn();
     app.exit(0);
-    Ok(())
+    Ok(UpdateInstallResult::default())
 }
 
 #[cfg(target_os = "windows")]
@@ -594,21 +833,25 @@ fn apply_platform_installer(
     app: &tauri::AppHandle,
     exe_path: &Path,
     _tmp_dir: &Path,
-) -> Result<(), String> {
+) -> Result<UpdateInstallResult, String> {
     emit_progress(app, "relaunching", 0, None, None);
     std::process::Command::new(exe_path)
         .spawn()
         .map_err(|e| format!("Could not launch installer: {e}"))?;
     app.exit(0);
-    Ok(())
+    Ok(UpdateInstallResult::default())
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn apply_platform_installer(
     app: &tauri::AppHandle,
     package_path: &Path,
-    _tmp_dir: &Path,
-) -> Result<(), String> {
+    tmp_dir: &Path,
+) -> Result<UpdateInstallResult, String> {
+    if is_arch_package_path(package_path) {
+        return prepare_arch_package_handoff(tmp_dir, package_path);
+    }
+
     let is_appimage = package_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -650,7 +893,7 @@ fn apply_platform_installer(
             emit_progress(app, "relaunching", 0, None, None);
             let _ = std::process::Command::new(&current_appimage).spawn();
             app.exit(0);
-            return Ok(());
+            return Ok(UpdateInstallResult::default());
         }
 
         emit_progress(app, "relaunching", 0, None, None);
@@ -658,14 +901,14 @@ fn apply_platform_installer(
             .spawn()
             .map_err(|e| format!("Could not launch downloaded AppImage: {e}"))?;
         app.exit(0);
-        return Ok(());
+        return Ok(UpdateInstallResult::default());
     }
 
     std::process::Command::new("xdg-open")
         .arg(package_path)
         .spawn()
         .map_err(|e| format!("Could not open .deb package: {e}"))?;
-    Ok(())
+    Ok(UpdateInstallResult::default())
 }
 
 #[cfg(test)]
@@ -760,6 +1003,160 @@ mod tests {
 
         let appimage = pick_asset_for_target(&assets, "linux", "x86_64", true).unwrap();
         assert_eq!(appimage.0, "Nabla_0.5.0_amd64.AppImage");
+    }
+
+    #[test]
+    fn detects_arch_native_only_for_usr_bin_arch_without_appimage() {
+        let arch = "NAME=\"Arch Linux\"\nID=arch\nID_LIKE=arch\n";
+        assert!(is_arch_os_release(arch));
+        assert!(is_arch_os_release("ID=manjaro\nID_LIKE=\"arch\"\n"));
+        assert!(!is_arch_os_release("ID=ubuntu\nID_LIKE=debian\n"));
+
+        assert!(is_arch_native_install(
+            Some(Path::new("/usr/bin/nabla")),
+            Some(arch),
+            false
+        ));
+        assert!(!is_arch_native_install(
+            Some(Path::new("/usr/bin/nabla")),
+            Some("ID=ubuntu\n"),
+            false
+        ));
+        assert!(!is_arch_native_install(
+            Some(Path::new("/usr/bin/nabla")),
+            Some(arch),
+            true
+        ));
+        assert!(!is_arch_native_install(
+            Some(Path::new("/opt/nabla/nabla")),
+            Some(arch),
+            false
+        ));
+        assert!(!is_arch_native_install(None, Some(arch), false));
+    }
+
+    #[test]
+    fn arch_native_selects_only_compatible_pkg_without_deb_or_appimage_fallback() {
+        let assets: Vec<Value> = serde_json::from_str(
+            r#"[
+                {
+                    "name": "Nabla_0.5.0_amd64.deb",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/Nabla_0.5.0_amd64.deb",
+                    "size": 95000000
+                },
+                {
+                    "name": "Nabla_0.5.0_amd64.AppImage",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/Nabla_0.5.0_amd64.AppImage",
+                    "size": 98000000
+                },
+                {
+                    "name": "nabla-bin-0.4.9-1-x86_64.pkg.tar.zst",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/nabla-bin-0.4.9-1-x86_64.pkg.tar.zst",
+                    "size": 90000000
+                },
+                {
+                    "name": "nabla-bin-0.5.0-1-aarch64.pkg.tar.zst",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/nabla-bin-0.5.0-1-aarch64.pkg.tar.zst",
+                    "size": 90000000
+                },
+                {
+                    "name": "nabla-bin-0.5.0-1-x86_64.pkg.tar.zst",
+                    "browser_download_url": "https://github.com/ipepio/nabla/releases/download/v0.5.0/nabla-bin-0.5.0-1-x86_64.pkg.tar.zst",
+                    "size": 91000000,
+                    "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let pkg = pick_asset_for_target_with_arch_native(
+            &assets, "linux", "x86_64", false, true, "0.5.0",
+        )
+        .unwrap();
+        assert_eq!(pkg.0, "nabla-bin-0.5.0-1-x86_64.pkg.tar.zst");
+        assert_eq!(
+            pkg.3.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+
+        let arm = pick_asset_for_target_with_arch_native(
+            &assets, "linux", "aarch64", false, true, "0.5.0",
+        )
+        .unwrap();
+        assert_eq!(arm.0, "nabla-bin-0.5.0-1-aarch64.pkg.tar.zst");
+
+        let no_pkg: Vec<Value> = assets
+            .iter()
+            .filter(|a| !a["name"].as_str().unwrap().ends_with(".pkg.tar.zst"))
+            .cloned()
+            .collect();
+        assert!(
+            pick_asset_for_target_with_arch_native(&no_pkg, "linux", "x86_64", true, true, "0.5.0")
+                .is_none()
+        );
+
+        // AppImage and .deb selection remain untouched when not Arch native.
+        assert_eq!(
+            pick_asset_for_target_with_arch_native(
+                &assets, "linux", "x86_64", false, false, "0.5.0"
+            )
+            .unwrap()
+            .0,
+            "Nabla_0.5.0_amd64.deb"
+        );
+        assert_eq!(
+            pick_asset_for_target_with_arch_native(
+                &assets, "linux", "x86_64", true, false, "0.5.0"
+            )
+            .unwrap()
+            .0,
+            "Nabla_0.5.0_amd64.AppImage"
+        );
+    }
+
+    #[test]
+    fn arch_package_requires_valid_published_digest_but_other_targets_keep_optional_digest() {
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(verify_downloaded_digest(digest, Some(&digest.to_uppercase()), true).is_ok());
+        assert!(verify_downloaded_digest("deadbeef", Some(digest), true).is_err());
+        assert!(verify_downloaded_digest(digest, Some("short"), true).is_err());
+        assert!(verify_downloaded_digest(digest, None, false).is_ok());
+        let missing = verify_downloaded_digest(digest, None, true).unwrap_err();
+        assert!(missing.contains("SHA-256") && missing.contains("GitHub release"));
+    }
+
+    #[test]
+    fn arch_handoff_quotes_the_safe_path_and_explains_missing_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("nabla-arch-handoff-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmp = root.join("tmp dir");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let package = tmp.join("nabla-bin-0.5.0-1-x86_64.pkg.tar.zst");
+        std::fs::write(&package, b"package").unwrap();
+
+        let result = prepare_arch_package_handoff(&tmp, &package).unwrap();
+        let canonical = std::fs::canonicalize(&package).unwrap();
+        assert_eq!(result.package_path.as_deref(), canonical.to_str());
+        let command = result.manual_command.unwrap();
+        assert!(command.starts_with("sudo pacman -U '"));
+        assert!(command.contains(canonical.to_str().unwrap()));
+        assert!(command.ends_with(".pkg.tar.zst'"));
+
+        let quoted = shell_quote("/tmp/it's here/nabla.pkg.tar.zst").unwrap();
+        assert_eq!(quoted, "'/tmp/it'\\''s here/nabla.pkg.tar.zst'");
+        assert!(shell_quote("bad\npath").is_none());
+
+        let missing = tmp.join("missing.pkg.tar.zst");
+        let err = prepare_arch_package_handoff(&tmp, &missing).unwrap_err();
+        assert!(err.contains("GitHub release") && err.contains("pacman -U"));
+
+        let outside = root.join("outside.pkg.tar.zst");
+        std::fs::write(&outside, b"outside").unwrap();
+        let err = prepare_arch_package_handoff(&tmp, &outside).unwrap_err();
+        assert!(err.contains("GitHub release"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

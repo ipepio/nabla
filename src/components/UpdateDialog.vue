@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ArrowDownToLineIcon, ExternalLinkIcon, LoaderCircleIcon } from "@lucide/vue";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,7 +18,12 @@ import {
   openExternalUrl,
   subscribeUpdaterProgress,
 } from "@/contracts/commands";
-import type { UpdateInfo, UpdateProgressEvent } from "@/contracts/types";
+import { copyTextToClipboard } from "@/lib/clipboard";
+import type {
+  UpdateInfo,
+  UpdateInstallResult,
+  UpdateProgressEvent,
+} from "@/contracts/types";
 
 const open = defineModel<boolean>("open", { default: false });
 
@@ -29,6 +34,9 @@ const props = defineProps<{
 const installing = ref(false);
 const error = ref<string | null>(null);
 const progress = ref<UpdateProgressEvent | null>(null);
+const manualInstall = ref<UpdateInstallResult | null>(null);
+const manualCopied = ref(false);
+let copiedTimer: number | null = null;
 let unlistenProgress: (() => void) | null = null;
 let disposed = false;
 
@@ -42,6 +50,7 @@ const progressPercent = computed<number | null>(() => {
 // attempt again — a fresh download, not a cached failure — and says so.
 const installLabel = computed(() => {
   if (installing.value) return "Updating…";
+  if (manualInstall.value?.manualCommand) return "Downloaded";
   return error.value ? "Try again" : "Update now";
 });
 
@@ -66,9 +75,11 @@ const stageLabel = computed(() => {
 });
 
 async function handleInstall(): Promise<void> {
-  if (!props.info || installing.value) return;
+  if (!props.info || installing.value || manualInstall.value) return;
   installing.value = true;
   error.value = null;
+  manualInstall.value = null;
+  manualCopied.value = false;
   progress.value = {
     stage: "downloading",
     downloaded: 0,
@@ -76,13 +87,31 @@ async function handleInstall(): Promise<void> {
     message: null,
   };
   try {
-    await installUpdate(props.info);
+    const result = await installUpdate(props.info);
+    // Arch native packages cannot be installed without a human `pacman -U`:
+    // the verified package stays on disk and the result carries the command.
+    manualInstall.value = result.manualCommand
+      ? { manualCommand: result.manualCommand, packagePath: result.packagePath }
+      : null;
     // On Linux `.deb`, `xdg-open` hands off to the OS package installer without
     // exiting Nabla; unlock the dialog so the user is never stuck in a spinner.
     installing.value = false;
   } catch (err) {
     error.value = commandErrorMessage(err);
     installing.value = false;
+  }
+}
+
+async function copyManualCommand(): Promise<void> {
+  const command = manualInstall.value?.manualCommand;
+  if (!command) return;
+  manualCopied.value = await copyTextToClipboard(command);
+  if (copiedTimer !== null) window.clearTimeout(copiedTimer);
+  if (manualCopied.value) {
+    copiedTimer = window.setTimeout(() => {
+      manualCopied.value = false;
+      copiedTimer = null;
+    }, 1800);
   }
 }
 
@@ -109,6 +138,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  if (copiedTimer !== null) window.clearTimeout(copiedTimer);
   unlistenProgress?.();
   unlistenProgress = null;
 });
@@ -119,6 +149,8 @@ onBeforeUnmount(() => {
 watch(open, (isOpen) => {
   if (!isOpen) return;
   error.value = null;
+  manualInstall.value = null;
+  manualCopied.value = false;
   if (!installing.value) progress.value = null;
 });
 </script>
@@ -162,6 +194,34 @@ watch(open, (isOpen) => {
         </div>
       </div>
 
+      <Alert v-if="info && !info.assetUrl">
+        <AlertDescription class="text-xs">
+          No compatible installer asset was found in this release for this
+          platform. Open GitHub to download the right package manually.
+        </AlertDescription>
+      </Alert>
+
+      <Alert v-if="manualInstall?.manualCommand" class="space-y-2">
+        <AlertTitle>Finish installing with pacman</AlertTitle>
+        <AlertDescription class="space-y-2 text-xs">
+          <p>
+            The package was downloaded and verified. Run this in a terminal to
+            install it:
+          </p>
+          <code
+            class="block overflow-x-auto rounded border border-border bg-secondary/50 p-2 font-mono text-[11px] break-all whitespace-pre-wrap text-foreground"
+          >{{ manualInstall.manualCommand }}</code>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            @click="copyManualCommand"
+          >
+            {{ manualCopied ? "Copied" : "Copy command" }}
+          </Button>
+        </AlertDescription>
+      </Alert>
+
       <Alert v-if="error" variant="destructive">
         <AlertDescription class="text-xs">{{ error }}</AlertDescription>
       </Alert>
@@ -188,7 +248,7 @@ watch(open, (isOpen) => {
           <Button
             type="button"
             size="sm"
-            :disabled="installing || !info.assetUrl"
+            :disabled="installing || !info.assetUrl || !!manualInstall?.manualCommand"
             @click="handleInstall"
           >
             {{ installLabel }}

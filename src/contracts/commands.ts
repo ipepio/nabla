@@ -72,6 +72,7 @@ import type {
   WorktreeListResult,
   WorktreeRemoveResult,
   UpdateInfo,
+  UpdateInstallResult,
   UpdateProgressEvent,
   UsageSnapshot,
   WorkspaceInfo,
@@ -787,8 +788,8 @@ export function checkForUpdate(): Promise<UpdateInfo> {
   return invoke<UpdateInfo>("check_for_update");
 }
 
-export function installUpdate(info: UpdateInfo): Promise<void> {
-  return invoke<void>("install_update", { info });
+export function installUpdate(info: UpdateInfo): Promise<UpdateInstallResult> {
+  return invoke<UpdateInstallResult>("install_update", { info });
 }
 
 export function subscribeUpdaterProgress(

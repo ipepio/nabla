@@ -4354,7 +4354,7 @@ pub async fn check_for_update() -> Result<crate::updater::UpdateInfo, String> {
 pub async fn install_update(
     app: tauri::AppHandle,
     info: crate::updater::UpdateInfo,
-) -> Result<(), String> {
+) -> Result<crate::updater::UpdateInstallResult, String> {
     crate::updater::install_update(&app, &info).await
 }
 

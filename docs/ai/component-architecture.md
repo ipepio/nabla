@@ -72,6 +72,14 @@ A network failure is a state to retry from, never a terminal one (issue #6):
   relabels it, and the retry calls `install_update` again — a whole new download, since the Rust
   installer releases its in-progress guard on every error path. Reopening the dialog clears the
   previous failure and progress frame.
+- **Arch native packages are handed off, never passed to `xdg-open`.** When Nabla runs from
+  `/usr/bin/nabla` on an Arch-like system (not an AppImage), the updater selects only the matching
+  `nabla-bin-<version>-1-<arch>.pkg.tar.zst` asset, requires its published SHA-256 digest, keeps the
+  verified file in a private update directory, and returns the exact safely quoted `sudo pacman -U`
+  command to the dialog. A missing compatible package or digest leaves the GitHub release link as the
+  actionable fallback. AppImage, `.deb`, macOS and Windows paths are unchanged. The release workflow
+  builds that package from the `.deb` in an Arch container with an unprivileged `makepkg`, preserving
+  the bundled Node + pi runtime and Arch metadata (`scripts/build-arch-package.mjs`).
 
 ## Drawer startup — one chooser tab, one boot read
 
