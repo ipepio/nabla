@@ -400,6 +400,12 @@ export interface TranscriptMessage {
   role: TranscriptRole;
   text: string;
   at: string | null;
+  /**
+   * User attachments exactly as pi stored them (`ImageContent`). Absent for a
+   * text-only message and for non-user roles; the Rust parser bounds each list to
+   * what this app can render, so the view never has to guess.
+   */
+  images?: PromptImage[];
   usage?: TranscriptUsage;
 }
 
@@ -486,6 +492,12 @@ export interface PreviewMessage {
   text: string;
   reasoning: string | null;
   at: string | null;
+  /**
+   * Marks a user turn that carried attachments. The base64 itself is never in
+   * the snapshot: it stays in pi's JSONL file, and reopening such a preview
+   * hydrates the images from there. Absent for text-only turns and old rows.
+   */
+  hasImages?: boolean;
 }
 
 /**

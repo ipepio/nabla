@@ -2990,6 +2990,11 @@ pub struct TranscriptMessage {
     pub role: String,
     pub text: String,
     pub at: Option<String>,
+    /// pi's own `ImageContent` blocks of a user turn, when it carried any. Absent
+    /// for text-only messages and for every non-user role (tool images are not
+    /// chat content). Bounded by [`bounded_user_images`] before crossing the seam.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PromptImage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<TranscriptUsage>,
 }
@@ -3353,6 +3358,79 @@ fn transcript_usage(object: &serde_json::Map<String, serde_json::Value>) -> Opti
     })
 }
 
+/// Validates one attachment before allocating its owned copy for the webview:
+/// `None` when the payload is not one of pi's four inline formats or is too
+/// large to render. An invalid image never copies its base64 payload.
+fn bounded_image_parts(mime_type: &str, data: &str) -> Option<PromptImage> {
+    let mime_type = image_input::normalize_mime_type(mime_type)?;
+    let data = data.trim();
+    let bytes = image_input::decoded_base64_len(data).ok()?;
+    if bytes == 0 || bytes > image_input::MAX_IMAGE_BYTES {
+        return None;
+    }
+    Some(PromptImage {
+        mime_type: mime_type.to_string(),
+        data: data.to_string(),
+    })
+}
+
+/// One user attachment, normalized and bounded for the webview. `None` when the
+/// payload is not one of pi's four inline formats or is too large to render.
+#[cfg(test)]
+fn bounded_prompt_image(image: &PromptImage) -> Option<PromptImage> {
+    bounded_image_parts(&image.mime_type, &image.data)
+}
+
+/// A list of user attachments, keeping only renderable images and never more
+/// than one prompt can carry.
+#[cfg(test)]
+fn bounded_image_list(images: &[PromptImage]) -> Vec<PromptImage> {
+    let mut bounded = Vec::with_capacity(images.len().min(image_input::MAX_PROMPT_IMAGES));
+    for image in images {
+        if bounded.len() == image_input::MAX_PROMPT_IMAGES {
+            break;
+        }
+        if let Some(image) = bounded_prompt_image(image) {
+            bounded.push(image);
+        }
+    }
+    bounded
+}
+
+/// The user images of one `content` field, already bounded for the webview.
+///
+/// pi stores a user attachment as `{ "type": "image", "data", "mimeType" }`, the
+/// same `ImageContent` the composer sends. Only formats and sizes this app can
+/// render are kept; a malformed block is silently skipped, exactly like the
+/// parser skips any other line it cannot map.
+fn bounded_user_images(content: Option<&serde_json::Value>) -> Vec<PromptImage> {
+    let Some(serde_json::Value::Array(parts)) = content else {
+        return Vec::new();
+    };
+    let mut images = Vec::new();
+    for part in parts {
+        if images.len() == image_input::MAX_PROMPT_IMAGES {
+            break;
+        }
+        let Some(object) = part.as_object() else {
+            continue;
+        };
+        if object.get("type").and_then(serde_json::Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(mime_type) = object.get("mimeType").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(data) = object.get("data").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if let Some(image) = bounded_image_parts(mime_type, data) {
+            images.push(image);
+        }
+    }
+    images
+}
+
 /// One JSONL line as a transcript message, or `None` when the line is not a
 /// message this contract exposes. Deliberately tolerant: pi owns the format, so
 /// only `role` + `content` of the `message` object are depended on.
@@ -3387,7 +3465,14 @@ fn transcript_message(value: &serde_json::Value) -> Option<TranscriptMessage> {
     if text.trim().is_empty() && role == ROLE_TOOL {
         text = tool_label(message, value).unwrap_or_default();
     }
-    if text.trim().is_empty() {
+    // User attachments are chat content, not tool noise: pi stores them in the
+    // same message as the text, and an image-only turn has no text at all.
+    let images = if role == ROLE_USER {
+        bounded_user_images(object.get("content"))
+    } else {
+        Vec::new()
+    };
+    if text.trim().is_empty() && images.is_empty() {
         return None;
     }
     let text = if role == ROLE_TOOL {
@@ -3404,6 +3489,7 @@ fn transcript_message(value: &serde_json::Value) -> Option<TranscriptMessage> {
         role: role.to_string(),
         text,
         at: transcript_at(message).or_else(|| transcript_at(value)),
+        images,
         usage,
     })
 }
@@ -3787,6 +3873,11 @@ const PREVIEW_MESSAGE_LIMIT: usize = 30;
 /// dropped on the way in), and `reasoning` is what the app streamed for that turn —
 /// exactly the part pi's JSONL file does not store, which is why this preview exists
 /// at all. camelCase like every other payload crossing the bridge.
+///
+/// `hasImages` is a marker, never a payload: an image-bearing turn's base64 stays
+/// in pi's JSONL file, and the webview hydrates it from there when the snapshot is
+/// reopened. The marker is absent for a text-only turn, so the old preview path
+/// keeps costing exactly what it did before.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewMessage {
@@ -3794,6 +3885,14 @@ pub struct PreviewMessage {
     pub text: String,
     pub reasoning: Option<String>,
     pub at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_images: bool,
+}
+
+/// `false` is the common case and is omitted from the row, so adding the marker
+/// costs nothing for a text-only conversation.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Freshness rule of the stored preview, and the reason the store hands
@@ -3833,6 +3932,9 @@ fn save_session_preview_for(store: &Store, session_id: i64, messages: &[PreviewM
                 text: message.text.clone(),
                 reasoning: message.reasoning.clone(),
                 at: message.at.clone(),
+                // Only a user turn can bear attachments, and only the marker
+                // crosses into the database: the bytes stay in pi's JSONL.
+                has_images: message.has_images && role == ROLE_USER,
             })
         })
         .collect();
@@ -3858,6 +3960,10 @@ fn load_session_preview_for(store: &Store, session_id: i64) -> Option<Vec<Previe
     if preview_is_stale(store, session_id, &stored.updated_at) {
         return None;
     }
+    // A row written before the marker has no `hasImages` key (`default` makes it
+    // false); a row written by the short-lived image-carrying build still parses
+    // because its unknown `images` field is ignored. Either way the payload is not
+    // read into the preview contract: the webview hydrates from pi's file.
     serde_json::from_str::<Vec<PreviewMessage>>(&stored.preview).ok()
 }
 
@@ -6900,6 +7006,113 @@ exit 1
         }
     }
 
+    // Issue #5: a user turn's images are part of the transcript, not just
+    // of the live bubble. pi stores them as its own ImageContent, and an
+    // image-only turn has no text at all; a malformed image is skipped, not
+    // rendered as a broken thumbnail.
+    #[test]
+    fn session_transcript_keeps_user_images_and_image_only_turns() {
+        let fixture = SessionFixture::new("transcript_images");
+        let raw = concat!(
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"mira esto"},{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"image","data":"BBBB","mimeType":"image/jpg"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"image","data":"CCCC","mimeType":"image/webp"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"image","data":"DDDD","mimeType":"text/plain"}]}}"#,
+            "\n",
+            "",
+        );
+        let row = fixture.add_session("images.jsonl", true, raw);
+
+        let messages =
+            session_transcript_for(&fixture.store, &row.id.to_string()).expect("transcript");
+        assert_eq!(messages.len(), 2, "the mime-less message is not a card");
+        assert_eq!(messages[0].text, "mira esto");
+        assert_eq!(
+            messages[0].images,
+            vec![
+                PromptImage {
+                    mime_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                },
+                PromptImage {
+                    mime_type: "image/jpeg".to_string(),
+                    data: "BBBB".to_string(),
+                },
+            ],
+            "jpg is normalized and the order is pi's"
+        );
+        assert_eq!(messages[1].text, "");
+        assert_eq!(messages[1].images.len(), 1);
+        assert_eq!(messages[1].images[0].mime_type, "image/webp");
+
+        let json = serde_json::to_value(&messages[1]).expect("serialize");
+        assert_eq!(json["images"][0]["mimeType"], "image/webp");
+    }
+
+    // Issue #5: the snapshot carries a marker for an image-bearing turn, never
+    // the image itself. A row written before the marker still parses, and the
+    // short-lived build that copied base64 into the row is ignored on read.
+    #[test]
+    fn session_preview_marks_image_turns_without_storing_the_payload() {
+        let fixture = SessionFixture::new("preview_images");
+        let row = fixture.add_session("preview-images.jsonl", true, "");
+        let mut with_image = preview("user", "mira\nImágenes: 1", None, None);
+        with_image.has_images = true;
+
+        assert!(save_session_preview_for(
+            &fixture.store,
+            row.id,
+            &[with_image.clone()]
+        ));
+        assert_eq!(
+            load_session_preview_for(&fixture.store, row.id),
+            Some(vec![with_image.clone()])
+        );
+        let stored = serde_json::to_value(&with_image).expect("serialize");
+        assert_eq!(stored["hasImages"], serde_json::json!(true));
+        assert!(
+            stored.get("images").is_none(),
+            "the preview never carries image bytes: {stored}"
+        );
+
+        // A marker on a non-user turn is not an attachment; only the user can
+        // carry one.
+        let mut assistant = preview("assistant", "listo", None, None);
+        assistant.has_images = true;
+        assert!(save_session_preview_for(
+            &fixture.store,
+            row.id,
+            &[assistant]
+        ));
+        let loaded = load_session_preview_for(&fixture.store, row.id).expect("preview");
+        assert!(!loaded[0].has_images, "only a user turn can bear images");
+
+        // A row from an older build has no marker; `default` must make it
+        // readable instead of throwing the preview away.
+        let old = r#"[{"role":"user","text":"sin imagen","reasoning":null,"at":null}]"#;
+        fixture
+            .store
+            .upsert_session_preview(row.id, old, &now_iso())
+            .expect("store old preview");
+        let loaded = load_session_preview_for(&fixture.store, row.id).expect("old preview parses");
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].has_images);
+
+        // And the image-carrying row a previous build stored is read as a plain
+        // text turn: the unknown `images` field is ignored, not re-serialized.
+        let legacy = r#"[{"role":"user","text":"mira","reasoning":null,"at":null,"images":[{"mimeType":"image/png","data":"AAAA"}]}]"#;
+        fixture
+            .store
+            .upsert_session_preview(row.id, legacy, &now_iso())
+            .expect("store legacy preview");
+        let loaded = load_session_preview_for(&fixture.store, row.id).expect("legacy parses");
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].has_images);
+        let json = serde_json::to_value(&loaded[0]).expect("serialize legacy");
+        assert!(json.get("images").is_none());
+    }
+
     // S3: a session pi has not written yet opens with an empty transcript, and
     // an unindexed id is still an error (never an empty silent success).
     #[test]
@@ -7071,12 +7284,17 @@ exit 1
             role: "user".to_string(),
             text: "hola".to_string(),
             at: None,
+            images: Vec::new(),
             usage: None,
         })
         .expect("serialize");
         assert_eq!(json["role"], serde_json::json!("user"));
         assert_eq!(json["text"], serde_json::json!("hola"));
         assert_eq!(json["at"], serde_json::Value::Null);
+        assert!(
+            json.get("images").is_none(),
+            "a text-only message adds no images key: {json}"
+        );
     }
 
     // ── session preview (instant first paint) ───────────────────────────────
@@ -7092,6 +7310,7 @@ exit 1
             text: text.to_string(),
             reasoning: reasoning.map(str::to_string),
             at: at.map(str::to_string),
+            has_images: false,
         }
     }
 
@@ -7218,10 +7437,19 @@ exit 1
         assert_eq!(json["text"], serde_json::json!("hola"));
         assert_eq!(json["reasoning"], serde_json::Value::Null);
         assert_eq!(json["at"], serde_json::Value::Null);
+        assert!(
+            json.get("images").is_none(),
+            "a snapshot without attachments adds no images key: {json}"
+        );
+        assert!(
+            json.get("hasImages").is_none(),
+            "a text-only turn omits the marker: {json}"
+        );
         // And the null fields parse back as absent options, so a payload with no
         // reasoning is not a decode error.
         let parsed: PreviewMessage = serde_json::from_value(json).expect("deserialize");
         assert_eq!(parsed.reasoning, None);
+        assert!(!parsed.has_images);
     }
 
     // ── MCP configuration (F0 of `tool-drawer-and-mcp.md`) ─────────────────

@@ -176,6 +176,7 @@ const notice = computed<string | null>(() => {
       v-else-if="prompt !== null"
       role="user"
       :text="prompt.text"
+      :images="prompt.images"
       :at="at"
     />
 

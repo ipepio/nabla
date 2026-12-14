@@ -15,18 +15,22 @@
 // Markdown. The artifact CARDS still render on both sides — they read the text
 // without rewriting it, and a human who pastes a workspace path gets the same
 // useful card the agent does.
-import { computed, ref } from "vue";
+import { computed, ref, shallowRef, watch } from "vue";
 import { CheckIcon, CopyIcon, Loader2Icon, SquareIcon, Volume2Icon } from "@lucide/vue";
 import ArtifactPreviews from "@/components/chat/ArtifactPreviews.vue";
 import AssistantText from "@/components/chat/AssistantText.vue";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
+import type { TranscriptImage } from "@/lib/transcript-images";
 import type { ResponseMetrics } from "@/lib/session-store";
 import { speakText, speakingError, speakingKey, speakingLoading } from "@/lib/voice-player";
+import { imageDataUrl } from "@/components/chat/composer-images";
 
 const props = defineProps<{
   role: "user" | "assistant";
   text: string;
+  /** Human attachments, either live wire images or compacted binary copies. */
+  images?: TranscriptImage[];
   /** `HH:MM`, user turns only. */
   at?: string;
   /** True while this assistant bubble is actively streaming. */
@@ -36,6 +40,20 @@ const props = defineProps<{
   /** User preference toggle (`settings.general.showResponseMetrics`). */
   showMetrics?: boolean;
 }>();
+
+// URLs exist only while this bubble is mounted. A switch, history window reset
+// or replacement releases the URLs without discarding the underlying images.
+const imageSources = shallowRef<string[]>([]);
+watch(() => props.images, (images, _, cleanup) => {
+  const urls: string[] = [];
+  cleanup(() => urls.forEach((url) => URL.revokeObjectURL(url)));
+  imageSources.value = (images ?? []).map((image) => {
+    if (!(image instanceof Blob)) return imageDataUrl(image);
+    const url = URL.createObjectURL(image);
+    urls.push(url);
+    return url;
+  });
+}, { immediate: true });
 
 function formatMetricDuration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)}ms`;
@@ -140,6 +158,21 @@ async function copyText() {
     <div
       class="max-w-[80%] rounded-2xl rounded-br-sm border border-border bg-secondary px-4 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-secondary-foreground"
     >
+      <div
+        v-if="imageSources.length"
+        class="mb-2 flex flex-wrap gap-1.5"
+        :aria-label="t('chat.message.attachedImages')"
+      >
+        <img
+          v-for="(source, index) in imageSources"
+          :key="index"
+          :src="source"
+          loading="lazy"
+          decoding="async"
+          :alt="t('chat.message.imageAlt', { index: index + 1 })"
+          class="max-h-48 max-w-48 rounded-md border border-border object-contain"
+        />
+      </div>
       {{ text }}
     </div>
     <ArtifactPreviews :text="text" :streaming="streaming" />

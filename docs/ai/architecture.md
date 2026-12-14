@@ -67,12 +67,21 @@ in the local `.docs/04-arquitectura-base.md`; treat it as provisional until vers
   not an existing directory → store insert (unique path) → view refreshes the list.
 - **Settings round trip:** `getSettings()` / `saveSettings()` → `settings.rs` load/save whole with an
   atomic write; unknown fields are tolerated so newer files still parse.
+- **ACP transcript writes:** each live ACP session has one serialized `TranscriptWriter`. The first
+  append scans the existing JSONL for its v3 header and last entry id without materializing message
+  bodies. Further appends reuse that state while the file's metadata matches. A write failure or
+  external change invalidates the cache; closing the session drops it. The JSONL stays authoritative.
 - **Prompt with images:** the composer collects candidates (the `+` menu's image entry, a screenshot
   paste, or a native desktop drop) into `src/lib/composer-attachments.ts`, keyed by draft. Sending
   hands them to `sendPrompt(...)` → `commands::send_prompt`, which validates count, format and size,
   asks whether the active model declares image input (`get_state` of the live child, else pi's
   catalogue) and refuses with an explanation instead of switching models. The prompt line carries
-  pi's own `ImageContent`; the transcript and the stored preview keep only the image count.
+  pi's own `ImageContent`. The user turn keeps those blocks: pi's JSONL transcript already stores
+  them for a core turn, and the ACP adapter writes the same shape. The stored preview never carries
+  the base64 — it keeps only a `hasImages` marker per image-bearing turn; reopening such a snapshot
+  reads the payload back from pi's JSONL (keeping the snapshot's text and reasoning when every turn
+  matches), while a text-only preview still paints without touching the file. The text label is
+  still there for any transcript that has no payload.
 - **Images returned by tools:** Nabla's Pi RPC sessions load `resources/nabla-tool-image-context.ts`.
   Before a model call it keeps tool-result images within an 8 MiB base64 budget, preferring recent
   images. Omitted blocks get a text placeholder; user attachments, tool text and the on-disk Pi

@@ -11,11 +11,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// One normalized conversation turn read from a Nabla session JSONL file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -77,117 +78,431 @@ fn random_uuid_v4() -> String {
     )
 }
 
-/// Scans an existing JSONL file to find whether it has a v3 `session` header
-/// and what the latest entry `id` is (for chaining `parentId`).
-fn scan_header_and_leaf(path: &Path) -> (bool, Option<String>) {
-    let Ok(file) = fs::File::open(path) else {
-        return (false, None);
-    };
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ScannedTranscript {
+    has_header: bool,
+    leaf_id: Option<String>,
+    ends_with_newline: bool,
+}
+
+/// Only the fields the writer needs. Unknown fields (including large image
+/// payloads) are skipped without materializing them as a full `Value`.
+#[derive(serde::Deserialize)]
+struct LineProbe {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Scans an existing JSONL file to find whether it has a v3 `session` header,
+/// what the latest valid entry `id` is (for chaining `parentId`), and whether
+/// the file ends on a line boundary. An incomplete final line is skipped and
+/// never allowed to glue the next append onto it.
+fn scan_header_and_leaf(file: &fs::File) -> std::io::Result<ScannedTranscript> {
+    let mut reader = BufReader::new(file);
     let mut has_header = false;
     let mut leaf_id: Option<String> = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let trimmed = line.trim();
+    let mut ends_with_newline = true;
+    let mut saw_line = false;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        saw_line = true;
+        ends_with_newline = buf.ends_with(b"\n");
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(probe) = serde_json::from_str::<LineProbe>(trimmed) else {
             continue;
         };
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "session" {
+        if probe.kind.as_deref() == Some("session") {
             has_header = true;
-        } else if let Some(id) = val.get("id").and_then(Value::as_str)
-            && !id.is_empty()
-        {
-            leaf_id = Some(id.to_string());
+        } else if let Some(id) = probe.id.filter(|id| !id.is_empty()) {
+            leaf_id = Some(id);
         }
     }
-    (has_header, leaf_id)
+    if !saw_line {
+        ends_with_newline = true;
+    }
+    Ok(ScannedTranscript {
+        has_header,
+        leaf_id,
+        ends_with_newline,
+    })
 }
 
-/// Appends one user or assistant message in Pi's native v3 JSONL tree format
-/// so that Nabla's core engine (`pi --session <path>`) can reload it verbatim.
-pub fn append_pi_session_message(
-    path: &Path,
-    cwd: &Path,
-    role: &str,
-    text: &str,
-    provider: &str,
-    model: &str,
-) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create session dir: {e}"))?;
-    }
+#[derive(serde::Serialize)]
+struct PiHeader<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    version: u32,
+    id: String,
+    timestamp: &'a str,
+    cwd: &'a str,
+}
 
-    let (has_header, leaf_id) = scan_header_and_leaf(path);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("failed to open session file {}: {e}", path.display()))?;
+#[derive(serde::Serialize)]
+struct PiEntry<'a, M: serde::Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    #[serde(rename = "parentId")]
+    parent_id: Option<&'a str>,
+    timestamp: &'a str,
+    message: M,
+}
 
-    let iso = now_iso_utc();
-    if !has_header {
-        let header = json!({
-            "type": "session",
-            "version": 3,
-            "id": random_uuid_v4(),
-            "timestamp": iso,
-            "cwd": cwd.to_string_lossy(),
-        });
-        let line = serde_json::to_string(&header).map_err(|e| e.to_string())?;
-        writeln!(file, "{line}").map_err(|e| e.to_string())?;
-    }
+#[derive(serde::Serialize)]
+struct TextContent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
 
-    let entry_id = random_hex(4);
-    let epoch_ms = now_epoch_millis();
-    let message = if role == "assistant" {
-        json!({
-            "role": "assistant",
-            "content": [{ "type": "text", "text": text }],
-            "api": "acp",
-            "provider": provider,
-            "model": model,
-            "usage": {
-                "input": 0,
-                "output": 0,
-                "cacheRead": 0,
-                "cacheWrite": 0,
-                "totalTokens": 0,
-                "cost": {
-                    "input": 0,
-                    "output": 0,
-                    "cacheRead": 0,
-                    "cacheWrite": 0,
-                    "total": 0
-                }
+#[derive(serde::Serialize)]
+#[serde(tag = "type")]
+enum UserContent<'a> {
+    #[serde(rename = "text")]
+    Text { text: &'a str },
+    #[serde(rename = "image")]
+    Image {
+        data: &'a str,
+        #[serde(rename = "mimeType")]
+        mime_type: &'a str,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct PiCost {
+    input: u64,
+    output: u64,
+    #[serde(rename = "cacheRead")]
+    cache_read: u64,
+    #[serde(rename = "cacheWrite")]
+    cache_write: u64,
+    total: u64,
+}
+
+#[derive(serde::Serialize)]
+struct PiUsage {
+    input: u64,
+    output: u64,
+    #[serde(rename = "cacheRead")]
+    cache_read: u64,
+    #[serde(rename = "cacheWrite")]
+    cache_write: u64,
+    #[serde(rename = "totalTokens")]
+    total_tokens: u64,
+    cost: PiCost,
+}
+
+impl PiUsage {
+    fn empty() -> Self {
+        Self {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            total_tokens: 0,
+            cost: PiCost {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                total: 0,
             },
-            "stopReason": "stop",
-            "timestamp": epoch_ms,
-        })
-    } else {
-        json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": text }],
-            "timestamp": epoch_ms,
-        })
-    };
+        }
+    }
+}
 
-    let entry = json!({
-        "type": "message",
-        "id": entry_id,
-        "parentId": leaf_id,
-        "timestamp": iso,
-        "message": message,
-    });
-    let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-    writeln!(file, "{line}").map_err(|e| e.to_string())?;
-    Ok(())
+#[derive(serde::Serialize)]
+struct AssistantMessage<'a> {
+    role: &'static str,
+    content: [TextContent<'a>; 1],
+    api: &'static str,
+    provider: &'a str,
+    model: &'a str,
+    usage: PiUsage,
+    #[serde(rename = "stopReason")]
+    stop_reason: &'a str,
+    timestamp: u64,
+}
+
+#[derive(serde::Serialize)]
+struct UserMessage<'a> {
+    role: &'static str,
+    content: Vec<UserContent<'a>>,
+    timestamp: u64,
+}
+
+struct CachedTranscript {
+    path: PathBuf,
+    identity: FileIdentity,
+    scanned: ScannedTranscript,
+}
+
+struct WriterState {
+    cached: Option<CachedTranscript>,
+    #[cfg(test)]
+    scans: u64,
+}
+
+impl WriterState {
+    fn new() -> Self {
+        Self {
+            cached: None,
+            #[cfg(test)]
+            scans: 0,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.cached = None;
+    }
+}
+
+/// Serialized writer for one ACP session's JSONL transcript. It caches the
+/// header/leaf scan against the opened file's metadata identity, so own appends
+/// do not reread earlier lines, and drops the cache whenever the file was
+/// truncated, replaced, externally modified, or a write failed.
+pub struct TranscriptWriter {
+    state: Mutex<WriterState>,
+}
+
+impl TranscriptWriter {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(WriterState::new()),
+        }
+    }
+
+    pub fn append_assistant(
+        &self,
+        path: &Path,
+        cwd: &Path,
+        text: &str,
+        provider: &str,
+        model: &str,
+        stop_reason: &str,
+    ) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.append(path, cwd, AssistantMessage {
+            role: "assistant",
+            content: [TextContent { kind: "text", text }],
+            api: "acp",
+            provider,
+            model,
+            usage: PiUsage::empty(),
+            stop_reason,
+            timestamp: now_epoch_millis(),
+        })
+    }
+
+    /// Serialize image blocks by reference; do not clone base64 into a JSON tree.
+    pub fn append_user(
+        &self,
+        path: &Path,
+        cwd: &Path,
+        text: &str,
+        images: &[(String, String)],
+    ) -> Result<(), String> {
+        if text.trim().is_empty() && images.is_empty() {
+            return Ok(());
+        }
+        let mut content = Vec::with_capacity(images.len() + 1);
+        if !text.is_empty() {
+            content.push(UserContent::Text { text });
+        }
+        for (data, mime_type) in images {
+            content.push(UserContent::Image { data, mime_type });
+        }
+        self.append(path, cwd, UserMessage { role: "user", content, timestamp: now_epoch_millis() })
+    }
+
+    fn append(&self, path: &Path, cwd: &Path, message: impl serde::Serialize) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            if let Ok(mut state) = self.state.lock() {
+                state.invalidate();
+            }
+            return Err(format!("failed to create session dir: {e}"));
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "ACP transcript lock poisoned".to_string())?;
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                state.invalidate();
+                return Err(format!(
+                    "failed to open session file {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let identity = match file.metadata() {
+            Ok(metadata) => FileIdentity::from_metadata(&metadata),
+            Err(e) => {
+                state.invalidate();
+                return Err(format!(
+                    "failed to read session file metadata {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let scanned = match state.cached.as_ref() {
+            Some(cached) if cached.path == path && cached.identity == identity => {
+                cached.scanned.clone()
+            }
+            _ => {
+                #[cfg(test)]
+                {
+                    state.scans += 1;
+                }
+                match scan_header_and_leaf(&file) {
+                    Ok(scanned) => scanned,
+                    Err(e) => {
+                        state.invalidate();
+                        return Err(format!(
+                            "failed to scan session file {}: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        };
+
+        let iso = now_iso_utc();
+        let entry_id = random_hex(4);
+        let cwd_lossy = cwd.to_string_lossy();
+        let write_result = (|| -> Result<(), String> {
+            let mut writer = BufWriter::new(&mut file);
+            if !scanned.ends_with_newline {
+                writer.write_all(b"\n").map_err(|e| e.to_string())?;
+            }
+            if !scanned.has_header {
+                let header = PiHeader {
+                    kind: "session",
+                    version: 3,
+                    id: random_uuid_v4(),
+                    timestamp: &iso,
+                    cwd: cwd_lossy.as_ref(),
+                };
+                serde_json::to_writer(&mut writer, &header).map_err(|e| e.to_string())?;
+                writer.write_all(b"\n").map_err(|e| e.to_string())?;
+            }
+
+            let entry = PiEntry {
+                kind: "message",
+                id: &entry_id,
+                parent_id: scanned.leaf_id.as_deref(),
+                timestamp: &iso,
+                message,
+            };
+            serde_json::to_writer(&mut writer, &entry).map_err(|e| e.to_string())?;
+            writer.write_all(b"\n").map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            state.invalidate();
+            return Err(err);
+        }
+
+        // A different writer can append between our flush and metadata lookup.
+        // Its bytes extend the file, but do not move our descriptor's position.
+        // Never cache our entry as the leaf of somebody else's longer snapshot.
+        let written_end = file.stream_position().ok();
+        let identity_after = file
+            .metadata()
+            .ok()
+            .filter(|metadata| Some(metadata.len()) == written_end)
+            .map(|metadata| FileIdentity::from_metadata(&metadata));
+        match identity_after {
+            Some(identity) => {
+                state.cached = Some(CachedTranscript {
+                    path: path.to_path_buf(),
+                    identity,
+                    scanned: ScannedTranscript {
+                        has_header: true,
+                        leaf_id: Some(entry_id),
+                        ends_with_newline: true,
+                    },
+                });
+            }
+            None => state.invalidate(),
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn scan_count(&self) -> u64 {
+        self.state.lock().map(|state| state.scans).unwrap_or(0)
+    }
 }
 
 fn extract_text(content: &Value) -> String {
@@ -457,24 +772,16 @@ pub fn format_handoff_context(turns: &[SessionTurn], max_turns: usize, max_chars
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn writes_and_chains_pi_v3_session_entries() {
         let dir = std::env::temp_dir().join(format!("nabla-acp-transcript-{}", random_hex(4)));
         let path = dir.join("session.jsonl");
-        let cwd = Path::new("/tmp/ws");
+        let writer = TranscriptWriter::new();
 
-        append_pi_session_message(&path, cwd, "user", "Hola mundo", "acp:antigravity", "gemini-4")
-            .unwrap();
-        append_pi_session_message(
-            &path,
-            cwd,
-            "assistant",
-            "Hola, ¿en qué te ayudo?",
-            "acp:antigravity",
-            "gemini-4",
-        )
-        .unwrap();
+        append(&writer, &path, "user", "Hola mundo").unwrap();
+        append(&writer, &path, "assistant", "Hola, ¿en qué te ayudo?").unwrap();
 
         let raw = fs::read_to_string(&path).unwrap();
         let lines: Vec<Value> = raw
@@ -500,6 +807,48 @@ mod tests {
         let handoff = format_handoff_context(&turns, 10, 4000).unwrap();
         assert!(handoff.contains("Hola mundo"));
         assert!(handoff.contains("Hola, ¿en qué te ayudo?"));
+        writer.append_assistant(&path, Path::new(CWD), "partial", PROVIDER, MODEL, "aborted").unwrap();
+        assert_eq!(parsed_lines(&path)[3]["message"]["stopReason"], "aborted");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_acp_user_images_in_the_same_shape_as_a_core_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "nabla-acp-transcript-images-{}",
+            random_hex(4)
+        ));
+        let path = dir.join("session.jsonl");
+        let images = vec![("AAAA".to_string(), "image/png".to_string())];
+        let writer = TranscriptWriter::new();
+
+        writer
+            .append_user(&path, Path::new(CWD), "mira esto", &images)
+            .unwrap();
+        // An image-only prompt is still a user turn: text may be empty.
+        writer
+            .append_user(&path, Path::new(CWD), "", &images)
+            .unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "header plus the two user turns");
+        assert_eq!(
+            lines[1]["message"]["content"],
+            json!([
+                { "type": "text", "text": "mira esto" },
+                { "type": "image", "data": "AAAA", "mimeType": "image/png" },
+            ])
+        );
+        assert_eq!(
+            lines[2]["message"]["content"],
+            json!([{ "type": "image", "data": "AAAA", "mimeType": "image/png" }]),
+            "an image-only turn does not gain an empty text block"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -576,6 +925,266 @@ mod tests {
             ],
         );
         assert_eq!(latest_model_signal(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const CWD: &str = "/tmp/ws";
+    const PROVIDER: &str = "acp:antigravity";
+    const MODEL: &str = "gemini-4";
+
+    fn append(writer: &TranscriptWriter, path: &Path, role: &str, text: &str) -> Result<(), String> {
+        if role == "assistant" {
+            writer.append_assistant(path, Path::new(CWD), text, PROVIDER, MODEL, "stop")
+        } else {
+            writer.append_user(path, Path::new(CWD), text, &[])
+        }
+    }
+
+    fn parsed_lines(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .collect()
+    }
+
+    #[test]
+    fn writer_reuses_cached_header_and_leaf_and_keeps_images() {
+        let dir = std::env::temp_dir().join(format!("nabla-writer-cache-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"existing"}),
+                json!({"type":"message","id":"seed","parentId":null,"timestamp":"t0","message":{"role":"user","content":[{"type":"text","text":"old"}]}}),
+            ],
+        );
+        let writer = TranscriptWriter::new();
+        let image_data = "A".repeat(256 * 1024);
+        let images = vec![(image_data.clone(), "image/png".to_string())];
+
+        writer
+            .append_user(&path, Path::new(CWD), "con imagen", &images)
+            .unwrap();
+        assert_eq!(writer.scan_count(), 1, "the first append scans once");
+        append(&writer, &path, "assistant", "respuesta").unwrap();
+        writer
+            .append_user(&path, Path::new(CWD), "", &images)
+            .unwrap();
+        assert_eq!(writer.scan_count(), 1, "own appends reuse cached state");
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with('\n'));
+        let lines = parsed_lines(&path);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines.iter().filter(|line| line["type"] == "session").count(),
+            1,
+            "an existing header is never duplicated"
+        );
+        assert_eq!(lines[0]["id"], "existing");
+        assert_eq!(lines[2]["parentId"], "seed");
+        assert_eq!(lines[3]["parentId"], lines[2]["id"]);
+        assert_eq!(lines[4]["parentId"], lines[3]["id"]);
+        assert_eq!(
+            lines[2]["message"]["content"],
+            json!([
+                {"type":"text","text":"con imagen"},
+                {"type":"image","data":image_data,"mimeType":"image/png"},
+            ])
+        );
+        assert_eq!(
+            lines[4]["message"]["content"],
+            json!([{"type":"image","data":image_data,"mimeType":"image/png"}]),
+            "an image-only turn does not gain an empty text block"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_invalidates_cache_on_external_changes() {
+        let dir = std::env::temp_dir().join(format!("nabla-writer-external-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"a"}}),
+            ],
+        );
+        let writer = TranscriptWriter::new();
+
+        append(&writer, &path, "user", "b").unwrap();
+        assert_eq!(writer.scan_count(), 1);
+        let b_id = parsed_lines(&path).last().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"message","id":"external","parentId":b_id,"message":{"role":"user","content":"ext"}})
+        )
+        .unwrap();
+        drop(file);
+        append(&writer, &path, "user", "c").unwrap();
+        assert_eq!(writer.scan_count(), 2, "an external append rescan");
+        assert_eq!(parsed_lines(&path).last().unwrap()["parentId"], "external");
+
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"a"}})
+            ),
+        )
+        .unwrap();
+        append(&writer, &path, "user", "d").unwrap();
+        assert_eq!(writer.scan_count(), 3, "truncation rescans");
+        assert_eq!(parsed_lines(&path).last().unwrap()["parentId"], "a");
+
+        let replacement = dir.join("replacement.jsonl");
+        fs::write(
+            &replacement,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"session","version":3,"id":"s2"}),
+                json!({"type":"message","id":"replaced","parentId":null,"message":{"role":"user","content":"r"}})
+            ),
+        )
+        .unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        append(&writer, &path, "user", "e").unwrap();
+        assert_eq!(writer.scan_count(), 4, "replacement rescans");
+        let lines = parsed_lines(&path);
+        assert_eq!(lines.iter().filter(|line| line["type"] == "session").count(), 1);
+        assert_eq!(lines.last().unwrap()["parentId"], "replaced");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_keeps_working_after_an_incomplete_final_line() {
+        let dir = std::env::temp_dir().join(format!("nabla-writer-partial-{}", random_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let body = format!(
+            "{}\n{}\n{{\"type\":\"message\",\"id\":\"partial\"",
+            json!({"type":"session","version":3,"id":"s"}),
+            json!({"type":"message","id":"valid","parentId":null,"message":{"role":"user","content":"ok"}})
+        );
+        fs::write(&path, body).unwrap();
+        let writer = TranscriptWriter::new();
+
+        append(&writer, &path, "user", "after partial").unwrap();
+        assert_eq!(writer.scan_count(), 1);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains("partial\"\n{"),
+            "the new entry starts on a fresh line instead of joining the partial one"
+        );
+        let lines = parsed_lines(&path);
+        let user_entry = lines.last().unwrap();
+        assert_eq!(user_entry["message"]["role"], "user");
+        assert_eq!(user_entry["parentId"], "valid");
+        let user_id = user_entry["id"].as_str().unwrap().to_string();
+
+        append(&writer, &path, "assistant", "reply").unwrap();
+        assert_eq!(writer.scan_count(), 1);
+        let lines = parsed_lines(&path);
+        assert_eq!(lines.last().unwrap()["parentId"], user_id.as_str());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_invalidates_cache_after_a_write_failure() {
+        let dir = std::env::temp_dir().join(format!("nabla-writer-failure-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"a"}}),
+            ],
+        );
+        let writer = TranscriptWriter::new();
+        append(&writer, &path, "user", "b").unwrap();
+        assert_eq!(writer.scan_count(), 1);
+        let b_id = parsed_lines(&path).last().unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let backup = dir.join("backup.jsonl");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(
+            append(&writer, &path, "user", "fail").is_err(),
+            "a directory at the transcript path must reject the append"
+        );
+        assert!(
+            writer.state.lock().unwrap().cached.is_none(),
+            "a write failure drops the cached state"
+        );
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        let scans_before = writer.scan_count();
+        append(&writer, &path, "user", "c").unwrap();
+        assert_eq!(
+            writer.scan_count(),
+            scans_before + 1,
+            "the append after a failure rescans instead of trusting the dropped cache"
+        );
+        assert_eq!(
+            parsed_lines(&path).last().unwrap()["parentId"],
+            b_id.as_str()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_serializes_concurrent_appends_into_one_parent_chain() {
+        let dir = std::env::temp_dir().join(format!("nabla-writer-threads-{}", random_hex(4)));
+        let path = write_jsonl(
+            &dir,
+            &[
+                json!({"type":"session","version":3,"id":"s"}),
+                json!({"type":"message","id":"seed","parentId":null,"message":{"role":"user","content":"seed"}}),
+            ],
+        );
+        let writer = std::sync::Arc::new(TranscriptWriter::new());
+        let mut handles = Vec::new();
+        for thread in 0..4 {
+            let writer = writer.clone();
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for turn in 0..5 {
+                    append(&writer, &path, "user", &format!("t{thread}-{turn}")).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(
+            writer.scan_count(),
+            1,
+            "concurrent own appends still scan the existing file only once"
+        );
+        let lines = parsed_lines(&path);
+        assert_eq!(lines.len(), 2 + 4 * 5);
+        let mut previous = "seed".to_string();
+        for line in &lines[2..] {
+            assert_eq!(line["type"], "message");
+            assert_eq!(line["parentId"], previous);
+            previous = line["id"].as_str().unwrap().to_string();
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

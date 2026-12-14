@@ -94,6 +94,7 @@ import {
 import ComposerEffort from "@/components/chat/ComposerEffort.vue";
 import ComposerSuggestions from "@/components/chat/ComposerSuggestions.vue";
 import {
+  imageDataUrl,
   isInsideDropTarget,
   shouldAttachFromClipboard,
   type ComposerImage,
@@ -1048,7 +1049,7 @@ watch(() => props.workspaceId, prewarmCommands);
           class="relative size-14 overflow-hidden rounded-md border border-border"
         >
           <img
-            :src="`data:${image.mimeType};base64,${image.data}`"
+            :src="imageDataUrl(image)"
             :alt="image.name"
             class="size-full object-cover"
           />

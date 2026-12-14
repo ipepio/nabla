@@ -23,6 +23,7 @@ import {
   addComposerImage,
   appendImageLabel,
   base64ByteLength,
+  imageDataUrl,
   isBase64Data,
   isInsideDropTarget,
   imagesToPromptImages,
@@ -187,6 +188,17 @@ test("removing one image leaves the others exactly as they were", () => {
   assert.deepEqual(
     removeComposerImage(list, "missing").map((entry) => entry.id),
     ["a", "b", "c"],
+  );
+});
+
+test("a transcript image preview is the same base64 the model received", () => {
+  assert.equal(
+    imageDataUrl({ mimeType: "image/png", data: "AAAA" }),
+    "data:image/png;base64,AAAA",
+  );
+  assert.equal(
+    imageDataUrl({ mimeType: "image/jpeg", data: "BBBB" }),
+    "data:image/jpeg;base64,BBBB",
   );
 });
 

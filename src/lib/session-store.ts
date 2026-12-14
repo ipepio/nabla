@@ -13,7 +13,8 @@
 //
 // S5 falls out of the same shape: `open_session` is idempotent, so a session
 // that already runs is reused, never duplicated.
-import { computed, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
+import { createImageCompactor, type TranscriptImage } from "./transcript-images";
 import {
   commandErrorMessage,
   debugLog,
@@ -50,6 +51,11 @@ import {
   savePreviewOnce,
   sessionRefresh,
 } from "./session-refresh";
+import {
+  hydratePreviewWithTranscript,
+  previewNeedsHydration,
+  type HydratedPreviewMessage,
+} from "./preview-hydration";
 import { isIntermediateTurnEnd, nextBusyForEvent } from "./turn-lifecycle";
 
 /** One tool call of a session, kept as the compact chip the panel renders. */
@@ -143,6 +149,14 @@ export interface ChatMessage {
   text: string;
   at: string | null;
   /**
+   * The images that travelled with this human turn, as the live send had them or
+   * as pi's JSONL file read them back. UI-only state like `reasoning`: the
+   * contracts seam keeps the payload in `TranscriptMessage.images`, while the
+   * stored preview only marks the turn (`PreviewMessage.hasImages`), and the
+   * bubble paints either the wire image or its compact, lossless binary copy.
+   */
+  images?: TranscriptImage[];
+  /**
    * The human turn this entry answered: the id of the human message that opened
    * the exchange (S5 of `chat-turn-groups.md`).
    *
@@ -227,8 +241,9 @@ export interface QueuedPrompt {
   text: string;
   /**
    * S1-S2 of `odd/tasks/composer-image-input.md`: the images that travel with this
-   * prompt, already pi's `ImageContent`. Held in memory with the queue — a queued
-   * screenshot is not persisted anywhere, exactly like an attached one.
+   * prompt, already pi's `ImageContent`. Held in memory while it waits; when it is
+   * sent they also enter the turn and pi's JSONL, and the stored preview keeps only
+   * a `hasImages` marker for the turn, exactly like an attachment sent directly.
    */
   images: PromptImage[];
   /**
@@ -446,6 +461,18 @@ export function toggleReasoning(messageId: string): void {
 
 /** Sessions whose transcript is being read from pi's file (S3, first open). */
 const transcriptLoading = reactive(new Set<string>());
+
+const compactInactiveImages = createImageCompactor(
+  (id) => id === activeSessionId.value || transcriptLoading.has(id) ? undefined : sessions.get(id),
+  (step) => {
+    if (typeof requestIdleCallback === "function") requestIdleCallback(step);
+    else setTimeout(step, 50);
+  },
+);
+
+watch(activeSessionId, (_, previous) => {
+  if (previous !== null) compactInactiveImages(previous);
+});
 
 /**
  * Sessions whose transcript has already been read. Kept beside the buffers (not
@@ -868,6 +895,7 @@ function pushUserTurn(
   sessionId: string,
   buffer: SessionBuffer,
   text: string,
+  images: PromptImage[] = [],
 ): string {
   const id = nextMessageId(sessionId);
   // S5 of `chat-turn-groups.md`: the human message id *is* the turn id. Minting
@@ -875,12 +903,16 @@ function pushUserTurn(
   // unambiguous — there is one id per human turn and everything the agent does
   // for it (steps, chips) inherits that same id.
   buffer.turnId = id;
-  buffer.transcript.push({
+  const entry: ChatMessage = {
     id,
     role: "user",
     text,
     at: new Date().toISOString(),
-  });
+  };
+  // A copy, like the queue: this entry must not share its list with a draft
+  // that can still change. The payload itself is immutable base64.
+  if (images.length > 0) entry.images = [...images];
+  buffer.transcript.push(entry);
   return id;
 }
 
@@ -893,8 +925,9 @@ function dropTranscriptMessage(buffer: SessionBuffer, id: string): void {
 /**
  * What a transcript entry (or a queued row) says for a prompt that carries
  * images: the typed text, with the image count under it, or the count alone for
- * an image-only turn. The payload never enters the transcript: what is kept is
- * the label, and the images themselves live only in memory.
+ * an image-only turn. The label is still what a transcript line says when the
+ * payload itself is not available; when it is, the entry's `images` renders the
+ * same attachment as thumbnails.
  */
 function promptDisplayText(text: string, imageCount: number): string {
   if (imageCount === 0) return text;
@@ -924,12 +957,14 @@ function settleQueuedMessage(
   // The queued prompt opens its own turn, exactly as a direct send does: its id
   // (minted at enqueue time) becomes the turn id the answer is attributed to.
   buffer.turnId = entry.id;
-  buffer.transcript.push({
+  const message: ChatMessage = {
     id: entry.id,
     role: "user",
     text: entry.display ?? promptDisplayText(entry.text, entry.images.length),
     at: new Date().toISOString(),
-  });
+  };
+  if (entry.images.length > 0) message.images = [...entry.images];
+  buffer.transcript.push(message);
 }
 
 // ── per-session prompt queue (S3) ────────────────────────────────────────────
@@ -1433,6 +1468,7 @@ function finishTurn(sessionId: string, buffer: SessionBuffer): void {
   // the answer lands above the next question. This is one of the two drains; the
   // other is the process becoming live (see `drainQueue`).
   drainQueue(sessionId, buffer);
+  compactInactiveImages(sessionId);
 }
 
 /** Applies one forwarded pi event to the buffer of the session it belongs to. */
@@ -1666,6 +1702,9 @@ function seedTranscript(
       text: message.text,
       at: message.at,
     };
+    if (message.images !== undefined && message.images.length > 0) {
+      entry.images = message.images;
+    }
     if (message.role === "assistant" && message.usage) {
       const u = message.usage;
       const metrics: ResponseMetrics = {
@@ -1706,37 +1745,33 @@ function seedTranscript(
  */
 const PREVIEW_MESSAGE_LIMIT = 30;
 
-/**
- * Paints the session's stored preview into its buffer, if Rust has one worth
- * painting.
- *
- * The precedence rule starts here and is decided by Rust: a preview comes back
- * only when pi's JSONL file has not outgrown the snapshot (`load_session_preview`),
- * so a painted preview is *at least as fresh as the file* and, unlike the file, it
- * carries each turn's reasoning. `seedTranscript` then leaves it alone. When the
- * preview is absent, unusable or stale, nothing is painted and the file fills the
- * buffer exactly as it did before previews existed.
- */
-async function paintPreview(
+/** What `paintPreview` did with the snapshot and what the caller still owes it. */
+interface PreviewPaint {
+  /** The buffer already holds the conversation; do not read the file. */
+  painted: boolean;
+  /**
+   * The file read `paintPreview` already did when an image-bearing snapshot
+   * could not be hydrated. `seedTranscript` must use it instead of a second read.
+   */
+  history: TranscriptMessage[] | null;
+}
+
+/** Paints preview turns in front of anything that arrived live while reading. */
+function paintPreviewTurns(
   sessionId: string,
   buffer: SessionBuffer,
-): Promise<void> {
-  let preview: PreviewMessage[] | null;
-  try {
-    preview = await loadSessionPreview(Number(sessionId));
-  } catch {
-    // A preview is an optimization, never the transcript: a failed read leaves
-    // the file read to paint the conversation.
-    return;
-  }
-  if (preview === null || preview.length === 0) return;
-  const seeded: ChatMessage[] = preview.map((message) => {
+  turns: readonly HydratedPreviewMessage[],
+): void {
+  const seeded: ChatMessage[] = turns.map((message) => {
     const entry: ChatMessage = {
       id: nextMessageId(sessionId),
       role: message.role,
       text: message.text,
       at: message.at,
     };
+    if (message.images !== undefined && message.images.length > 0) {
+      entry.images = message.images;
+    }
     // `reasoning` is only present when it is real: an empty string would render
     // an empty block the human could open.
     if (message.reasoning !== null && message.reasoning !== "") {
@@ -1748,6 +1783,78 @@ async function paintPreview(
   // arrived live and is newer than any snapshot.
   buffer.transcript = [...seeded, ...buffer.transcript];
   previewPainted.add(sessionId);
+}
+
+/** A snapshot turn without its images: the text/reasoning fast path. */
+function withoutImages(
+  preview: readonly PreviewMessage[],
+): HydratedPreviewMessage[] {
+  return preview.map((message) => ({
+    role: message.role,
+    text: message.text,
+    reasoning: message.reasoning,
+    at: message.at,
+  }));
+}
+
+/**
+ * Paints the session's stored preview into its buffer, if Rust has one worth
+ * painting.
+ *
+ * The precedence rule starts here and is decided by Rust: a preview comes back
+ * only when pi's JSONL file has not outgrown the snapshot (`load_session_preview`),
+ * so a painted preview is *at least as fresh as the file* and, unlike the file, it
+ * carries each turn's reasoning. `seedTranscript` then leaves it alone. When the
+ * preview is absent, unusable or stale, nothing is painted and the file fills the
+ * buffer exactly as it did before previews existed.
+ *
+ * A text-only snapshot still paints without touching the disk. Only a snapshot
+ * marked `hasImages` reads pi's file first: the marker says the conversation has
+ * attachments whose base64 deliberately never entered SQLite, so the file is the
+ * only place to recover them. If every snapshot turn matches a file turn the
+ * snapshot keeps its text and reasoning and gains the images; otherwise the file
+ * paints alone, because a guessed association would put a thumbnail under the
+ * wrong turn.
+ */
+async function paintPreview(
+  sessionId: string,
+  buffer: SessionBuffer,
+): Promise<PreviewPaint> {
+  let preview: PreviewMessage[] | null;
+  try {
+    preview = await loadSessionPreview(Number(sessionId));
+  } catch {
+    // A preview is an optimization, never the transcript: a failed read leaves
+    // the file read to paint the conversation.
+    return { painted: false, history: null };
+  }
+  if (preview === null || preview.length === 0) {
+    return { painted: false, history: null };
+  }
+  if (!previewNeedsHydration(preview)) {
+    paintPreviewTurns(sessionId, buffer, withoutImages(preview));
+    return { painted: true, history: null };
+  }
+
+  let history: TranscriptMessage[] = [];
+  try {
+    history = await sessionTranscript(sessionId);
+  } catch {
+    // No file to read: the snapshot's text and reasoning are still better than
+    // an empty conversation, so paint them without the unavailable images.
+  }
+  if (history.length === 0) {
+    paintPreviewTurns(sessionId, buffer, withoutImages(preview));
+    return { painted: true, history: null };
+  }
+  const hydrated = hydratePreviewWithTranscript(preview, history);
+  if (hydrated === null) {
+    // Reliable hydration is impossible; the file is the safe fallback and it
+    // already carries the images. The caller seeds it without a second read.
+    return { painted: false, history };
+  }
+  paintPreviewTurns(sessionId, buffer, hydrated);
+  return { painted: true, history: null };
 }
 
 /**
@@ -1773,12 +1880,14 @@ function snapshotPreview(sessionId: string, buffer: SessionBuffer): void {
   const messages: PreviewMessage[] = buffer.transcript
     .slice(-PREVIEW_MESSAGE_LIMIT)
     // The UI-only id is stripped: it means nothing outside this app run, and the
-    // contract carries role, text, reasoning and time.
+    // contract carries role, text, reasoning and time. An image turn contributes
+    // only a marker — the base64 stays in pi's file and is hydrated on reopen.
     .map((message) => ({
       role: message.role,
       text: message.text,
       reasoning: message.reasoning ?? null,
       at: message.at,
+      ...((message.images?.length ?? 0) > 0 ? { hasImages: true } : {}),
     }));
   void savePreviewOnce(sessionId, messages, (tail) =>
     saveSessionPreview(Number(sessionId), tail),
@@ -1821,11 +1930,11 @@ export async function selectSession(session: SessionSummary): Promise<void> {
       // Paint first and immediately: the preview is a few rows of SQLite, while
       // pi's file is a disk read. Whichever lands, the conversation is on screen
       // before the (slow) spawn below even starts.
-      await paintPreview(sessionId, buffer);
+      const preview = await paintPreview(sessionId, buffer);
       // Skip the full JSONL disk read when a fresh preview already painted:
       // `seedTranscript` would discard it anyway (`previewPainted.has(sessionId)`).
-      if (!previewPainted.has(sessionId)) {
-        const history = await sessionTranscript(sessionId);
+      if (!preview.painted) {
+        const history = preview.history ?? (await sessionTranscript(sessionId));
         // `seedTranscript` owns the precedence rule: it leaves a painted preview
         // alone, and fills the gap when there was none.
         seedTranscript(sessionId, buffer, history);
@@ -1836,6 +1945,7 @@ export async function selectSession(session: SessionSummary): Promise<void> {
       buffer.error = buffer.error ?? commandErrorMessage(cause);
     } finally {
       transcriptLoading.delete(sessionId);
+      compactInactiveImages(sessionId);
     }
   })();
 
@@ -2001,6 +2111,7 @@ export async function sendUserTurn(
     sessionId,
     buffer,
     display ?? promptDisplayText(prompt, images.length),
+    images,
   );
   buffer.busy = true;
   try {

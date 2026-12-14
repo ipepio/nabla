@@ -132,6 +132,11 @@ export interface PreviewSnapshot {
   text: string;
   reasoning: string | null;
   at: string | null;
+  /**
+   * Whether this turn carried attachments. The payload stays in pi's JSONL file,
+   * so the fingerprint only has to distinguish "with images" from "without".
+   */
+  hasImages?: boolean;
 }
 
 /**
@@ -184,6 +189,7 @@ function previewFingerprint(messages: readonly PreviewSnapshot[]): string {
       message.text,
       message.reasoning,
       message.at,
+      message.hasImages ?? false,
     ]),
   );
 }

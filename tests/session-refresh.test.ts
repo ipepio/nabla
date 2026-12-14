@@ -199,6 +199,31 @@ test("a tail that only gained reasoning is a different snapshot", async () => {
   assert.equal(writes, 2);
 });
 
+test("an image turn is a different snapshot without carrying its payload", async () => {
+  forgetSavedPreview("with-images");
+  const writes: PreviewSnapshot[][] = [];
+  const write = async (messages: PreviewSnapshot[]): Promise<boolean> => {
+    writes.push(messages);
+    return true;
+  };
+
+  const withImages: PreviewSnapshot[] = [
+    TURN[0],
+    { ...TURN[1], hasImages: true },
+  ];
+  await savePreviewOnce("with-images", TURN, write);
+  assert.equal(await savePreviewOnce("with-images", withImages, write), true);
+
+  assert.equal(writes.length, 2, "the marker takes part in 'is this the same tail'");
+  assert.deepEqual(writes[1], withImages);
+  assert.equal(writes[1]?.[1]?.hasImages, true);
+  assert.equal(
+    "images" in (writes[1]?.[1] ?? {}),
+    false,
+    "only the marker is written, never image bytes",
+  );
+});
+
 test("a write that did not land is not remembered as saved", async () => {
   forgetSavedPreview("not-stored");
   // Rust answers `false` for a session it could not store (or a failed store).

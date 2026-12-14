@@ -108,6 +108,11 @@ export function base64ByteLength(data: string): number {
   return Math.max(0, (data.length / 4) * 3 - padding);
 }
 
+/** The `src` a preview uses for one image: the same bytes the model received. */
+export function imageDataUrl(image: PromptImage): string {
+  return `data:${image.mimeType};base64,${image.data}`;
+}
+
 /**
  * The wire image a `FileReader` data url carries, or `null` when it is not one of
  * pi's formats. Used by the paste and picker paths, which both read a `Blob`.

@@ -107,6 +107,7 @@ struct AcpSessionHandle {
     assistant_buf: Mutex<String>,
     cwd: PathBuf,
     transcript_path: PathBuf,
+    transcript_writer: transcript::TranscriptWriter,
     config_dir: PathBuf,
     data_dir: PathBuf,
     sink: EventSink,
@@ -590,6 +591,7 @@ impl AcpManager {
             assistant_buf: Mutex::new(String::new()),
             cwd: cwd.to_path_buf(),
             transcript_path,
+            transcript_writer: transcript::TranscriptWriter::new(),
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
             sink: self.sink.clone(),
@@ -923,14 +925,18 @@ impl AcpManager {
             .map(|m| m.clone())
             .unwrap_or_else(|_| "default".to_string());
 
-        let _ = transcript::append_pi_session_message(
+        if let Err(error) = handle.transcript_writer.append_user(
             &handle.transcript_path,
             &handle.cwd,
-            "user",
             &text,
-            &provider_key,
-            &model_id,
-        );
+            &images,
+        ) {
+            // No RPC was sent. A retry of the first prompt still needs its handoff.
+            if is_first {
+                handle.first_turn.store(true, Ordering::SeqCst);
+            }
+            return Err(format!("cannot save ACP user turn: {error}"));
+        }
         if let Ok(mut dirty) = self.dirty_for_core.lock() {
             dirty.insert(session_key.to_string());
         }
@@ -962,21 +968,7 @@ impl AcpManager {
                 .lock()
                 .map(|b| b.clone())
                 .unwrap_or_default();
-            if !final_text.trim().is_empty() {
-                let _ = transcript::append_pi_session_message(
-                    &handle.transcript_path,
-                    &handle.cwd,
-                    "assistant",
-                    &final_text,
-                    &provider_key,
-                    &model_id,
-                );
-                if let Ok(mut dirty) = dirty_ref.lock() {
-                    dirty.insert(skey);
-                }
-            }
-
-            let (stop_reason, error_message) = match outcome {
+            let (mut stop_reason, mut error_message) = match outcome {
                 Ok(res) => {
                     let sr = protocol::map_stop_reason(
                         res.get("stopReason").and_then(Value::as_str),
@@ -985,6 +977,22 @@ impl AcpManager {
                 }
                 Err(err) => (StopReason::Error, Some(err)),
             };
+
+            if !final_text.trim().is_empty() {
+                if let Err(error) = handle.transcript_writer.append_assistant(
+                    &handle.transcript_path,
+                    &handle.cwd,
+                    &final_text,
+                    &provider_key,
+                    &model_id,
+                    stop_reason.as_wire(),
+                ) {
+                    stop_reason = StopReason::Error;
+                    error_message.get_or_insert_with(|| format!("cannot save ACP reply: {error}"));
+                } else if let Ok(mut dirty) = dirty_ref.lock() {
+                    dirty.insert(skey);
+                }
+            }
 
             let assistant_msg = json!({
                 "role": "assistant",

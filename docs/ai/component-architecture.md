@@ -204,7 +204,7 @@ same way, so no layer guesses at another's rule:
 
 | Layer | Owns | Contract |
 | --- | --- | --- |
-| `src/components/chat/composer-images.ts` | What the composer accepts | The four formats pi sends inline (`image/png`, `image/jpeg`, `image/gif`, `image/webp`); `COMPOSER_IMAGE_LIMIT` images per turn and `COMPOSER_IMAGE_MAX_BYTES` per image; base64 shape and decoded size; *a clipboard with text pastes its text*, only an image-only clipboard becomes attachments; the label a transcript keeps (never the payload). Pinned by `tests/composer-images.test.ts`. |
+| `src/components/chat/composer-images.ts` | What the composer accepts | The four formats pi sends inline (`image/png`, `image/jpeg`, `image/gif`, `image/webp`); `COMPOSER_IMAGE_LIMIT` images per turn and `COMPOSER_IMAGE_MAX_BYTES` per image; base64 shape and decoded size; *a clipboard with text pastes its text*, only an image-only clipboard becomes attachments; the label a transcript keeps, and `imageDataUrl` — the one `src` a preview uses, which is the same base64 the model received. Pinned by `tests/composer-images.test.ts`. |
 | `src/lib/composer-attachments.ts` | Where a pending image belongs | One list per draft key (`nabla.draft.<sessionId>` or `nabla.draft.new.<workspaceId>`), in memory only: switching conversations switches images, a rejected send keeps them with the text (`moveAttachments` covers the key the first send creates), and nothing ever writes base64 to `localStorage`, a log line or SQLite. |
 | `src-tauri/src/image_input.rs` | What a file and a prompt may carry | The format is sniffed from the bytes, never the extension; the metadata size is checked before the file is read; at most `MAX_PROMPT_IMAGES` per prompt and `MAX_IMAGE_BYTES` per image; the payload leaves as pi's own `ImageContent` (`type: "image"`, `data`, `mimeType`). `send_prompt` runs the same bounds again, so the webview is never the authority. |
 
@@ -214,6 +214,19 @@ window because Tauri hands the OS paths there, not to the DOM (`onFileDrop`, pos
 card's rectangle). `ChatPanel.vue` turns every candidate into a pending attachment and sends or queues
 the whole turn (text plus images, or images alone) through the same `sendUserTurn` / `enqueuePrompt`
 path a text prompt uses.
+
+**A user turn keeps its images after it is sent.** `ChatMessage.images` is the UI's copy of pi's
+`ImageContent`; `MessageBubble.vue` paints each one with `imageDataUrl`, so the thumbnail is the same
+base64 the agent received. The payload crosses back through both transcript seams: the Rust
+`session_transcript` parser reads user image blocks from pi's JSONL (where a core turn already stores
+them) and the ACP adapter appends the same blocks for its own user turns, so reopening an ACP session
+shows what the core path shows. The stored preview keeps only `PreviewMessage.hasImages`; its base64
+never enters SQLite. On reopen `src/lib/preview-hydration.ts` matches every marked turn against pi's
+JSONL and reattaches the images while preserving the snapshot's text and reasoning; if any turn does
+not match reliably it falls back to the file alone, so a thumbnail can never land under the wrong
+turn. A text-only preview keeps the old first-paint path and reads no file. Pinned by the Rust
+transcript and preview tests plus `tests/session-message-images.test.ts` and
+`tests/session-preview-hydration.test.ts`.
 
 ## Composer PDFs and tool requests — four seams
 
