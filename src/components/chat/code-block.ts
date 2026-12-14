@@ -1,7 +1,7 @@
 // Pure helpers for rendering fenced code blocks in the chat transcript:
 // fence info parsing (optional file path + language), short badge labels,
 // tokenizer extension mapping, and unified diff line classification.
-import { extensionOf } from "../tools/file-preview.ts";
+import { extensionOf, tokenizeCodeLine, type CodeToken } from "../tools/file-preview.ts";
 
 export type DiffLineKind = "add" | "remove" | "hunk" | "meta" | "context";
 
@@ -164,6 +164,30 @@ export function isDiffBlock(language: string, lines: string[]): boolean {
     }
   }
   return diffLines >= 2;
+}
+
+export interface CodeRow {
+  line: string;
+  ext: string;
+  diffKind: DiffLineKind;
+  tokens: CodeToken[];
+}
+
+/** Retain only the current rows, not every partial prefix of a growing line.
+ * The row identity covers all inputs to tokenization and diff styling. */
+export function renderCodeRows(
+  lines: string[],
+  ext: string,
+  diffMode: boolean,
+  previous: CodeRow[] = [],
+): CodeRow[] {
+  return lines.map((line, index) => {
+    const diffKind = classifyDiffLine(line, diffMode);
+    const old = previous[index];
+    if (old && old.line === line && old.ext === ext && old.diffKind === diffKind) return old;
+    const tokens = diffKind === "context" ? tokenizeCodeLine(line, ext) : [];
+    return { line, ext, diffKind, tokens };
+  });
 }
 
 /** Classifies a single line inside a diff block. */

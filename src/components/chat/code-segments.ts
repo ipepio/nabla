@@ -469,11 +469,21 @@ type ProseLine =
   | "blockquote"
   | "hr";
 
+interface OpenFence {
+  /** Offset just past the fence's opening line, where its source starts. */
+  sourceStart: number;
+  /** Parsed from the complete opening line, exactly as `segmentsOf` sees it. */
+  language: string;
+  filename: string | null;
+}
+
 interface Boundaries {
   /** Offset just past the last complete line already read. */
   at: number;
   /** A fence has opened and its closing line has not been read yet. */
   inFence: boolean;
+  /** Metadata of the fence currently open, once its opening line is complete. */
+  openFence: OpenFence | null;
   /** The kind of the last complete prose line read, `"none"` before the first. */
   last: ProseLine;
   /** Offset where the text settled; `0` before anything settles. */
@@ -482,7 +492,7 @@ interface Boundaries {
 
 /** A scan that has not read anything yet. */
 function freshBoundaries(): Boundaries {
-  return { at: 0, inFence: false, last: "none", settled: 0 };
+  return { at: 0, inFence: false, openFence: null, last: "none", settled: 0 };
 }
 
 /** Moves the settled offset forward; it never goes back. */
@@ -503,12 +513,20 @@ function scanBoundaries(boundaries: Boundaries, text: string): void {
     if (boundaries.inFence) {
       if (!FENCE_CLOSE.test(line)) continue;
       boundaries.inFence = false;
+      boundaries.openFence = null;
       boundaries.last = "none";
       settle(boundaries, newline + 1);
       continue;
     }
-    if (FENCE_OPEN.test(line)) {
+    const open = FENCE_OPEN.exec(line);
+    if (open !== null) {
+      const { language, filename } = parseFenceInfo(open[1]);
       boundaries.inFence = true;
+      boundaries.openFence = {
+        sourceStart: newline + 1,
+        language,
+        filename,
+      };
       boundaries.last = "none";
       settle(boundaries, start);
       continue;
@@ -549,6 +567,31 @@ function scanBoundaries(boundaries: Boundaries, text: string): void {
   }
 }
 
+/**
+ * Builds the code segment of a fence that is still open at the end of `text`.
+ * The opening line is known to be complete, so its parsed info and the source
+ * offset come from the scan instead of re-reading the growing fence. The only
+ * line left to inspect is the unterminated tail: it may already be a closing
+ * fence waiting for its newline.
+ */
+function openCodeSegment(
+  fence: OpenFence,
+  text: string,
+  tailStart: number,
+): TextSegment {
+  const closed =
+    tailStart < text.length && FENCE_CLOSE.test(text.slice(tailStart));
+  return {
+    type: "code",
+    language: fence.language,
+    ...(fence.filename !== null ? { filename: fence.filename } : {}),
+    source: closed
+      ? trimTrailingNewline(text.slice(fence.sourceStart, tailStart))
+      : text.slice(fence.sourceStart),
+    closed,
+  };
+}
+
 /** A parser that reuses the blocks an append-only text already settled. */
 export interface SegmentCache {
   /**
@@ -572,9 +615,12 @@ export interface SegmentCache {
  * reused: the fences are not the only constructs a stream settles.
  *
  * The reuse is a *composition*, not a second parser: the settled prefix and the
- * open tail are each parsed by `segmentsOf`, split at a line boundary that the
- * parser itself would have started a fresh region at, which is why the result is
- * exactly what one full parse produces.
+ * open tail are split at a line boundary that the parser itself would have
+ * started a fresh region at, and each is parsed the same way, so the result is
+ * exactly what one full parse produces. The one exception is an open fence,
+ * whose tail is the fence alone: its info and source offset come from the
+ * complete opening line the scan already read, instead of parsing the growing
+ * source again on every delta.
  */
 export function createSegmentCache(): SegmentCache {
   /** The text of the previous call; `null` before the first one. */
@@ -603,7 +649,10 @@ export function createSegmentCache(): SegmentCache {
           segmentsOf(text.slice(wasSettled, settledAt)),
         );
       }
-      const tail = segmentsOf(text.slice(settledAt));
+      const tail =
+        boundaries.openFence !== null
+          ? [openCodeSegment(boundaries.openFence, text, boundaries.at)]
+          : segmentsOf(text.slice(settledAt));
       answer = settledAt === 0 ? tail : settledSegments.concat(tail);
       parsed = text;
       return answer;

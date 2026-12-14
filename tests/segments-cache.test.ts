@@ -34,6 +34,13 @@ const FIXTURES = [
   "prose\n- a\n1. b\nprose again\n",
   "# h\n\n\n# i\n",
   "  - indented row\n\t* tabbed row\n",
+  // Open fences with info, Mermaid and CRLF, plus a last-line close with no
+  // trailing newline.
+  "```ts src/app.ts\nconst a = 1;\n",
+  "```mermaid\ngraph TD\n  A-->B\n",
+  "```mermaid\r\ngraph TD\r\n  A-->B\r\n",
+  "prose\r\n```js\r\nconst a = 1;\r\n```\r\nafter\r\n",
+  "```\ncode\n```",
 ];
 
 /**
@@ -122,6 +129,24 @@ test("random line streams stay byte-identical to segmentsOf", () => {
         cache.segmentsFor(text),
         segmentsOf(text),
         `after appending a line → ${JSON.stringify(text)}`,
+      );
+    }
+  }
+});
+
+test("random CRLF line streams stay byte-identical to segmentsOf", () => {
+  const random = pseudoRandom(0xc0de);
+  for (let run = 0; run < 60; run += 1) {
+    const cache = createSegmentCache();
+    let text = "";
+    const steps = 1 + Math.floor(random() * 10);
+    for (let step = 0; step < steps; step += 1) {
+      const line = LINE_POOL[Math.floor(random() * LINE_POOL.length)] ?? "";
+      text += random() < 0.8 ? `${line}\r\n` : line;
+      assert.deepEqual(
+        cache.segmentsFor(text),
+        segmentsOf(text),
+        `after appending a CRLF line → ${JSON.stringify(text)}`,
       );
     }
   }
@@ -218,6 +243,82 @@ test("a closing fence appended to the last line does not reuse the old block", (
   assert.deepEqual(grown, segmentsOf("```\ncode\n```x"));
   // ` ```x ` is an opening fence with the language `x`, not a closing one.
   assert.equal(grown[0]?.type === "code" ? grown[0].closed : null, false);
+});
+
+test("an open fenced stream tracks info and keeps the settled prose above it", () => {
+  const cache = createSegmentCache();
+  const first = cache.segmentsFor("intro\n```ts src/app.ts\nconst a = 1;");
+  const grown = cache.segmentsFor(
+    "intro\n```ts src/app.ts\nconst a = 1;\nexport { a };",
+  );
+  assert.deepEqual(first, segmentsOf("intro\n```ts src/app.ts\nconst a = 1;"));
+  assert.deepEqual(
+    grown,
+    segmentsOf("intro\n```ts src/app.ts\nconst a = 1;\nexport { a };"),
+  );
+  // The prose above the fence settled before the fence opened and stays reused.
+  assert.equal(grown.length, 2);
+  assert.equal(grown[0], first[0]);
+  const code = grown[1];
+  assert.equal(code?.type, "code");
+  if (code?.type !== "code") return;
+  assert.equal(code.language, "ts");
+  assert.equal(code.filename, "src/app.ts");
+  assert.equal(code.source, "const a = 1;\nexport { a };");
+  assert.equal(code.closed, false);
+});
+
+test("an open Mermaid fence keeps its language while streaming", () => {
+  const cache = createSegmentCache();
+  const first = cache.segmentsFor("```mermaid\ngraph TD\n  A-->");
+  const grown = cache.segmentsFor("```mermaid\ngraph TD\n  A-->B");
+  assert.deepEqual(first, segmentsOf("```mermaid\ngraph TD\n  A-->"));
+  assert.deepEqual(grown, segmentsOf("```mermaid\ngraph TD\n  A-->B"));
+  const code = grown[0];
+  assert.equal(code?.type, "code");
+  if (code?.type !== "code") return;
+  assert.equal(code.language, "mermaid");
+  assert.equal(code.source, "graph TD\n  A-->B");
+  assert.equal(code.closed, false);
+});
+
+test("a last-line closing fence without a newline closes the open block", () => {
+  const cache = createSegmentCache();
+  const partial = cache.segmentsFor("```ts src/app.ts\nconst a = 1;\n``");
+  assert.deepEqual(
+    partial,
+    segmentsOf("```ts src/app.ts\nconst a = 1;\n``"),
+  );
+  const closed = cache.segmentsFor("```ts src/app.ts\nconst a = 1;\n```");
+  assert.deepEqual(
+    closed,
+    segmentsOf("```ts src/app.ts\nconst a = 1;\n```"),
+  );
+  const code = closed[0];
+  assert.equal(code?.type, "code");
+  if (code?.type !== "code") return;
+  assert.equal(code.language, "ts");
+  assert.equal(code.filename, "src/app.ts");
+  assert.equal(code.source, "const a = 1;");
+  assert.equal(code.closed, true);
+});
+
+test("rewriting an opening fence line tracks the new fence info", () => {
+  const cache = createSegmentCache();
+  assert.deepEqual(cache.segmentsFor("```j"), segmentsOf("```j"));
+  const named = cache.segmentsFor("```js src/app.js\nconst a = 1;");
+  assert.deepEqual(named, segmentsOf("```js src/app.js\nconst a = 1;"));
+  const code = named[0];
+  assert.equal(code?.type, "code");
+  if (code?.type !== "code") return;
+  assert.equal(code.language, "js");
+  assert.equal(code.filename, "src/app.js");
+  const replaced = cache.segmentsFor("```mermaid\ngraph TD");
+  assert.deepEqual(replaced, segmentsOf("```mermaid\ngraph TD"));
+  assert.equal(
+    replaced[0]?.type === "code" ? replaced[0].language : null,
+    "mermaid",
+  );
 });
 
 test("a replaced or truncated text restarts the parse", () => {

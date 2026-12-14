@@ -6,6 +6,7 @@ import {
   classifyDiffLine,
   isDiffBlock,
   parseFenceInfo,
+  renderCodeRows,
   resolveCodeMeta,
 } from "../src/components/chat/code-block.ts";
 import { segmentsOf } from "../src/components/chat/code-segments.ts";
@@ -25,6 +26,21 @@ test("parseFenceInfo extracts optional file paths without disturbing bare langua
     language: "diff",
     filename: "README.md",
   });
+});
+
+test("code rows only reuse identical lines with the same language and diff treatment", () => {
+  const first = renderCodeRows(["const x = 1", "+ a"], "ts", false);
+  const extended = renderCodeRows(["const x = 1", "+ abc", "+ def"], "ts", false, first);
+  assert.equal(extended[0], first[0]);
+  assert.notEqual(extended[1], first[1]);
+  const diff = renderCodeRows(["const x = 1", "+ abc", "+ def"], "ts", true, extended);
+  assert.equal(diff[0], first[0]);
+  assert.notEqual(diff[1], extended[1]);
+  assert.equal(diff[1].diffKind, "add");
+  assert.deepEqual(diff[1].tokens, []);
+  const rewritten = renderCodeRows(["const x = 1"], "py", false, diff);
+  assert.notEqual(rewritten[0], first[0]);
+  assert.deepEqual(rewritten, renderCodeRows(["const x = 1"], "py", false));
 });
 
 test("resolveCodeMeta maps language aliases and falls back to filename extension", () => {

@@ -52,13 +52,13 @@ import {
 import type { ComposerToolIntent } from "@/components/chat/composer-tools";
 import { composeTurnDisplay, composeTurnPrompt } from "@/components/chat/composer-turn";
 import { draftKeyFor, usePromptDraft } from "@/components/chat/use-prompt-draft";
-import { useThrottledText } from "@/components/chat/use-throttled-text";
+import { useThrottledText, type LiveTail } from "@/components/chat/use-throttled-text";
 import { createTranscriptFollow } from "@/components/chat/transcript-follow";
 import { useTurnWindow } from "@/components/chat/turn-window";
 import { formatTranscriptMarkdown } from "@/components/chat/export-markdown";
 import {
   contextUsageRatio,
-  estimateTokens,
+  estimateContextTokens,
   formatCompactTokens,
   formatElapsed,
 } from "@/components/chat/session-metrics";
@@ -577,8 +577,8 @@ const liveTurnId = computed<string | null>(() => {
  * turn (attribution stamped by the store) and a transcript read back from pi's
  * file (grouped by message order, since nothing about it is persisted).
  */
-const turnGroups = computed(() =>
-  deriveTurnGroups(transcript.value, tools.value, liveTurnId.value),
+const turnGroups = computed<ReturnType<typeof deriveTurnGroups>>((previous) =>
+  deriveTurnGroups(transcript.value, tools.value, liveTurnId.value, previous),
 );
 
 /**
@@ -627,6 +627,12 @@ const liveReasoning = useThrottledText(
   streamingReasoning,
   () => liveMessageId.value ?? null,
 );
+// Reading the strings inside the v-for would subscribe the entire list to each
+// repaint. Keep the handle stable and let the live row and activity bar read it.
+const liveTail: LiveTail = {
+  get text() { return liveText.value; },
+  get reasoning() { return liveReasoning.value; },
+};
 const transcriptLoading = computed(() =>
   isTranscriptLoading(currentSession.value?.sessionId ?? null),
 );
@@ -937,11 +943,11 @@ const selectedModelContextWindow = computed<number | null>(() => {
   return model?.contextWindow ?? null;
 });
 
+const committedChars = computed(() =>
+  transcript.value.reduce((sum, message) => sum + message.text.length, 0),
+);
 const estimatedContextTokens = computed(() =>
-  estimateTokens([
-    ...transcript.value.map((m) => m.text),
-    liveText.value,
-  ]),
+  estimateContextTokens(committedChars.value, liveText.value),
 );
 
 const contextRatio = computed(() =>
@@ -2268,8 +2274,7 @@ onUnmounted(() => {
             :answer="group.answer"
             :live="group.live"
             :interruption="group.interruption"
-            :live-text="group.live ? liveText : ''"
-            :live-reasoning="group.live ? liveReasoning : ''"
+            :live-tail="group.live ? liveTail : undefined"
             :live-message-id="group.live ? liveMessageId : null"
             :live-tools="group.liveTools"
             :show-reasoning="showReasoning"
@@ -2306,8 +2311,7 @@ onUnmounted(() => {
             :show-details="showToolDetails"
             :running-tools="runningTurnTools"
             :last-completed-tool="lastCompletedTurnTool"
-            :streaming-reasoning="liveReasoning"
-            :streaming-text="liveText"
+            :live-tail="liveTail"
             :active-subagents="activeSubagentList"
             @toggle-details="handleToggleLiveDetails"
           />

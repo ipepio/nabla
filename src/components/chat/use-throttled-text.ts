@@ -8,6 +8,13 @@
 // sent, independent of any timing in this module.
 import { onScopeDispose, ref, watch, type Ref } from "vue";
 
+/** Pass this stable handle through the transcript list. Only consumers that read
+ * a getter subscribe to the corresponding throttled tail. */
+export interface LiveTail {
+  readonly text: string;
+  readonly reasoning: string;
+}
+
 /** Longest the live tail may lag behind pi: roughly eight repaints per second. */
 export const STREAM_THROTTLE_MS = 120;
 

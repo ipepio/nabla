@@ -12,15 +12,16 @@ import { CheckIcon, Code2Icon, CopyIcon, TerminalIcon } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
 import { requestOpenFileInDrawer } from "@/lib/open-file-request";
-import { tokenizeCodeLine, type CodeToken, type CodeTokenKind } from "@/components/tools/file-preview";
+import type { CodeTokenKind } from "@/components/tools/file-preview";
 import {
   extractFilePathCandidate,
   isOpenFileModifier,
 } from "./file-links";
 import {
-  classifyDiffLine,
   isDiffBlock,
+  renderCodeRows,
   resolveCodeMeta,
+  type CodeRow,
   type DiffLineKind,
 } from "./code-block";
 
@@ -69,35 +70,9 @@ const diffMode = computed(() => isDiffBlock(props.language, lines.value));
 const showLineNumbers = computed(() => lines.value.length > 1 || diffMode.value);
 const highlightEnabled = computed(() => lines.value.length <= MAX_HIGHLIGHT_LINES);
 
-/**
- * Per-block line tokenization cache so streaming a multi-hundred-line code
- * block only tokenizes the newly appended line(s) instead of re-tokenizing
- * lines 0..N on every 120 ms throttle tick.
- */
-const lineTokenCache = new Map<string, CodeToken[]>();
-const MAX_LINE_TOKEN_CACHE = 1600;
-
-function cachedTokenizeLine(line: string, ext: string): CodeToken[] {
-  const key = `${ext}\0${line}`;
-  const hit = lineTokenCache.get(key);
-  if (hit !== undefined) return hit;
-  const tokens = tokenizeCodeLine(line, ext);
-  if (lineTokenCache.size >= MAX_LINE_TOKEN_CACHE) {
-    lineTokenCache.clear();
-  }
-  lineTokenCache.set(key, tokens);
-  return tokens;
-}
-
-const renderedLines = computed(() => {
+const renderedLines = computed<CodeRow[]>((previous) => {
   if (!highlightEnabled.value) return [];
-  const ext = meta.value.ext;
-  return lines.value.map((line) => {
-    const diffKind = classifyDiffLine(line, diffMode.value);
-    const tokens =
-      diffKind === "context" ? cachedTokenizeLine(line, ext) : [];
-    return { line, diffKind, tokens };
-  });
+  return renderCodeRows(lines.value, meta.value.ext, diffMode.value, previous);
 });
 
 const gutterWidthCh = computed(() =>
@@ -214,6 +189,7 @@ onUnmounted(() => {
       <div
         v-for="(row, idx) in renderedLines"
         :key="idx"
+        v-memo="[row, showLineNumbers, gutterWidthCh]"
         class="flex min-w-max px-3"
         :class="diffRowClass(row.diffKind)"
       >

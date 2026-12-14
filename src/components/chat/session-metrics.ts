@@ -4,7 +4,12 @@
 export function estimateTokens(texts: readonly string[]): number {
   let chars = 0;
   for (const text of texts) chars += text.length;
-  return Math.ceil(chars / 4);
+  return estimateContextTokens(chars, "");
+}
+
+/** Sum before rounding so moving the live text into history never changes the estimate. */
+export function estimateContextTokens(committedChars: number, live: string): number {
+  return Math.ceil((committedChars + live.length) / 4);
 }
 
 /** Formats token counts compactly (`840`, `4.2k`, `128k`, `1.2M`). */

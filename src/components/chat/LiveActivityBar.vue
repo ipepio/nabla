@@ -17,6 +17,7 @@ import {
 } from "@lucide/vue";
 import { t } from "@/lib/i18n";
 import type { ToolEntry } from "@/lib/session-store";
+import type { LiveTail } from "./use-throttled-text";
 
 export interface ActiveSubagentSummary {
   name: string;
@@ -35,10 +36,7 @@ const props = defineProps<{
   runningTools: ToolEntry[];
   /** Most recent finished tool call in the active turn, for between-step context. */
   lastCompletedTool: ToolEntry | null;
-  /** Live reasoning text currently streaming for the active step. */
-  streamingReasoning: string;
-  /** Live assistant answer text currently streaming. */
-  streamingText: string;
+  liveTail: LiveTail;
   /** Active child subagents spawned by this session. */
   activeSubagents: ActiveSubagentSummary[];
 }>();
@@ -71,22 +69,23 @@ const inlinePreview = computed<string | null>(() => {
   return active.isShell ? `$ ${active.input}` : active.input;
 });
 
-/** Whether there is meaningful detail to display in the expanded drawer. */
-const hasDetailContent = computed<boolean>(() => {
-  if (props.runningTools.length > 0) return true;
-  if (props.activeSubagents.length > 0) return true;
-  if (props.streamingReasoning !== "" && props.streamingText === "") return true;
-  // While writing the final response, the answer bubble itself is streaming
-  // right above this bar, so no extra waiting box is needed.
-  if (props.streamingText !== "") return false;
-  return true;
-});
+// The answer is painted above the bar. Only the transition into or out of
+// writing matters here, and a collapsed reasoning panel needs no text at all.
+const writing = computed(() => props.liveTail.text !== "");
+const hasDetailContent = computed(() =>
+  props.runningTools.length > 0 || props.activeSubagents.length > 0 || !writing.value,
+);
+const visibleReasoning = computed(() =>
+  props.showDetails && !writing.value && props.runningTools.length === 0
+    ? props.liveTail.reasoning
+    : "",
+);
 
 // Keep live reasoning and live tool output scrolled to their latest lines.
 watch(
-  () => [props.showDetails, props.streamingReasoning] as const,
-  ([visible]) => {
-    if (!visible) return;
+  visibleReasoning,
+  (text) => {
+    if (!text) return;
     void nextTick(() => {
       const el = reasoningBox.value;
       if (el) el.scrollTop = el.scrollHeight;
@@ -98,7 +97,7 @@ watch(
   () =>
     [
       props.showDetails,
-      props.runningTools.map((tool) => tool.output ?? "").join("\n"),
+      props.showDetails ? props.runningTools.map((tool) => tool.output) : null,
     ] as const,
   ([visible]) => {
     if (!visible) return;
@@ -225,14 +224,14 @@ watch(
 
       <!-- Live model reasoning while thinking -->
       <pre
-        v-if="runningTools.length === 0 && streamingReasoning !== '' && streamingText === ''"
+        v-if="visibleReasoning"
         ref="reasoningBox"
         class="max-h-40 overflow-auto overscroll-contain rounded-lg border border-border/70 bg-muted/30 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-muted-foreground"
-      >{{ streamingReasoning }}</pre>
+      >{{ visibleReasoning }}</pre>
 
       <!-- Waiting for model between steps (or before the first token) -->
       <div
-        v-else-if="runningTools.length === 0 && activeSubagents.length === 0 && streamingText === ''"
+        v-else-if="runningTools.length === 0 && activeSubagents.length === 0 && !writing"
         class="flex flex-col gap-1.5 text-[11px] text-muted-foreground"
       >
         <div

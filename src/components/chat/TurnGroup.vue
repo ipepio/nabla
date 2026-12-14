@@ -22,6 +22,7 @@ import SubagentCard from "@/components/chat/SubagentCard.vue";
 import ToolChips from "@/components/chat/ToolChips.vue";
 import ToolSummary from "@/components/chat/ToolSummary.vue";
 import type { TurnStep } from "@/components/chat/turn-groups";
+import type { LiveTail } from "./use-throttled-text";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
 import type {
@@ -48,10 +49,8 @@ const props = defineProps<{
   answer: ChatMessage | null;
   /** The turn is being answered right now (S3). */
   live: boolean;
-  /** Text streaming into the live turn's answer. */
-  liveText?: string;
-  /** Reasoning streaming into the live turn's current step. */
-  liveReasoning?: string;
+  /** Only the live group receives a handle to the throttled strings. */
+  liveTail?: LiveTail;
   /** Id of the message the live step will flush into; keys its open state. */
   liveMessageId?: string | null;
   /** Chips of the step in progress, which no committed message owns yet. */
@@ -122,7 +121,7 @@ function intermediateTextOf(step: TurnStep): string | null {
 }
 
 /** The live step's reasoning / chips, only while the turn is running. */
-const liveReasoningText = computed(() => props.liveReasoning ?? "");
+const liveReasoningText = computed(() => props.liveTail?.reasoning ?? "");
 const liveDelegations = computed(() =>
   props.live ? props.tools.filter((tool) => tool.toolName === "run_agent") : [],
 );
@@ -131,7 +130,7 @@ const liveChipList = computed(() =>
     ? (props.liveTools ?? []).filter((tool) => tool.toolName !== "run_agent")
     : [],
 );
-const liveAnswerText = computed(() => (props.live ? (props.liveText ?? "") : ""));
+const liveAnswerText = computed(() => props.liveTail?.text ?? "");
 
 /**
  * S3/S4 of `turn-continuity.md`: the line a cut turn says about itself, or

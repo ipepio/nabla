@@ -26,7 +26,7 @@ import { fsReadPreview, fsReadPreviewBytes } from "@/contracts/commands";
 import type { FsPreview } from "@/contracts/types";
 import { t } from "@/lib/i18n";
 import { showChatPreviews } from "@/lib/preferences";
-import { artifactPaths } from "./artifact-paths";
+import { createArtifactPathCache } from "./artifact-paths";
 
 /**
  * The most cards one message shows. An answer that names fifty files is a report,
@@ -80,11 +80,14 @@ function keyOf(workspace: string, relPath: string): string {
   return workspace + "\u0000" + relPath;
 }
 
+/** The incremental parser for this bubble's streamed text. */
+const artifactCache = createArtifactPathCache();
+
 /** The mentions of the current text, resolved against the active workspace. */
 const paths = computed<string[]>(() => {
   const workspace = root?.value ?? "";
   if (!showChatPreviews.value || workspace === "") return [];
-  return artifactPaths(props.text, workspace).slice(0, PREVIEW_LIMIT);
+  return artifactCache.pathsFor(props.text, workspace).slice(0, PREVIEW_LIMIT);
 });
 
 /**

@@ -132,6 +132,50 @@ function lineStartFenceAt(
   };
 }
 
+/** One line through the fence stripper, carrying the open-fence state. */
+function stripFenceLine(
+  raw: string,
+  fence: Fence | null,
+): { open: Fence | null; out: string } {
+  let open = fence;
+  let cursor = 0;
+  let atLineStart = true;
+
+  if (open !== null) {
+    const close = closingFenceAt(raw, 0, open);
+    if (close === null) return { open, out: "" }; // still inside the block: the whole line is code
+    open = null;
+    cursor = close.end;
+    atLineStart = false;
+  }
+
+  let out = "";
+  for (;;) {
+    const head = atLineStart ? lineStartFenceAt(raw, cursor) : null;
+    const start = head ?? openingFenceAt(raw, cursor);
+    if (start === null) {
+      out += raw.slice(cursor);
+      break;
+    }
+
+    out += raw.slice(cursor, start.index);
+    const close = closingFenceAt(raw, start.end, start);
+    if (close === null) {
+      if (head === null) {
+        // A run in the middle of a sentence that closes nothing is just text.
+        out += raw.slice(start.index);
+        break;
+      }
+      // Opened at the start of a line: the block runs on, dropping what follows.
+      open = { char: start.char, length: start.length };
+      break;
+    }
+    cursor = close.end;
+    atLineStart = false;
+  }
+  return { open, out };
+}
+
 /**
  * The text with every fenced code block removed.
  *
@@ -152,42 +196,9 @@ function stripFences(text: string): string {
   let open: Fence | null = null;
 
   for (const raw of text.split("\n")) {
-    let cursor = 0;
-    let atLineStart = true;
-
-    if (open !== null) {
-      const close = closingFenceAt(raw, 0, open);
-      if (close === null) continue; // still inside the block: the whole line is code
-      open = null;
-      cursor = close.end;
-      atLineStart = false;
-    }
-
-    let out = "";
-    for (;;) {
-      const head = atLineStart ? lineStartFenceAt(raw, cursor) : null;
-      const start = head ?? openingFenceAt(raw, cursor);
-      if (start === null) {
-        out += raw.slice(cursor);
-        break;
-      }
-
-      out += raw.slice(cursor, start.index);
-      const close = closingFenceAt(raw, start.end, start);
-      if (close === null) {
-        if (head === null) {
-          // A run in the middle of a sentence that closes nothing is just text.
-          out += raw.slice(start.index);
-          break;
-        }
-        // Opened at the start of a line: the block runs on, dropping what follows.
-        open = { char: start.char, length: start.length };
-        break;
-      }
-      cursor = close.end;
-      atLineStart = false;
-    }
-    if (out.trim() !== "") kept.push(out);
+    const line = stripFenceLine(raw, open);
+    open = line.open;
+    if (line.out.trim() !== "") kept.push(line.out);
   }
 
   return kept.join("\n");
@@ -366,6 +377,41 @@ function toRelativePath(decoded: string, root: string): string | null {
 }
 
 /**
+ * The paths in one already fence-stripped run of scanned text, in document
+ * order. Mutates `seen` with the accepted paths and stops at `limit`.
+ */
+function pathsInScanned(
+  scanned: string,
+  normRoot: string,
+  seen: Set<string>,
+  limit: number,
+): string[] {
+  if (scanned === "" || limit <= 0) return [];
+
+  const links = collectLinks(scanned);
+  const spans = collectCodeSpans(scanned);
+  const bare = collectBarePaths(scanned, [...links.ranges, ...spans.ranges]);
+
+  const candidates = [...links.candidates, ...spans.candidates, ...bare].sort(
+    (left, right) => left.index - right.index,
+  );
+
+  const results: string[] = [];
+  for (const candidate of candidates) {
+    if (results.length >= limit) break;
+    const decoded = decodeCandidate(candidate.raw);
+    if (decoded === null) continue;
+    const relative = toRelativePath(decoded, normRoot);
+    if (relative === null) continue;
+    if (seen.has(relative)) continue;
+    seen.add(relative);
+    results.push(relative);
+  }
+
+  return results;
+}
+
+/**
  * Every artifact the text mentions, as workspace-relative paths, in the order
  * they appear and without duplicates.
  *
@@ -378,27 +424,176 @@ export function artifactPaths(text: string, root: string): string[] {
 
   const scanned = stripFences(text);
   const normRoot = normalizeRoot(root);
+  return pathsInScanned(scanned, normRoot, new Set<string>(), MAX_RESULTS);
+}
 
-  const links = collectLinks(scanned);
-  const spans = collectCodeSpans(scanned);
-  const bare = collectBarePaths(scanned, [...links.ranges, ...spans.ranges]);
+/**
+ * The earliest `[` in `text` that can still become a Markdown link when more
+ * lines are appended, or `-1` when no match can reach past the end.
+ *
+ * A link regex is allowed to span newlines (`[alt\nmore](target)`), so a line
+ * ending inside a half-written link is not a safe reuse boundary. Complete
+ * matches are skipped first: the regex would consume them left to right before
+ * ever starting inside their target, so only the suffix after the last complete
+ * match can hold a live partial.
+ */
+function partialLinkStart(text: string): number {
+  const complete = /!?\[[^\]]*\]\(([^)]*)\)/g;
+  let from = 0;
+  let match: RegExpExecArray | null;
+  while ((match = complete.exec(text)) !== null) {
+    from = match.index + match[0].length;
+  }
+  if (from >= text.length) return -1;
 
-  const candidates = [...links.candidates, ...spans.candidates, ...bare].sort(
-    (left, right) => left.index - right.index,
-  );
+  const tail = text.slice(from);
+  const lastParen = tail.lastIndexOf(")");
+  let firstOpen = -1;
+  let targetPartial = -1;
+  for (let i = 0; i < tail.length; i += 1) {
+    const char = tail[i];
+    if (char === "[") {
+      if (firstOpen === -1) firstOpen = i;
+      continue;
+    }
+    if (char !== "]") continue;
+    if (
+      tail[i + 1] === "(" &&
+      i + 1 > lastParen &&
+      firstOpen !== -1 &&
+      targetPartial === -1
+    ) {
+      targetPartial = firstOpen;
+    }
+    firstOpen = -1;
+  }
+  if (targetPartial !== -1) return from + targetPartial;
+  return firstOpen !== -1 ? from + firstOpen : -1;
+}
 
-  const seen = new Set<string>();
-  const results: string[] = [];
-  for (const candidate of candidates) {
-    if (results.length >= MAX_RESULTS) break;
-    const decoded = decodeCandidate(candidate.raw);
-    if (decoded === null) continue;
-    const relative = toRelativePath(decoded, normRoot);
-    if (relative === null) continue;
-    if (seen.has(relative)) continue;
-    seen.add(relative);
-    results.push(relative);
+/**
+ * A parser for one streaming answer. `pathsFor` returns exactly what
+ * `artifactPaths` returns for the same text and root, but an append-only delta
+ * only reads the lines that arrived since the previous call: fence state is
+ * carried forward and a safe prefix of the scanned lines is parsed once and
+ * kept. A replacement, truncation or workspace change restarts from scratch.
+ *
+ * The reuse boundary is a line where no Markdown link can still reach into the
+ * new text (see `partialLinkStart`). Code spans and bare paths cannot cross a
+ * newline, so those are always line-local. Ambiguous cases (an unclosed `[` or
+ * `](` after the last complete link) simply stay in the tail and are re-parsed
+ * with it — the fallback is slower, never different.
+ */
+export interface ArtifactPathCache {
+  pathsFor(text: string, root: string): string[];
+}
+
+export function createArtifactPathCache(): ArtifactPathCache {
+  let previousText: string | null = null;
+  let previousRoot: string | null = null;
+  let previousAnswer: string[] = [];
+
+  let rawAt = 0;
+  let fence: Fence | null = null;
+  let pendingScanned = "";
+  let settledResults: string[] = [];
+  let settledSeen = new Set<string>();
+
+  function resetState(): void {
+    rawAt = 0;
+    fence = null;
+    pendingScanned = "";
+    settledResults = [];
+    settledSeen = new Set<string>();
   }
 
-  return results;
+  return {
+    pathsFor(text: string, root: string): string[] {
+      const normRoot = normalizeRoot(root);
+      if (text === "" || text.length > MAX_INPUT) {
+        resetState();
+        previousText = text;
+        previousRoot = normRoot;
+        previousAnswer = [];
+        return previousAnswer;
+      }
+
+      if (previousText === text && previousRoot === normRoot) {
+        return previousAnswer;
+      }
+
+      const canAppend =
+        previousText !== null &&
+        previousRoot === normRoot &&
+        previousText.length <= MAX_INPUT &&
+        text.startsWith(previousText);
+      if (!canAppend) resetState();
+
+      for (;;) {
+        const newline = text.indexOf("\n", rawAt);
+        if (newline === -1) break;
+        const rawLine = text.slice(rawAt, newline);
+        const line = stripFenceLine(rawLine, fence);
+        fence = line.open;
+        if (line.out.trim() !== "") {
+          pendingScanned =
+            pendingScanned === "" ? line.out : `${pendingScanned}\n${line.out}`;
+        }
+        rawAt = newline + 1;
+      }
+
+      let keepFrom = pendingScanned.length;
+      const partial = partialLinkStart(pendingScanned);
+      if (partial !== -1) {
+        const lineStart =
+          partial === 0
+            ? 0
+            : pendingScanned.lastIndexOf("\n", partial - 1) + 1;
+        keepFrom = lineStart;
+      }
+      const cut = keepFrom > 0 && partial !== -1 ? keepFrom - 1 : keepFrom;
+      if (cut > 0) {
+        const piece = pendingScanned.slice(0, cut);
+        const added = pathsInScanned(
+          piece,
+          normRoot,
+          settledSeen,
+          MAX_RESULTS - settledResults.length,
+        );
+        settledResults.push(...added);
+      }
+      pendingScanned =
+        keepFrom >= pendingScanned.length ? "" : pendingScanned.slice(keepFrom);
+
+      const rawTail = text.slice(rawAt);
+      const tailLine = stripFenceLine(rawTail, fence);
+      let tailScanned = pendingScanned;
+      if (tailLine.out.trim() !== "") {
+        tailScanned =
+          tailScanned === ""
+            ? tailLine.out
+            : `${tailScanned}\n${tailLine.out}`;
+      }
+
+      const remaining = MAX_RESULTS - settledResults.length;
+      const tailPaths =
+        remaining > 0
+          ? pathsInScanned(
+              tailScanned,
+              normRoot,
+              new Set(settledSeen),
+              remaining,
+            )
+          : [];
+      const answer =
+        tailPaths.length === 0
+          ? settledResults.slice()
+          : settledResults.concat(tailPaths);
+
+      previousText = text;
+      previousRoot = normRoot;
+      previousAnswer = answer;
+      return answer;
+    },
+  };
 }

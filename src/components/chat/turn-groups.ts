@@ -82,6 +82,25 @@ function chipStepId(groupId: string): string {
   return `${groupId}:chips`;
 }
 
+function sameMembers<T>(before: readonly T[], after: readonly T[]): boolean {
+  return before.length === after.length && before.every((entry, i) => entry === after[i]);
+}
+
+// A structural update (new step, new tool) need not invalidate all earlier
+// disclosures. Compare the actual reactive records, never just ids: hydration
+// and rollback can replace a message, or move a chip between steps.
+function unchangedTurn(before: TurnGroup, after: TurnGroup): boolean {
+  return before.prompt === after.prompt && before.question === after.question &&
+    before.answer === after.answer && before.interruption === after.interruption &&
+    before.live === after.live && sameMembers(before.tools, after.tools) &&
+    sameMembers(before.liveTools, after.liveTools) &&
+    before.steps.length === after.steps.length && before.steps.every((step, index) => {
+      const next = after.steps[index];
+      return step.id === next.id && step.message === next.message &&
+        sameMembers(step.tools, next.tools) && sameMembers(step.notes, next.notes);
+    });
+}
+
 /**
  * Turns a session's transcript and chips into one group per human turn.
  *
@@ -93,6 +112,7 @@ export function deriveTurnGroups(
   history: ChatMessage[],
   chips: ToolEntry[],
   liveTurnId: string | null,
+  previous: readonly TurnGroup[] = [],
 ): TurnGroup[] {
   const groups: TurnGroup[] = [];
   const groupsById = new Map<string, TurnGroup>();
@@ -206,5 +226,18 @@ export function deriveTurnGroups(
     }
   }
 
+  // Reuse only the immediately previous render. There is no cross-session cache.
+  // Look up by id only when the prefix shifted (e.g. prepended history).
+  let byId: Map<string, TurnGroup> | undefined;
+  for (let i = 0; i < groups.length && previous.length > 0; i++) {
+    const group = groups[i];
+    if (group.live) continue;
+    let prior: TurnGroup | undefined = previous[i];
+    if (prior?.id !== group.id) {
+      byId ??= new Map(previous.map((entry) => [entry.id, entry]));
+      prior = byId.get(group.id);
+    }
+    if (prior && unchangedTurn(prior, group)) groups[i] = prior;
+  }
   return groups;
 }

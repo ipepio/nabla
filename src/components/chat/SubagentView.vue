@@ -120,7 +120,9 @@ const lastToolName = computed<string | null>(() => {
  * no live turn: this view reads a file that pi's child writes, so there is nothing
  * streaming into it and no tool event ever reaches it.
  */
-const groups = computed(() => deriveTurnGroups(subagentTranscript.value, [], null));
+const groups = computed<ReturnType<typeof deriveTurnGroups>>((previous) =>
+  deriveTurnGroups(subagentTranscript.value, [], null, previous),
+);
 
 /**
  * How much of the child's history is mounted (S3): the newest page of turns plus
