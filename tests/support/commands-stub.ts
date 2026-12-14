@@ -26,6 +26,18 @@ let nextPreview: unknown[] | null = null;
 let nextTranscript: unknown[] = [];
 let nextSendError: string | null = "the queue test never sends a prompt";
 let transcriptReads = 0;
+let sendHandler:
+  | ((workspaceId: number, sessionId: number, text: string, images: unknown[]) => Promise<void>)
+  | null = null;
+const sendCalls: Array<{
+  workspaceId: number;
+  sessionId: number;
+  text: string;
+  images: unknown[];
+}> = [];
+let openHandler: (() => Promise<unknown>) | null = null;
+let startHandler: (() => Promise<unknown>) | null = null;
+let agentEventHandler: ((envelope: { sessionId: string; event: unknown }) => void) | null = null;
 let nextSubagentGroups: unknown[] = [];
 let nextSubagentChildren: unknown[] = [];
 let nextSubagentBatchError: string | null = null;
@@ -47,6 +59,44 @@ export function setSessionTranscript(messages: unknown[]): void {
 
 export function setSendPromptError(message: string | null): void {
   nextSendError = message;
+}
+
+/** Takes over `sendPrompt`, for a test whose prompt settles later. */
+export function setSendPromptHandler(
+  handler:
+    | ((workspaceId: number, sessionId: number, text: string, images: unknown[]) => Promise<void>)
+    | null,
+): void {
+  sendHandler = handler;
+}
+
+/** Prompts the store really handed to the bridge, oldest first. */
+export function sentPrompts(): Array<{
+  workspaceId: number;
+  sessionId: number;
+  text: string;
+  images: unknown[];
+}> {
+  return sendCalls.map((call) => ({ ...call, images: [...call.images] }));
+}
+
+export function resetSentPrompts(): void {
+  sendCalls.length = 0;
+  sendHandler = null;
+  nextSendError = "the queue test never sends a prompt";
+}
+
+export function setOpenSessionHandler(handler: (() => Promise<unknown>) | null): void {
+  openHandler = handler;
+}
+
+export function setStartSessionHandler(handler: (() => Promise<unknown>) | null): void {
+  startHandler = handler;
+}
+
+/** Delivers one runtime frame to the store's single subscription. */
+export function emitAgentEvent(sessionId: string, event: unknown): void {
+  agentEventHandler?.({ sessionId, event });
 }
 
 /** How many times the store asked for pi's file: the preview fast path must not. */
@@ -133,20 +183,47 @@ export async function subagentSessionsBatch(): Promise<unknown[]> {
   return [...nextSubagentGroups];
 }
 
-export async function sendPrompt(): Promise<void> {
+export async function sendPrompt(
+  workspaceId?: number,
+  sessionId?: number,
+  text?: string,
+  images: unknown[] = [],
+): Promise<void> {
+  sendCalls.push({
+    workspaceId: Number(workspaceId),
+    sessionId: Number(sessionId),
+    text: text ?? "",
+    images: [...images],
+  });
+  if (sendHandler !== null) {
+    await sendHandler(
+      Number(workspaceId),
+      Number(sessionId),
+      text ?? "",
+      images,
+    );
+    return;
+  }
   if (nextSendError !== null) throw new Error(nextSendError);
 }
 
-export async function openSession(): Promise<never> {
+export async function openSession(): Promise<unknown> {
+  if (openHandler !== null) return openHandler();
   throw new Error("the queue test never opens a session");
 }
 
-export async function startSession(): Promise<never> {
+export async function startSession(): Promise<unknown> {
+  if (startHandler !== null) return startHandler();
   throw new Error("the queue test never starts a session");
 }
 
-export async function subscribeAgentEvents(): Promise<() => void> {
-  return () => {};
+export async function subscribeAgentEvents(
+  handler: (envelope: { sessionId: string; event: unknown }) => void,
+): Promise<() => void> {
+  agentEventHandler = handler;
+  return () => {
+    if (agentEventHandler === handler) agentEventHandler = null;
+  };
 }
 
 export async function getSettings(): Promise<never> {

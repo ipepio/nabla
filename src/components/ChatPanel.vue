@@ -1719,15 +1719,20 @@ async function handleSend() {
   inFlightIntents.value = turn.intents.length;
   panelError.value = null;
   try {
+    // `ensureSession` returns the session this send is addressed to, even if
+    // the human switches conversations while it is being created. Keep that
+    // destination explicit so the prompt and its draft never move to whichever
+    // session happens to be active when an await resumes.
     const current = await ensureSession();
     if (current === null) return;
+    const destinationKey = draftKeyFor(current.sessionId, current.workspaceId);
     // The session exists now, so the draft (and its images) live under its key.
     // Moving them keeps the previews on screen while the send is in flight and
     // keeps a rejected send's images with the text that is still in the composer.
-    moveAttachments(originKey, draftKey.value);
+    moveAttachments(originKey, destinationKey);
     if (isSessionSpawning(current.sessionId)) {
       enqueuePrompt(current.sessionId, wireText, current.workspaceId, attached, display);
-      forgetSentDraft(originKey);
+      forgetSentDraft(originKey, destinationKey);
       return;
     }
     await sendUserTurn(
@@ -1737,7 +1742,7 @@ async function handleSend() {
       attached,
       display,
     );
-    forgetSentDraft(originKey);
+    forgetSentDraft(originKey, destinationKey);
   } catch (cause) {
     // The composer keeps the text and the images: a prompt that never left is
     // still the human's to resend.
@@ -1758,11 +1763,19 @@ async function handleSend() {
  * was created during the send, so the text and the images were typed under the
  * workspace key and now live under the session's.
  */
-function forgetSentDraft(originKey: string | null): void {
-  const sessionKey = draftKey.value;
-  draft.clear(originKey);
+function forgetSentDraft(
+  originKey: string | null,
+  destinationKey: string | null,
+): void {
+  if (destinationKey !== null && draftKey.value === destinationKey) {
+    draft.clear(originKey, destinationKey);
+  } else {
+    // The human moved to another conversation while the send was in flight:
+    // the browser holds that conversation's draft, so only the sent keys go.
+    draft.forget(originKey, destinationKey);
+  }
   clearAttachments(originKey);
-  clearAttachments(sessionKey);
+  clearAttachments(destinationKey);
 }
 
 /**

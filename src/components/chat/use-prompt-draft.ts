@@ -68,6 +68,12 @@ export interface PromptDraft {
    * `nabla.draft.new.<workspaceId>` must go with the one under the new session id.
    */
   clear: (...alsoForget: Array<string | null>) => void;
+  /**
+   * Forgets stored drafts without touching the composer on screen. Used when a
+   * send settles after the human switched to another conversation: the sent
+   * draft's keys go, the newly visible draft is untouched.
+   */
+  forget: (...keys: Array<string | null>) => void;
 }
 
 /**
@@ -176,8 +182,22 @@ export function usePromptDraft(
     }
   }
 
+  function forget(...keys: Array<string | null>): void {
+    for (const target of keys) {
+      if (target === null) continue;
+      // A pending write for that key belongs to the draft being forgotten.
+      if (armedKey === target) {
+        armedKey = null;
+        armedText = "";
+        cancel();
+      }
+      if (loadedFromKey === target) loadedFromKey = null;
+      forgetDraft(target);
+    }
+  }
+
   // Leaving the panel is not a reason to lose the last keystrokes.
   onScopeDispose(writeArmed);
 
-  return { text, clear };
+  return { text, clear, forget };
 }

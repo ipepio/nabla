@@ -476,19 +476,12 @@ watch(activeSessionId, (_, previous) => {
 
 /**
  * Sessions whose transcript has already been read. Kept beside the buffers (not
- * inside them) so the buffer stays exactly the shape the panel renders and a
- * refresh of the same session does not re-read the file.
+ * inside them) so the buffer stays exactly the shape the panel renders and
+ * returning to a session does not re-read pi's file. (A session created in this
+ * run starts here too: its conversation arrives live, there is nothing older to
+ * read back.)
  */
 const transcriptSeeded = new Set<string>();
-
-/**
- * Sessions whose first paint came from their stored preview rather than from
- * pi's JSONL file. It is the precedence mark: a preview is only painted when Rust
- * has confirmed pi's file has not outgrown it (see `loadSessionPreview`), so the
- * file read must never overwrite what the preview already showed — including the
- * reasoning the file never stored.
- */
-const previewPainted = new Set<string>();
 
 /**
  * Bumped when a session is created or the selection is dropped: the index gained
@@ -546,6 +539,65 @@ function markLive(sessionId: string, status: RuntimeStatus): void {
   liveIds.value = live
     ? [...liveIds.value, sessionId]
     : liveIds.value.filter((id) => id !== sessionId);
+}
+
+/**
+ * Revision of each session's runtime status. Every authoritative status write —
+ * an event, an explicit stop confirmation, or a command answer — bumps it.
+ * Async command answers capture the revision before their IPC round-trip and
+ * apply only when it is unchanged: an event that landed meanwhile (a stop, a
+ * crash with its error) is newer than the snapshot the command returns.
+ */
+const statusRevisions = new Map<string, number>();
+
+function statusRevisionOf(sessionId: string): number {
+  return statusRevisions.get(sessionId) ?? 0;
+}
+
+function bumpStatusRevision(sessionId: string): void {
+  statusRevisions.set(sessionId, statusRevisionOf(sessionId) + 1);
+}
+
+/** Writes an authoritative runtime status and records its new revision. */
+function writeRuntimeStatus(
+  sessionId: string,
+  buffer: SessionBuffer,
+  status: RuntimeStatus,
+  error?: string | null,
+): void {
+  buffer.status = status;
+  if (error !== undefined) buffer.error = error;
+  bumpStatusRevision(sessionId);
+  markLive(sessionId, status);
+}
+
+/**
+ * Applies a command's runtime snapshot unless a newer status write happened
+ * while the IPC round-trip was in flight. A stale answer changes nothing (no
+ * revival of a stopped/crashed session, no clearing of a newer crash error).
+ * An otherwise current answer still never downgrades a live status back to
+ * `spawning`: the detached boot can report ready before the command answers.
+ */
+function adoptCommandStatus(
+  sessionId: string,
+  buffer: SessionBuffer,
+  next: RuntimeStatus,
+  revision: number,
+  clearError = false,
+): { status: RuntimeStatus; applied: boolean } {
+  if (statusRevisionOf(sessionId) !== revision) {
+    return { status: buffer.status ?? next, applied: false };
+  }
+  let status = next;
+  const current = buffer.status;
+  if (next === "spawning" && current !== null && isLive(current)) {
+    status = current;
+  }
+  buffer.status = status;
+  if (clearError) buffer.error = null;
+  bumpStatusRevision(sessionId);
+  markLive(sessionId, status);
+  return { status, applied: true };
 }
 
 /**
@@ -976,6 +1028,31 @@ function settleQueuedMessage(
 const draining = new Map<string, Promise<void>>();
 
 /**
+ * Sessions whose a drain was requested while a queued send was still waiting
+ * for its IPC answer (a turn ended during that round-trip). Replayed once that
+ * send unlocks — and only after a successful send; a failed send puts its prompt
+ * back at the front of the queue and waits for the next turn instead.
+ */
+const drainDeferred = new Set<string>();
+
+/**
+ * Sessions whose accepted prompt is waiting for its run to start (`agent_start`,
+ * `turn_start` or the first stream/tool frame). An older run's trailing
+ * `agent_end` still arrives around a queued drain or a quick follow-up send; it
+ * belongs to the previous turn and must not clear the busy flag or close the
+ * new turn. Cleared on the new run's first event and on any terminal exit/stop.
+ */
+const awaitingRunStart = new Set<string>();
+
+/**
+ * Sessions whose terminal `turn_end` has not yet been followed by the matching
+ * `agent_end`. pi closes one run with both frames, in that order, so this is
+ * what tells a trailing `agent_end` apart from the legitimate final frame of a
+ * new run — only the former may be ignored.
+ */
+const agentEndDue = new Set<string>();
+
+/**
  * Queue entries that were already handed to pi, per session. Belt to the
  * `draining` guard: duplicate frames (or a stale listener from a hot reload)
  * must never send the same prompt twice, which is what looked like a loop.
@@ -1257,7 +1334,14 @@ function clearQuestions(sessionId: string, buffer: SessionBuffer): void {
  * process itself (see `QueuedPrompt.awaitingProcess`).
  */
 function drainQueue(sessionId: string, buffer: SessionBuffer): void {
-  if (draining.has(sessionId)) return;
+  if (draining.has(sessionId)) {
+    drainDeferred.add(sessionId);
+    return;
+  }
+  // Only an idle session may start the next queued turn: status churn or a
+  // terminal frame that raced the previous send must not talk over work that is
+  // still running.
+  if (buffer.busy) return;
   const workspaceId = buffer.workspaceId;
   if (workspaceId === null) return;
   const head = buffer.queue[0];
@@ -1277,30 +1361,47 @@ function drainQueue(sessionId: string, buffer: SessionBuffer): void {
   settledQueueIds.set(sessionId, sent);
   if (sent.has(next.id)) return;
   sent.add(next.id);
-  const send = sendQueuedTurn(sessionId, buffer, workspaceId, next).finally(() => {
-    draining.delete(sessionId);
-  });
+  const send = sendQueuedTurn(sessionId, buffer, workspaceId, next).then(
+    (sent) => {
+      draining.delete(sessionId);
+      const deferred = drainDeferred.delete(sessionId);
+      if (sent && deferred) drainQueue(sessionId, buffer);
+    },
+    () => {
+      // A failed send already put its prompt back at the front; retrying now
+      // would loop on the same failure, so only clear the lock and wait.
+      draining.delete(sessionId);
+      drainDeferred.delete(sessionId);
+    },
+  );
   draining.set(sessionId, send);
 }
 
 /**
- * Sends one dequeued prompt. Its transcript entry is already there (minted at
- * enqueue time), so this only clears the pending mark once pi has accepted it —
- * never appending the turn a second time.
+ * Sends one dequeued prompt. Its transcript entry is minted at enqueue time and
+ * settled into the visible conversation before the bridge is asked, so a slow
+ * IPC round-trip or a session switch during the drain never hides a prompt that
+ * already left the queue strip. A failure rolls the entry back to the queue
+ * (front, with its id intact so a retry does not duplicate it) and records the
+ * reason on the session's error field, which the panel already renders.
  *
  * The session is marked working before the bridge is asked: an accepted prompt is
- * work even while pi produces no event at all. A failure clears the flag again,
- * puts the prompt back at the front of the queue (transcript entry and pending
- * mark intact, so nothing the human typed is lost) and records the reason on the
- * session's error field, which the panel already renders.
+ * work even while pi produces no event at all.
  */
 async function sendQueuedTurn(
   sessionId: string,
   buffer: SessionBuffer,
   workspaceId: number,
   entry: QueuedPrompt,
-): Promise<void> {
+): Promise<boolean> {
+  const previousTurnId = buffer.turnId;
+  // The drained prompt becomes the visible turn immediately, exactly like a
+  // direct send: a slow IPC round-trip or a switch to another session must not
+  // hide a prompt that already left the queue strip. A failure below rolls it
+  // back to the waiting queue with its pending state intact.
+  settleQueuedMessage(sessionId, buffer, entry);
   buffer.busy = true;
+  awaitingRunStart.add(sessionId);
   try {
     await sendPrompt(
       workspaceId,
@@ -1310,21 +1411,24 @@ async function sendQueuedTurn(
     );
   } catch (cause) {
     buffer.busy = false;
+    awaitingRunStart.delete(sessionId);
+    dropTranscriptMessage(buffer, entry.id);
+    buffer.turnId = previousTurnId;
     // Allow this entry to be retried on the next drain instead of silently
     // dropping it as already settled.
     settledQueueIds.get(sessionId)?.delete(entry.id);
     buffer.queue.unshift(entry);
     buffer.error = commandErrorMessage(cause);
     debugLog(`store drain: send failed, prompt put back (${buffer.queue.length} waiting)`);
-    return;
+    return false;
   }
   debugLog(
     `store drain: sent one queued prompt (${buffer.queue.length} still waiting, awaitingProcess=${entry.awaitingProcess})`,
   );
-  settleQueuedMessage(sessionId, buffer, entry);
   // The drawer sorts by activity, so a queued turn is activity too — of this
   // session's workspace, which is the only list whose order it can move.
   sessionRefresh.note(workspaceId);
+  return true;
 }
 
 function findTool(buffer: SessionBuffer, toolCallId: string) {
@@ -1474,13 +1578,30 @@ function finishTurn(sessionId: string, buffer: SessionBuffer): void {
 /** Applies one forwarded pi event to the buffer of the session it belongs to. */
 function applyEvent(sessionId: string, event: AgentEvent): void {
   const buffer = ensureBuffer(sessionId);
+  // A trailing `agent_end` from the previous run can arrive after a queued
+  // prompt was already handed to pi (or after a quick follow-up send). It is
+  // ignored only when a terminal `turn_end` is still waiting for its own
+  // `agent_end`; the legitimate final `agent_end` of the new run still closes
+  // it. The first event of the new run clears the latch; stops and exits clear
+  // it too.
+  if (
+    event.type !== "agent_end" &&
+    event.type !== "process_status" &&
+    event.type !== "process_exit"
+  ) {
+    awaitingRunStart.delete(sessionId);
+  }
+  const staleAgentEnd =
+    event.type === "agent_end" &&
+    awaitingRunStart.has(sessionId) &&
+    agentEndDue.has(sessionId);
   // Busy is "the agent is working for this session", not "a process exists":
   // agent/turn starts, streaming and tool activity raise it; only a terminal
   // `turn_end`, `agent_end`, `process_exit`, or a stopped/crashed process
   // lowers it. Intermediate `turn_end` frames (`stopReason: "toolUse"`) keep
   // `busy` raised so the Stop button and live activity stay steady between steps.
   const nextBusy = nextBusyForEvent(event);
-  if (nextBusy !== null) {
+  if (nextBusy !== null && !(staleAgentEnd && nextBusy === false)) {
     buffer.busy = nextBusy;
   }
   switch (event.type) {
@@ -1599,35 +1720,43 @@ function applyEvent(sessionId: string, event: AgentEvent): void {
       recordInterruption(buffer, event.stopReason, event.errorMessage);
       flushStreaming(sessionId, buffer);
       attachTurnMetrics(sessionId, buffer, event.message);
+      // pi sends `agent_end` right after this frame; remember it so a new send
+      // that lands in between is not mistaken for that trailing frame.
+      agentEndDue.add(sessionId);
       finishTurn(sessionId, buffer);
       return;
     case "agent_end":
+      agentEndDue.delete(sessionId);
+      if (staleAgentEnd) return;
+      awaitingRunStart.delete(sessionId);
       flushStreaming(sessionId, buffer);
       attachTurnMetrics(sessionId, buffer);
       finishTurn(sessionId, buffer);
       return;
     case "process_status": {
       const previous = buffer.status;
-      buffer.status = event.status;
-      buffer.error = event.error ?? null;
-      markLive(sessionId, event.status);
+      writeRuntimeStatus(sessionId, buffer, event.status, event.error ?? null);
       // S3: a question only exists while the process that asked it is alive. pi
       // stays blocked on an answer that can no longer arrive, so the question
       // settles as cancelled instead of waiting for a human who cannot be heard.
       if (event.status === "stopped" || event.status === "crashed") {
+        awaitingRunStart.delete(sessionId);
+        agentEndDue.delete(sessionId);
         clearQuestions(sessionId, buffer);
       }
       // A prompt typed while pi was still booting waits in the queue (its stdin
       // does not exist yet). The transition into a live process is what drains
       // it, so the prompt the human typed into a session that was still starting
       // goes out on its own instead of waiting for a turn that never began.
-      if (previous !== event.status && isLive(event.status)) {
+      if (!isLive(previous ?? "stopped") && isLive(event.status)) {
         drainQueue(sessionId, buffer);
       }
       return;
     }
     case "process_exit":
       buffer.exitCode = event.code ?? null;
+      awaitingRunStart.delete(sessionId);
+      agentEndDue.delete(sessionId);
       // The question bridge dies with the child (S3): no process, no answer.
       clearQuestions(sessionId, buffer);
       liveIds.value = liveIds.value.filter((id) => id !== sessionId);
@@ -1676,64 +1805,137 @@ function dtoFromSummary(
 }
 
 /**
- * Seeds a buffer with the history pi already has on disk (S3).
- *
- * This is also where the preview-vs-file precedence is enforced, at the only place
- * that could overwrite one with the other: a session that painted from its preview
- * keeps it. Rust only hands a preview back when pi's file has not outgrown that
- * snapshot (`load_session_preview`), so the file has nothing newer to add — and it
- * never carried the turn's reasoning, which is the whole reason the preview exists.
- * When no preview was painted, this behaves exactly as it did before previews
- * existed.
+ * Whether a persisted message and a live UI message describe the same turn.
+ * Plain text matches verbatim. A user turn carrying images may be labelled by
+ * the UI (`text\nImages: N`) while pi's JSONL stores only the raw text, so the
+ * image count and the base text are compared as well.
  */
-function seedTranscript(
+function matchesIncoming(
+  incoming: { role: TranscriptRole; text: string; images?: readonly unknown[] },
+  live: ChatMessage,
+): boolean {
+  if (incoming.role !== live.role) return false;
+  if (incoming.text === live.text) return true;
+  const incomingImages = incoming.images?.length ?? 0;
+  const liveImages = live.images?.length ?? 0;
+  if (incoming.role === "user" && incomingImages > 0 && liveImages === incomingImages) {
+    return (
+      incoming.text === "" ||
+      live.text === incoming.text ||
+      live.text.startsWith(`${incoming.text}\n`)
+    );
+  }
+  return false;
+}
+
+/**
+ * Reconciles persisted history into a session's live buffer without replacing
+ * what is already there (S3/S4).
+ *
+ * `incoming` is chronological and may be older than the buffer (first paint),
+ * or end with the turn that is still only optimistic in the buffer. Only that
+ * boundary overlap is deduplicated, and live objects are kept — ids, reasoning,
+ * metrics — so Vue keys and open disclosures survive while older history is
+ * prepended. Distinct repeated prompts stay separate. New entries get an id
+ * here, at the one place message ids are minted.
+ */
+function findBoundaryOverlap<T extends { role: TranscriptRole; text: string; images?: readonly unknown[] }>(
+  incoming: readonly T[],
+  live: readonly ChatMessage[],
+): number {
+  const max = Math.min(incoming.length, live.length);
+  for (let size = max; size > 0; size -= 1) {
+    let matched = true;
+    for (let offset = 0; offset < size; offset += 1) {
+      const item = incoming[incoming.length - size + offset];
+      const candidate = live[offset];
+      if (
+        item === undefined ||
+        candidate === undefined ||
+        !matchesIncoming(item, candidate)
+      ) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return size;
+  }
+  return 0;
+}
+
+function mergeIncomingHistory<T extends { role: TranscriptRole; text: string; images?: readonly unknown[] }>(
+  buffer: SessionBuffer,
+  incoming: readonly T[],
+  make: (item: T, index: number) => ChatMessage,
+): void {
+  if (incoming.length === 0) return;
+  const live = buffer.transcript;
+  if (live.length === 0) {
+    buffer.transcript = incoming.map((item, index) => make(item, index));
+    return;
+  }
+  // Only a confirmed overlap at the boundary is a duplicate: the tail of the
+  // persisted history must equal the head of what is already live. Matching
+  // repeated text anywhere would erase distinct prompts (an older "hello" and
+  // its reply must stay before a new live "hello").
+  const overlap = findBoundaryOverlap(incoming, live);
+  const older =
+    overlap === 0 ? incoming : incoming.slice(0, incoming.length - overlap);
+  buffer.transcript = [...older.map((item, index) => make(item, index)), ...live];
+}
+
+/** Converts one pi JSONL line into a UI transcript entry with a stable id. */
+function chatMessageFromTranscript(
+  sessionId: string,
+  message: TranscriptMessage,
+  idx: number,
+  history: readonly TranscriptMessage[],
+): ChatMessage {
+  const entry: ChatMessage = {
+    id: nextMessageId(sessionId),
+    role: message.role,
+    text: message.text,
+    at: message.at,
+  };
+  if (message.images !== undefined && message.images.length > 0) {
+    entry.images = message.images;
+  }
+  if (message.role === "assistant" && message.usage) {
+    const u = message.usage;
+    const metrics: ResponseMetrics = {
+      inputTokens: u.inputTokens,
+      outputTokens: u.outputTokens,
+      ...(u.cacheReadTokens > 0 ? { cacheReadTokens: u.cacheReadTokens } : {}),
+      ...(u.reasoningTokens > 0 ? { reasoningTokens: u.reasoningTokens } : {}),
+      totalTokens: u.totalTokens,
+      ...(u.costUsd > 0 ? { costUsd: u.costUsd } : {}),
+    };
+    const prev = idx > 0 ? history[idx - 1] : undefined;
+    const startMs = prev ? parseTimestampMs(prev.at) : null;
+    const endMs = parseTimestampMs(message.at);
+    if (startMs !== null && endMs !== null) {
+      const diff = endMs - startMs;
+      if (diff >= 100 && diff <= 3_600_000) {
+        metrics.durationMs = diff;
+        if (u.outputTokens > 0) {
+          metrics.tokensPerSecond = u.outputTokens / (diff / 1000);
+        }
+      }
+    }
+    entry.metrics = metrics;
+  }
+  return entry;
+}
+
+/** Seeds or reconciles a buffer with the history pi already has on disk (S3). */
+function reconcileTranscript(
   sessionId: string,
   buffer: SessionBuffer,
   history: TranscriptMessage[],
 ): void {
-  if (previewPainted.has(sessionId)) return;
-  if (history.length === 0) return;
-  // pi's lines carry no id and no reasoning (it never stored them for us), so
-  // each one gets a handle here: the panel needs a stable key per message.
-  const seeded: ChatMessage[] = history.map((message, idx) => {
-    const entry: ChatMessage = {
-      id: nextMessageId(sessionId),
-      role: message.role,
-      text: message.text,
-      at: message.at,
-    };
-    if (message.images !== undefined && message.images.length > 0) {
-      entry.images = message.images;
-    }
-    if (message.role === "assistant" && message.usage) {
-      const u = message.usage;
-      const metrics: ResponseMetrics = {
-        inputTokens: u.inputTokens,
-        outputTokens: u.outputTokens,
-        ...(u.cacheReadTokens > 0 ? { cacheReadTokens: u.cacheReadTokens } : {}),
-        ...(u.reasoningTokens > 0 ? { reasoningTokens: u.reasoningTokens } : {}),
-        totalTokens: u.totalTokens,
-        ...(u.costUsd > 0 ? { costUsd: u.costUsd } : {}),
-      };
-      const prev = idx > 0 ? history[idx - 1] : undefined;
-      const startMs = prev ? parseTimestampMs(prev.at) : null;
-      const endMs = parseTimestampMs(message.at);
-      if (startMs !== null && endMs !== null) {
-        const diff = endMs - startMs;
-        if (diff >= 100 && diff <= 3_600_000) {
-          metrics.durationMs = diff;
-          if (u.outputTokens > 0) {
-            metrics.tokensPerSecond = u.outputTokens / (diff / 1000);
-          }
-        }
-      }
-      entry.metrics = metrics;
-    }
-    return entry;
-  });
-  // History goes in front: anything already in the buffer arrived live while
-  // the file was being read and is newer than what the file holds.
-  buffer.transcript = [...seeded, ...buffer.transcript];
+  mergeIncomingHistory(buffer, history, (message, index) =>
+    chatMessageFromTranscript(sessionId, message, index, history),
+  );
 }
 
 // ── the session preview: first paint before pi boots ─────────────────────────
@@ -1751,18 +1953,18 @@ interface PreviewPaint {
   painted: boolean;
   /**
    * The file read `paintPreview` already did when an image-bearing snapshot
-   * could not be hydrated. `seedTranscript` must use it instead of a second read.
+   * could not be hydrated. The caller must reconcile it instead of a second read.
    */
   history: TranscriptMessage[] | null;
 }
 
-/** Paints preview turns in front of anything that arrived live while reading. */
+/** Reconciles preview turns into a buffer without replacing live messages. */
 function paintPreviewTurns(
   sessionId: string,
   buffer: SessionBuffer,
   turns: readonly HydratedPreviewMessage[],
 ): void {
-  const seeded: ChatMessage[] = turns.map((message) => {
+  mergeIncomingHistory(buffer, turns, (message) => {
     const entry: ChatMessage = {
       id: nextMessageId(sessionId),
       role: message.role,
@@ -1779,10 +1981,6 @@ function paintPreviewTurns(
     }
     return entry;
   });
-  // Painted in front, like the file's history: anything already in the buffer
-  // arrived live and is newer than any snapshot.
-  buffer.transcript = [...seeded, ...buffer.transcript];
-  previewPainted.add(sessionId);
 }
 
 /** A snapshot turn without its images: the text/reasoning fast path. */
@@ -1804,9 +2002,10 @@ function withoutImages(
  * The precedence rule starts here and is decided by Rust: a preview comes back
  * only when pi's JSONL file has not outgrown the snapshot (`load_session_preview`),
  * so a painted preview is *at least as fresh as the file* and, unlike the file, it
- * carries each turn's reasoning. `seedTranscript` then leaves it alone. When the
+ * carries each turn's reasoning. Live turns already in the buffer stay untouched;
+ * reconciliation adds only what the snapshot has and the buffer does not. When the
  * preview is absent, unusable or stale, nothing is painted and the file fills the
- * buffer exactly as it did before previews existed.
+ * gap exactly as it did before previews existed.
  *
  * A text-only snapshot still paints without touching the disk. Only a snapshot
  * marked `hasImages` reads pi's file first: the marker says the conversation has
@@ -1919,9 +2118,11 @@ export async function selectSession(session: SessionSummary): Promise<void> {
   // few rows of SQLite, while pi's file is a disk read and the spawn is seconds.
   // This is the fix for "click a session and nothing happens for seconds".
   const loadTranscript = (async () => {
+    // Already read once: returning to a session reconciles nothing new from
+    // disk, so it must not trigger a full re-read of pi's file.
     if (transcriptSeeded.has(sessionId)) return;
     // One paint per session even when two selections race: the first one is
-    // already reading, and a second would seed the same turns twice.
+    // already reading, and a second would reconcile the same turns twice.
     if (transcriptLoading.has(sessionId)) return;
     // Marked before the first await, so the panel shows the conversation shell
     // instead of flashing the brand empty state while the preview is read.
@@ -1929,15 +2130,13 @@ export async function selectSession(session: SessionSummary): Promise<void> {
     try {
       // Paint first and immediately: the preview is a few rows of SQLite, while
       // pi's file is a disk read. Whichever lands, the conversation is on screen
-      // before the (slow) spawn below even starts.
+      // before the (slow) spawn below even starts. Reconciliation keeps any
+      // optimistic turn already sent into the buffer: matching persisted lines
+      // are not duplicated and the live message (id, reasoning, metrics) stays.
       const preview = await paintPreview(sessionId, buffer);
-      // Skip the full JSONL disk read when a fresh preview already painted:
-      // `seedTranscript` would discard it anyway (`previewPainted.has(sessionId)`).
       if (!preview.painted) {
         const history = preview.history ?? (await sessionTranscript(sessionId));
-        // `seedTranscript` owns the precedence rule: it leaves a painted preview
-        // alone, and fills the gap when there was none.
-        seedTranscript(sessionId, buffer, history);
+        reconcileTranscript(sessionId, buffer, history);
       }
       transcriptSeeded.add(sessionId);
     } catch (cause) {
@@ -1963,20 +2162,29 @@ export async function selectSession(session: SessionSummary): Promise<void> {
     // If the user already switched to another session while `refreshLiveSessions`
     // was in flight, do not spawn a pi child for the abandoned selection.
     if (activeSession.value?.sessionId !== sessionId) return;
+    const revision = statusRevisionOf(sessionId);
     try {
       const opened = await openSession(sessionId);
       // The runtime's answer carries the workspace too; recording it here keeps
       // the open path addressable even for a session the caller described
       // without one.
       ensureBuffer(sessionId, opened.workspaceId);
-      buffer.status = opened.status;
-      buffer.error = null;
-      markLive(sessionId, opened.status);
+      const adopted = adoptCommandStatus(
+        sessionId,
+        buffer,
+        opened.status,
+        revision,
+        true,
+      );
       // The runtime's answer is better than the placeholder; only replace the
       // identity if the human has not moved on to another session meanwhile.
-      if (activeSession.value?.sessionId === sessionId) activeSession.value = opened;
+      if (activeSession.value?.sessionId === sessionId) {
+        activeSession.value = { ...opened, status: adopted.status };
+      }
     } catch (cause) {
-      buffer.error = commandErrorMessage(cause);
+      if (statusRevisionOf(sessionId) === revision) {
+        buffer.error = commandErrorMessage(cause);
+      }
     }
   })();
 
@@ -1999,20 +2207,39 @@ export async function selectSession(session: SessionSummary): Promise<void> {
  * message on, and this module never invents UI state.
  */
 export async function newSession(workspaceId: number): Promise<SessionDto> {
+  // Remember the selection at the click/Enter: if the human moved to another
+  // session while `start_session` was answering, creating this row must not
+  // yank the chat back. The new row still exists and is addressable.
+  const selectionBefore = activeSession.value;
   const started = await startSession(workspaceId);
   const buffer = ensureBuffer(started.sessionId, workspaceId);
-  buffer.status = started.status;
-  buffer.error = null;
+  // The detached boot can emit status events before this IPC answer lands. A
+  // new session has no earlier revision, so any revision already recorded for
+  // it came from an event that is newer than the snapshot `start_session`
+  // returns; never let the answer downgrade or revive that status.
+  const eventRevision = statusRevisionOf(started.sessionId);
+  const currentStatus =
+    eventRevision === 0
+      ? adoptCommandStatus(
+          started.sessionId,
+          buffer,
+          started.status,
+          eventRevision,
+          true,
+        ).status
+      : (buffer.status ?? started.status);
   // `spawning` is not live: nothing is registered under this key yet, so the
   // drawer keeps its dot off until the process really exists.
-  markLive(started.sessionId, started.status);
+  markLive(started.sessionId, currentStatus);
   // The event stream must be up before the process is: the `ready` transition
   // that drains a prompt typed right now arrives through it.
   void ensureSessionEvents();
   // A session created here has no earlier conversation to read back.
   transcriptSeeded.add(started.sessionId);
-  activeSession.value = started;
-  activeSessionTitle.value = null;
+  if (activeSession.value === selectionBefore) {
+    activeSession.value = { ...started, status: currentStatus };
+    activeSessionTitle.value = null;
+  }
   // The index gained a row in this workspace, so the list that shows it must
   // re-read — one open list, not every one of them (S2 of
   // `drawer-responsiveness-oauth.md`). `sessionGeneration` still marks the shape
@@ -2045,7 +2272,6 @@ export function removeSession(sessionId: string | number): void {
     if (messageId.startsWith(`${key}:`)) reasoningExpanded.delete(messageId);
   }
   transcriptSeeded.delete(key);
-  previewPainted.delete(key);
   transcriptLoading.delete(key);
   liveTimings.delete(key);
   // A row that no longer exists can never be snapshotted again, so its stored
@@ -2055,6 +2281,10 @@ export function removeSession(sessionId: string | number): void {
   // keep a later session with the same id from draining its own queue.
   draining.delete(key);
   settledQueueIds.delete(key);
+  awaitingRunStart.delete(key);
+  agentEndDue.delete(key);
+  drainDeferred.delete(key);
+  statusRevisions.delete(key);
   liveIds.value = liveIds.value.filter((id) => id !== key);
   if (activeSession.value?.sessionId === key) {
     activeSession.value = null;
@@ -2094,15 +2324,18 @@ export async function sendUserTurn(
   // the queue until it reports live — the same drain that carries a prompt
   // typed while a session spawns. Stop is a pause, not a dead end.
   if (!liveIds.value.includes(sessionId)) {
+    const revision = statusRevisionOf(sessionId);
     const opened = await openSession(sessionId);
     // Record status before enqueuing so `enqueuePrompt` marks `awaitingProcess`
-    // accurately. If a `ready` event already landed while `openSession` awaited,
-    // keep `ready` and proceed directly to sending.
-    if (buffer.status !== "ready" || opened.status !== "spawning") {
-      buffer.status = opened.status;
-    }
-    markLive(sessionId, buffer.status);
-    if (buffer.status === "spawning") {
+    // accurately. If a newer status event landed while `openSession` awaited,
+    // its revision wins over this snapshot.
+    const status = adoptCommandStatus(
+      sessionId,
+      buffer,
+      opened.status,
+      revision,
+    ).status;
+    if (status === "spawning") {
       enqueuePrompt(sessionId, prompt, workspaceId, images, display);
       return;
     }
@@ -2114,10 +2347,12 @@ export async function sendUserTurn(
     images,
   );
   buffer.busy = true;
+  awaitingRunStart.add(sessionId);
   try {
     await sendPrompt(workspaceId, Number(sessionId), prompt, images);
   } catch (cause) {
     buffer.busy = false;
+    awaitingRunStart.delete(sessionId);
     dropTranscriptMessage(buffer, id);
     throw cause;
   }
@@ -2138,14 +2373,15 @@ export function recordSessionStatus(
   error: string | null,
 ): void {
   const buffer = ensureBuffer(sessionId);
-  buffer.status = status;
-  buffer.error = error;
+  writeRuntimeStatus(sessionId, buffer, status, error);
   if (status === "stopped" || status === "crashed") {
     // A session that is stopped or crashed is not working, and every pending
     // question became unanswerable with the process that asked it (S3): pi stays
     // blocked on an answer that can never arrive, so each one settles as
     // cancelled instead of disappearing.
     buffer.busy = false;
+    awaitingRunStart.delete(sessionId);
+    agentEndDue.delete(sessionId);
     clearQuestions(sessionId, buffer);
   } else if (buffer.busy) {
     // S2 of `turn-continuity.md`: the stop settled and the session survived (a
@@ -2164,5 +2400,4 @@ export function recordSessionStatus(
     // what gives the composer back instead of leaving a card nobody can close.
     clearQuestions(sessionId, buffer);
   }
-  markLive(sessionId, status);
 }
