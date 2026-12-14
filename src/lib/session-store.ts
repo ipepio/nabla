@@ -46,6 +46,7 @@ import {
   isShellTool,
   mergeToolName,
 } from "./tool-details";
+import { indexedTool } from "./tool-index";
 import {
   forgetSavedPreview,
   savePreviewOnce,
@@ -1432,7 +1433,7 @@ async function sendQueuedTurn(
 }
 
 function findTool(buffer: SessionBuffer, toolCallId: string) {
-  return buffer.tools.find((entry) => entry.toolCallId === toolCallId);
+  return indexedTool(buffer.tools, toolCallId);
 }
 
 /**
