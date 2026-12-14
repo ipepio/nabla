@@ -409,7 +409,10 @@ const props = defineProps<{ configured: string[] }>();
  * lists and its open editor re-reads the models: nothing is guessed here, the
  * file is simply read again.
  */
-const emit = defineEmits<{ signedIn: [provider: string] }>();
+const emit = defineEmits<{
+  signedIn: [provider: string];
+  accountChanged: [];
+}>();
 
 /** Inline failures per provider: a rejected call keeps its reason on its row. */
 const errors = ref<Record<string, string>>({});
@@ -836,6 +839,8 @@ async function confirmSignOut() {
     setRowError(provider, commandErrorMessage(cause));
   } finally {
     signingOut.value = null;
+    // Even a failed logout may have cleared the account: invalidate usage.
+    emit("accountChanged");
   }
 }
 

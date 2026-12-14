@@ -156,6 +156,33 @@ be stated once:
 See `tests/session-refresh.test.ts`, `tests/subagent-batch.test.ts` and the Rust manifest scan and
 workspace guard tests in `src-tauri/src/commands.rs`.
 
+## Usage snapshot — one shared cache, one timer
+
+The usage popover (header pill and empty-state corner control) shows provider quotas and local token/cost
+totals. Both surfaces read the same module-scope store in `src/lib/usage-store.ts`; neither component owns
+a copy or calls the command on mount/open. `main.ts` prefetches once after the first paint, and opening the
+popover only calls `ensureUsageLoaded()` so a fresh snapshot costs no scan, a cold cache fills, and an
+in-flight prefetch is joined.
+
+- **One timer, every five minutes, only while visible.** `startUsagePolling()` is idempotent and owns the
+  single timer and visibility listener. A hidden document cancels its timer and a tick that slips through
+  does no work; returning visible resumes when due. `stopUsagePolling()` exists for HMR disposal and tests.
+- **Manual refresh coalesces.** `refreshUsage()` joins any read already on its way. A failure keeps the
+  previous snapshot on screen and sets `usageError`; a successful newer answer replaces it and clears the
+  error.
+- **Stale replies are discarded.** `invalidateUsageSnapshot()` bumps the cache epoch and detaches the
+  in-flight read, so a late answer from before an account change can neither overwrite the new snapshot
+  nor set the error.
+- **Account and endpoint changes invalidate.** Subscription sign-in/sign-out, provider API-key changes,
+  provider add/remove, and provider-usage config save/delete call `invalidateUsageSnapshot()` and trigger
+  a background refresh.
+- **No loading screen, no persistent copy.** A cold open shows a meaningful empty state with an
+  accessible `role="status"` announcement; a loaded popover shows the snapshot timestamp and keeps the
+  previous data visible beside any error. The snapshot lives in memory only — never `localStorage`,
+  `sessionStorage` or SQLite.
+
+Pinned by `tests/usage-store.test.ts`.
+
 ## Document synchronization
 
 The visible editor polls every 1.5 seconds. `doc_read` returns null for a matching revision, without

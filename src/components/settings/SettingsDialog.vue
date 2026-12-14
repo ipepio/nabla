@@ -182,6 +182,7 @@ import {
   providerModels,
   providerModelsError,
 } from "@/lib/provider-models";
+import { invalidateUsageSnapshot, refreshUsage } from "@/lib/usage-store";
 import type { ThemeMode } from "@/lib/theme";
 const AccountsSection = defineAsyncComponent(() => import("./AccountsSection.vue"));
 const McpSection = defineAsyncComponent(() => import("./McpSection.vue"));
@@ -555,9 +556,17 @@ async function refreshProviderData(): Promise<void> {
  * guessed from the login itself. The forced catalogue read is also what hands the
  * new models to the chat's picker, which renders the same shared list.
  */
+function refreshUsageAfterAccountChange(): void {
+  // Quotas belong to the account and endpoint that produced them: drop the old
+  // epoch and collect a fresh snapshot in the background.
+  invalidateUsageSnapshot();
+  void refreshUsage();
+}
+
 function handleSignedIn() {
   editorRefresh.value += 1;
   void refreshProviderData();
+  refreshUsageAfterAccountChange();
 }
 
 /**
@@ -833,6 +842,7 @@ async function handleSaveKey() {
       entry.id === summary.id ? summary : entry,
     );
     void refreshModels({ force: true });
+    refreshUsageAfterAccountChange();
     closeKeyEditor();
   } catch (cause) {
     // A rejected key keeps the editor open with what was typed.
@@ -887,6 +897,7 @@ async function confirmRemove() {
     }
     const removed = await deleteProvider(target.id);
     await refreshProviderData();
+    refreshUsageAfterAccountChange();
     if (!removed) {
       // The entry was already gone from the file: report it instead of
       // pretending the removal happened.
@@ -919,6 +930,7 @@ async function confirmRemove() {
 function handleProviderSaved(_summary: ProviderSummary) {
   showProviderForm.value = false;
   void refreshProviderData();
+  refreshUsageAfterAccountChange();
 }
 
 /**
@@ -1924,6 +1936,7 @@ watch(open, (isOpen) => {
               <AccountsSection
                 :configured="configuredProviderIds"
                 @signed-in="handleSignedIn"
+                @account-changed="refreshUsageAfterAccountChange"
               />
               <Separator />
             </template>

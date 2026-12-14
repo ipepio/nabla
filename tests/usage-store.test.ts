@@ -1,0 +1,379 @@
+// Usage snapshot cache (phase 4): one shared snapshot, prefetched at app start,
+// refreshed by one five-minute timer only while visible, coalescing concurrent
+// requests, discarding stale replies, keeping previous data on errors, and
+// invalidating on account changes. Nothing is persisted to web storage.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import type { UsageSnapshot } from "../src/contracts/types.ts";
+
+const projectRoot = pathToFileURL(
+  path.resolve(import.meta.dirname, "..") + path.sep,
+).href;
+const commandsStub = new URL("./support/commands-stub.ts", import.meta.url).href;
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (/^(\.\.?\/)+contracts\/commands$/.test(specifier) || specifier === "@/contracts/commands") {
+      return nextResolve(commandsStub, context);
+    }
+    if (specifier.startsWith("@/")) {
+      const mapped = new URL("src/" + specifier.slice(2), projectRoot);
+      const target = existsSync(fileURLToPath(mapped)) ? mapped.href : `${mapped.href}.ts`;
+      return nextResolve(target, context);
+    }
+    if (!path.extname(specifier) && specifier.startsWith(".")) {
+      const candidate = new URL(specifier + ".ts", context.parentURL);
+      if (existsSync(fileURLToPath(candidate))) {
+        return nextResolve(candidate.href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  USAGE_REFRESH_INTERVAL_MS,
+  ensureUsageLoaded,
+  invalidateUsageSnapshot,
+  prefetchUsage,
+  refreshUsage,
+  startUsagePolling,
+  stopUsagePolling,
+  usageError,
+  usageLoading,
+  usageSettled,
+  usageSnapshot,
+  usageStale,
+} = await import("../src/lib/usage-store.ts");
+const {
+  resetUsageSnapshotCalls,
+  setUsageSnapshot,
+  setUsageSnapshotError,
+  setUsageSnapshotHandler,
+  usageSnapshotCallCount,
+} = await import("./support/commands-stub.ts");
+
+function snapshot(fetchedAt: number, tokens = 10): UsageSnapshot {
+  return {
+    quotas: [],
+    local: [],
+    totalTodayTokens: tokens,
+    totalWeekTokens: tokens,
+    totalTodayCost: 0,
+    totalWeekCost: 0,
+    fetchedAt,
+  };
+}
+
+const SNAP_A = snapshot(1_700_000_000, 100);
+const SNAP_B = snapshot(1_700_000_300, 200);
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function resetStore(): void {
+  stopUsagePolling();
+  invalidateUsageSnapshot();
+  resetUsageSnapshotCalls();
+  usageSnapshot.value = null;
+  usageError.value = null;
+  usageLoading.value = false;
+  usageSettled.value = false;
+  usageStale.value = true;
+}
+
+test("a successful refresh stores the shared snapshot and marks it fresh", async () => {
+  resetStore();
+  setUsageSnapshot(SNAP_A);
+
+  await refreshUsage();
+
+  assert.deepEqual(usageSnapshot.value, SNAP_A);
+  assert.equal(usageError.value, null);
+  assert.equal(usageLoading.value, false);
+  assert.equal(usageSettled.value, true);
+  assert.equal(usageStale.value, false);
+  assert.equal(usageSnapshotCallCount(), 1);
+});
+
+test("opening reuses a fresh snapshot instead of scanning again", async () => {
+  resetStore();
+  setUsageSnapshot(SNAP_A);
+
+  await ensureUsageLoaded();
+  await ensureUsageLoaded();
+  await ensureUsageLoaded();
+
+  assert.equal(usageSnapshotCallCount(), 1);
+  assert.deepEqual(usageSnapshot.value, SNAP_A);
+});
+
+test("account invalidation marks the cache stale and the next open refetches", async () => {
+  resetStore();
+  setUsageSnapshot(SNAP_A);
+  await ensureUsageLoaded();
+
+  invalidateUsageSnapshot();
+  assert.equal(usageStale.value, true);
+  // Never show the previous account's quota in the new account.
+  assert.equal(usageSnapshot.value, null);
+
+  setUsageSnapshot(SNAP_B);
+  await ensureUsageLoaded();
+
+  assert.equal(usageSnapshotCallCount(), 2);
+  assert.deepEqual(usageSnapshot.value, SNAP_B);
+  assert.equal(usageStale.value, false);
+});
+
+test("concurrent refreshes and opens coalesce into one scan", async () => {
+  resetStore();
+  const pending = deferred<UsageSnapshot>();
+  setUsageSnapshotHandler(() => pending.promise);
+
+  const p1 = refreshUsage();
+  const p2 = refreshUsage();
+  const p3 = ensureUsageLoaded();
+  const p4 = refreshUsage();
+
+  assert.equal(usageSnapshotCallCount(), 1);
+  assert.equal(usageLoading.value, true);
+
+  pending.resolve(SNAP_A);
+  await Promise.all([p1, p2, p3, p4]);
+
+  assert.equal(usageSnapshotCallCount(), 1);
+  assert.deepEqual(usageSnapshot.value, SNAP_A);
+  assert.equal(usageLoading.value, false);
+});
+
+test("a failed refresh keeps the previous snapshot and reports the error", async () => {
+  resetStore();
+  setUsageSnapshot(SNAP_A);
+  await refreshUsage();
+
+  setUsageSnapshotError("provider scan failed");
+  await refreshUsage();
+
+  assert.deepEqual(usageSnapshot.value, SNAP_A);
+  assert.equal(usageError.value, "provider scan failed");
+  assert.equal(usageStale.value, true);
+  assert.equal(usageLoading.value, false);
+  assert.equal(usageSnapshotCallCount(), 2);
+
+  setUsageSnapshot(SNAP_B);
+  await refreshUsage();
+
+  assert.deepEqual(usageSnapshot.value, SNAP_B);
+  assert.equal(usageError.value, null);
+  assert.equal(usageStale.value, false);
+});
+
+test("an invalidated stale reply cannot overwrite the newer epoch", async () => {
+  resetStore();
+  const first = deferred<UsageSnapshot>();
+  const second = deferred<UsageSnapshot>();
+  let call = 0;
+  setUsageSnapshotHandler(() => {
+    call += 1;
+    return call === 1 ? first.promise : second.promise;
+  });
+
+  const oldRead = refreshUsage();
+  invalidateUsageSnapshot();
+  const newRead = refreshUsage();
+  assert.equal(usageSnapshotCallCount(), 2);
+
+  second.resolve(SNAP_B);
+  await newRead;
+  assert.deepEqual(usageSnapshot.value, SNAP_B);
+
+  first.resolve(SNAP_A);
+  await oldRead;
+
+  assert.deepEqual(usageSnapshot.value, SNAP_B);
+  assert.equal(usageError.value, null);
+  assert.equal(usageLoading.value, false);
+});
+
+test("a late rejection from an invalidated epoch cannot set the error", async () => {
+  resetStore();
+  const first = deferred<UsageSnapshot>();
+  const second = deferred<UsageSnapshot>();
+  let call = 0;
+  setUsageSnapshotHandler(() => {
+    call += 1;
+    return call === 1 ? first.promise : second.promise;
+  });
+
+  const oldRead = refreshUsage();
+  invalidateUsageSnapshot();
+  const newRead = refreshUsage();
+
+  second.resolve(SNAP_B);
+  await newRead;
+
+  first.reject(new Error("old account failed"));
+  await oldRead;
+
+  assert.deepEqual(usageSnapshot.value, SNAP_B);
+  assert.equal(usageError.value, null);
+  assert.equal(usageLoading.value, false);
+});
+
+test("prefetch starts one five-minute timer and a hidden document does not poll", async () => {
+  resetStore();
+  const scheduled = new Map<number, { fn: () => void; delay: number }>();
+  let nextTimerId = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const globalRecord = globalThis as unknown as Record<string, unknown>;
+  const hadDocument = "document" in globalRecord;
+  const previousDocument = globalRecord.document;
+
+  let visibility: "visible" | "hidden" = "visible";
+  const listeners = new Set<() => void>();
+  const fakeDocument = {
+    get visibilityState() {
+      return visibility;
+    },
+    addEventListener(type: string, fn: () => void) {
+      if (type === "visibilitychange") listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      if (type === "visibilitychange") listeners.delete(fn);
+    },
+  };
+  const setVisibility = (next: "visible" | "hidden"): void => {
+    visibility = next;
+    for (const listener of [...listeners]) listener();
+  };
+
+  globalRecord.document = fakeDocument;
+  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
+    const id = ++nextTimerId;
+    scheduled.set(id, { fn, delay: Number(delay ?? 0) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    scheduled.delete(Number(id));
+  }) as typeof clearTimeout;
+
+  try {
+    setUsageSnapshot(SNAP_A);
+    await prefetchUsage();
+
+    assert.equal(usageSnapshotCallCount(), 1);
+    assert.equal(scheduled.size, 1);
+    const firstTimer = [...scheduled.values()][0]!;
+    assert.equal(firstTimer.delay, USAGE_REFRESH_INTERVAL_MS);
+
+    // Calling start/prefetch again never creates a second timer or a new scan.
+    startUsagePolling();
+    await prefetchUsage();
+    assert.equal(scheduled.size, 1);
+    assert.equal(usageSnapshotCallCount(), 1);
+
+    // The visible timer tick refreshes and arms the single next timer.
+    const firstEntry = [...scheduled.entries()][0]!;
+    scheduled.delete(firstEntry[0]);
+    setUsageSnapshot(SNAP_B);
+    firstEntry[1].fn();
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+    assert.equal(usageSnapshotCallCount(), 2);
+    assert.deepEqual(usageSnapshot.value, SNAP_B);
+    assert.equal(scheduled.size, 1);
+    assert.equal([...scheduled.values()][0]!.delay, USAGE_REFRESH_INTERVAL_MS);
+
+    // Hidden: the scheduled timer is cancelled and a tick that slips through
+    // performs no scan and schedules nothing.
+    setVisibility("hidden");
+    assert.equal(scheduled.size, 0);
+
+    // Make a timer exist, then fire it while hidden without a visibility event.
+    setVisibility("visible");
+    assert.equal(scheduled.size, 1);
+    const hiddenTimerEntry = [...scheduled.entries()][0]!;
+    visibility = "hidden";
+    scheduled.delete(hiddenTimerEntry[0]);
+    hiddenTimerEntry[1].fn();
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 0));
+    assert.equal(usageSnapshotCallCount(), 2);
+    assert.equal(scheduled.size, 0);
+
+    // Becoming visible again resumes on schedule without an immediate scan.
+    setVisibility("visible");
+    assert.equal(scheduled.size, 1);
+    assert.equal(usageSnapshotCallCount(), 2);
+    const resumed = [...scheduled.values()][0]!;
+    assert.ok(resumed.delay > 0 && resumed.delay <= USAGE_REFRESH_INTERVAL_MS);
+
+    stopUsagePolling();
+    assert.equal(scheduled.size, 0);
+    assert.equal(listeners.size, 0);
+  } finally {
+    stopUsagePolling();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    if (hadDocument) {
+      globalRecord.document = previousDocument;
+    } else {
+      delete globalRecord.document;
+    }
+  }
+});
+
+test("usage snapshots stay in memory and never touch web storage", async () => {
+  resetStore();
+  const touched: string[] = [];
+  const globalRecord = globalThis as unknown as Record<string, unknown>;
+  const previousDescriptor = Object.getOwnPropertyDescriptor(
+    globalRecord,
+    "localStorage",
+  );
+  Object.defineProperty(globalRecord, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem(key: string) {
+        touched.push(`get:${key}`);
+        return null;
+      },
+      setItem(key: string) {
+        touched.push(`set:${key}`);
+      },
+      removeItem(key: string) {
+        touched.push(`remove:${key}`);
+      },
+    },
+  });
+
+  try {
+    setUsageSnapshot(SNAP_A);
+    await refreshUsage();
+    assert.deepEqual(usageSnapshot.value, SNAP_A);
+    assert.deepEqual(touched, []);
+  } finally {
+    if (previousDescriptor !== undefined) {
+      Object.defineProperty(globalRecord, "localStorage", previousDescriptor);
+    } else {
+      delete globalRecord.localStorage;
+    }
+  }
+});

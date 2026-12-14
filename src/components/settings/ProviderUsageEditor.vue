@@ -22,6 +22,7 @@ import type {
   ProviderQuotaSnapshot,
   ProviderUsageConfigDraft,
 } from "@/contracts/types";
+import { invalidateUsageSnapshot, refreshUsage } from "@/lib/usage-store";
 
 const props = defineProps<{
   providerId: string;
@@ -58,6 +59,11 @@ const planPath = ref("");
 const unit = ref<"percent" | "usd" | "credits" | "tokens">("percent");
 
 const isNanPreset = computed(() => presetChoice.value === "nan");
+
+function refreshUsageAfterConfigChange(): void {
+  invalidateUsageSnapshot();
+  void refreshUsage();
+}
 
 function applyPresetDefaults(choice: PresetChoice): void {
   presetChoice.value = choice;
@@ -217,6 +223,7 @@ async function handleSave(): Promise<void> {
     hasSecret.value = summary.hasSecret;
     secretDraft.value = "";
     saved.value = true;
+    refreshUsageAfterConfigChange();
   } catch (err) {
     error.value = commandErrorMessage(err);
   } finally {
@@ -235,6 +242,7 @@ async function handleDelete(): Promise<void> {
     testResult.value = null;
     saved.value = false;
     expanded.value = false;
+    refreshUsageAfterConfigChange();
   } catch (err) {
     error.value = commandErrorMessage(err);
   } finally {

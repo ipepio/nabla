@@ -37,6 +37,7 @@ Vue.
 | PDF input | `src-tauri/src/pdf_input.rs` | Local `pdftotext` extraction, page numbering and its bounds (file, pages, characters, time) | OCR, inventing text for a scan, persisting an extraction |
 | Runtime | not created | Spawning/stopping pi sessions, streaming events | Depending on Vue or presentation details |
 | Zoom shortcuts | `src/lib/zoom.ts`, `src/contracts/window.ts`, `src-tauri/src/zoom.rs` | The chord, the step, the range, and which port receives the factor | DOM or Tauri calls outside the ports it is handed |
+| Usage snapshot | `src/lib/usage-store.ts` | The shared in-memory quota/local-usage cache, its app-start prefetch, single visible five-minute refresh timer and account invalidation | Persistent storage or secret handling; Rust owns the scraping and endpoints |
 
 ## Capability placement
 

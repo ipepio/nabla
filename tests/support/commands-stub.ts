@@ -233,3 +233,44 @@ export async function getSettings(): Promise<never> {
 export async function saveSettings(): Promise<never> {
   throw new Error("the queue test never writes settings");
 }
+
+// ── usage snapshot (src/lib/usage-store.ts) ──────────────────────────────────
+
+let nextUsageSnapshot: unknown = null;
+let usageSnapshotError: string | null = null;
+let usageSnapshotHandler: (() => Promise<unknown>) | null = null;
+let usageSnapshotCalls = 0;
+
+export function setUsageSnapshot(snapshot: unknown): void {
+  nextUsageSnapshot = snapshot;
+  usageSnapshotError = null;
+}
+
+export function setUsageSnapshotError(message: string | null): void {
+  usageSnapshotError = message;
+}
+
+/** Takes over `getUsageSnapshot`, for tests that resolve calls out of order. */
+export function setUsageSnapshotHandler(
+  handler: (() => Promise<unknown>) | null,
+): void {
+  usageSnapshotHandler = handler;
+}
+
+export function usageSnapshotCallCount(): number {
+  return usageSnapshotCalls;
+}
+
+export function resetUsageSnapshotCalls(): void {
+  nextUsageSnapshot = null;
+  usageSnapshotError = null;
+  usageSnapshotHandler = null;
+  usageSnapshotCalls = 0;
+}
+
+export async function getUsageSnapshot(): Promise<unknown> {
+  usageSnapshotCalls += 1;
+  if (usageSnapshotHandler !== null) return usageSnapshotHandler();
+  if (usageSnapshotError !== null) throw new Error(usageSnapshotError);
+  return nextUsageSnapshot;
+}

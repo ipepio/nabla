@@ -8,6 +8,7 @@ import { applyWindowMinimums } from "./contracts/window";
 import { rememberBootSettings } from "./lib/boot-settings";
 import { setLocale } from "./lib/i18n";
 import { APP_MIN_HEIGHT, APP_MIN_WIDTH } from "./lib/layout";
+import { prefetchUsage } from "./lib/usage-store";
 
 /**
  * S2 of `odd/tasks/i18n-and-settings-polish.md`: the persisted language is read
@@ -30,6 +31,10 @@ async function boot(): Promise<void> {
     // English stays applied; the settings dialog reports read failures itself.
   }
   createApp(App).mount("#app");
+  // Usage snapshot prefetch: runs after the first paint and fills the shared
+  // cache without blocking the shell; the same store owns the single 5-minute
+  // refresh timer while the app is visible.
+  void prefetchUsage();
 }
 
 void boot();
