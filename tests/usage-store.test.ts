@@ -339,6 +339,181 @@ test("prefetch starts one five-minute timer and a hidden document does not poll"
   }
 });
 
+function quotaSnapshot(
+  fetchedAt: number,
+  quotas: UsageSnapshot["quotas"],
+): UsageSnapshot {
+  return { ...snapshot(fetchedAt, 50), quotas };
+}
+
+test("a partial provider failure preserves same-account windows and marks it stale", async () => {
+  resetStore();
+  const goodOpenAI: UsageSnapshot["quotas"][number] = {
+    providerId: "openai",
+    name: "ChatGPT / Codex",
+    plan: "Plus",
+    windows: [
+      {
+        label: "5h",
+        usedPercent: 20,
+        resetAt: null,
+        resetInSecs: 600,
+      },
+    ],
+    status: "ok",
+    error: null,
+  };
+  const first = quotaSnapshot(1_700_000_000, [goodOpenAI]);
+  const failed = quotaSnapshot(1_700_000_120, [
+    {
+      providerId: "openai",
+      name: "ChatGPT / Codex",
+      plan: null,
+      windows: [],
+      status: "error",
+      error: "quota endpoint timed out",
+    },
+  ]);
+  setUsageSnapshot(first);
+  await refreshUsage();
+
+  setUsageSnapshot(failed);
+  await refreshUsage();
+
+  const quota = usageSnapshot.value?.quotas[0];
+  assert.equal(quota?.status, "error");
+  assert.equal(quota?.error, "quota endpoint timed out");
+  assert.equal(quota?.plan, "Plus");
+  assert.equal(quota?.windows.length, 1);
+  assert.equal(quota?.windows[0]?.usedPercent, 20);
+  // The cached countdown ages with the snapshot age.
+  assert.equal(quota?.windows[0]?.resetInSecs, 480);
+  assert.equal(usageError.value, "quota endpoint timed out");
+  assert.equal(usageStale.value, true);
+  assert.equal(usageSettled.value, true);
+  assert.equal(usageLoading.value, false);
+
+  const recovered = quotaSnapshot(1_700_000_240, [
+    { ...goodOpenAI, windows: [{ ...goodOpenAI.windows[0]!, usedPercent: 25 }] },
+  ]);
+  setUsageSnapshot(recovered);
+  await refreshUsage();
+  assert.equal(usageSnapshot.value?.quotas[0]?.windows[0]?.usedPercent, 25);
+  assert.equal(usageError.value, null);
+  assert.equal(usageStale.value, false);
+});
+
+test("invalidation prevents a partial failure from resurrecting signed-out quotas", async () => {
+  resetStore();
+  const claude: UsageSnapshot["quotas"][number] = {
+    providerId: "claude",
+    name: "Claude",
+    plan: "Pro",
+    windows: [
+      {
+        label: "5h",
+        usedPercent: 35,
+        resetAt: null,
+        resetInSecs: 300,
+      },
+    ],
+    status: "ok",
+    error: null,
+  };
+  setUsageSnapshot(quotaSnapshot(1_700_000_000, [claude]));
+  await refreshUsage();
+
+  invalidateUsageSnapshot();
+  assert.equal(usageSnapshot.value, null);
+
+  setUsageSnapshot(
+    quotaSnapshot(1_700_000_120, [
+      {
+        providerId: "claude",
+        name: "Claude",
+        plan: null,
+        windows: [],
+        status: "error",
+        error: "not signed in",
+      },
+    ]),
+  );
+  await ensureUsageLoaded();
+
+  const quota = usageSnapshot.value?.quotas[0];
+  assert.equal(quota?.providerId, "claude");
+  assert.deepEqual(quota?.windows, []);
+  assert.equal(quota?.error, "not signed in");
+  assert.equal(usageError.value, "not signed in");
+  assert.equal(usageStale.value, true);
+});
+
+test("a failed read does not retry on every visibility bounce", async () => {
+  resetStore();
+  const scheduled = new Map<number, { fn: () => void; delay: number }>();
+  let nextTimerId = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const globalRecord = globalThis as unknown as Record<string, unknown>;
+  const hadDocument = "document" in globalRecord;
+  const previousDocument = globalRecord.document;
+  let visibility: "visible" | "hidden" = "visible";
+  const listeners = new Set<() => void>();
+  const fakeDocument = {
+    get visibilityState() {
+      return visibility;
+    },
+    addEventListener(type: string, fn: () => void) {
+      if (type === "visibilitychange") listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: () => void) {
+      if (type === "visibilitychange") listeners.delete(fn);
+    },
+  };
+  const setVisibility = (next: "visible" | "hidden"): void => {
+    visibility = next;
+    for (const listener of [...listeners]) listener();
+  };
+
+  globalRecord.document = fakeDocument;
+  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
+    const id = ++nextTimerId;
+    scheduled.set(id, { fn, delay: Number(delay ?? 0) });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: unknown) => {
+    scheduled.delete(Number(id));
+  }) as typeof clearTimeout;
+
+  try {
+    setUsageSnapshotError("provider scan failed");
+    await prefetchUsage();
+    assert.equal(usageSnapshotCallCount(), 1);
+    assert.equal(usageError.value, "provider scan failed");
+    assert.equal(usageStale.value, true);
+    assert.equal(scheduled.size, 1);
+
+    for (let bounce = 0; bounce < 4; bounce += 1) {
+      setVisibility("hidden");
+      assert.equal(scheduled.size, 0);
+      setVisibility("visible");
+      assert.equal(usageSnapshotCallCount(), 1);
+      assert.equal(scheduled.size, 1);
+      const delay = [...scheduled.values()][0]!.delay;
+      assert.ok(delay > 0 && delay <= USAGE_REFRESH_INTERVAL_MS);
+    }
+  } finally {
+    stopUsagePolling();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    if (hadDocument) {
+      globalRecord.document = previousDocument;
+    } else {
+      delete globalRecord.document;
+    }
+  }
+});
+
 test("usage snapshots stay in memory and never touch web storage", async () => {
   resetStore();
   const touched: string[] = [];

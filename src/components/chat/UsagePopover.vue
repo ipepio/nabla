@@ -19,6 +19,7 @@ import {
   usageError,
   usageLoading,
   usageSnapshot,
+  usageStale,
 } from "@/lib/usage-store";
 
 const props = defineProps<{
@@ -31,6 +32,8 @@ const loading = usageLoading;
 const error = usageError;
 const snapshot = usageSnapshot;
 const selectedTab = ref<string>("all");
+/** The human picked this tab explicitly, so background refreshes must not move it. */
+const tabChosenByUser = ref(false);
 
 /** Maps a session/composer provider id to its corresponding quota providerId. */
 function mapProviderToQuotaId(provider: string | null | undefined): string | null {
@@ -43,6 +46,11 @@ function mapProviderToQuotaId(provider: string | null | undefined): string | nul
 }
 
 const activeQuotaId = computed<string | null>(() => mapProviderToQuotaId(props.activeProvider));
+
+function selectTab(id: string): void {
+  selectedTab.value = id;
+  tabChosenByUser.value = true;
+}
 
 function syncTabToActiveProvider(): void {
   const s = snapshot.value;
@@ -63,6 +71,7 @@ function refresh(): void {
 function handleOpenChange(next: boolean): void {
   open.value = next;
   if (next) {
+    tabChosenByUser.value = false;
     syncTabToActiveProvider();
     void ensureUsageLoaded();
   }
@@ -85,7 +94,7 @@ watch(snapshot, (current) => {
   ) {
     selectedTab.value = "all";
   }
-  if (open.value && selectedTab.value === "all") {
+  if (open.value && selectedTab.value === "all" && !tabChosenByUser.value) {
     syncTabToActiveProvider();
   }
 });
@@ -229,8 +238,15 @@ function formatCost(usd: number): string {
 }
 
 function formatReset(w: QuotaWindow): string {
-  let secs = w.resetInSecs;
-  if (secs === null && w.resetAt) {
+  let secs: number | null = null;
+  if (w.resetInSecs !== null) {
+    const fetchedAt = snapshot.value?.fetchedAt ?? 0;
+    const ageSecs =
+      Number.isFinite(fetchedAt) && fetchedAt > 0
+        ? Math.max(0, Math.floor(Date.now() / 1000) - fetchedAt)
+        : 0;
+    secs = Math.max(0, w.resetInSecs - ageSecs);
+  } else if (w.resetAt) {
     const target = Date.parse(w.resetAt);
     if (!Number.isNaN(target)) {
       secs = Math.max(0, Math.floor((target - Date.now()) / 1000));
@@ -282,7 +298,7 @@ function barColorClass(pct: number): string {
             class="block truncate text-[10px] text-muted-foreground"
             :title="updatedTitle"
           >
-            Updated {{ updatedLabel || "just now" }}
+            Updated {{ updatedLabel || "just now" }}<span v-if="usageStale"> · stale</span>
           </span>
         </div>
         <Button
@@ -316,7 +332,7 @@ function barColorClass(pct: number): string {
               ? 'bg-primary text-primary-foreground'
               : 'bg-secondary/60 text-muted-foreground hover:bg-secondary hover:text-foreground'
           "
-          @click.stop="selectedTab = tab.id"
+          @click.stop="selectTab(tab.id)"
         >
           {{ tab.label }}
         </button>
@@ -377,7 +393,7 @@ function barColorClass(pct: number): string {
             </div>
 
             <p
-              v-if="quota.windows.length === 0 && quota.error"
+              v-if="quota.error"
               class="text-[11px] text-muted-foreground"
             >
               {{ quota.error }}

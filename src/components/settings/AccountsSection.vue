@@ -301,6 +301,10 @@ import { Input } from "@/components/ui/input";
 import { useI18n, type MessageKey } from "@/lib/i18n";
 import { loadProviderModels } from "@/lib/provider-models";
 import {
+  invalidateUsageSnapshot,
+  refreshUsage,
+} from "@/lib/usage-store";
+import {
   commandErrorMessage,
   openExternalUrl,
   piCliRun,
@@ -411,7 +415,6 @@ const props = defineProps<{ configured: string[] }>();
  */
 const emit = defineEmits<{
   signedIn: [provider: string];
-  accountChanged: [];
 }>();
 
 /** Inline failures per provider: a rejected call keeps its reason on its row. */
@@ -807,6 +810,13 @@ function requestSignOut(provider: string) {
  * reason on the row — pi's own message when it printed one — instead of closing
  * the flow silently.
  */
+function refreshUsageAfterSignOut() {
+  // A read started while logout was in flight may still describe the old
+  // account, so bump the epoch before collecting fresh usage.
+  invalidateUsageSnapshot();
+  void refreshUsage();
+}
+
 async function confirmSignOut() {
   const provider = signOutTarget.value;
   if (!provider || signingOut.value !== null) return;
@@ -814,6 +824,9 @@ async function confirmSignOut() {
   signOutTarget.value = null;
   signingOut.value = provider;
   clearRowError(provider);
+  // Drop the signed-out account's quotas immediately, before the logout and
+  // status awaits and independently of whether this pane unmounts mid-flow.
+  invalidateUsageSnapshot();
   try {
     const result = await piCliRun(
       ["auth", "logout", provider],
@@ -833,14 +846,15 @@ async function confirmSignOut() {
               })),
       );
     }
-    // Even a failed logout may have cleared something: the badge is re-read.
+    // Even a failed logout may have cleared something: refresh usage and re-read
+    // the badge without depending on an event reaching the parent.
+    refreshUsageAfterSignOut();
     await probeOne(provider);
   } catch (cause) {
     setRowError(provider, commandErrorMessage(cause));
+    refreshUsageAfterSignOut();
   } finally {
     signingOut.value = null;
-    // Even a failed logout may have cleared the account: invalidate usage.
-    emit("accountChanged");
   }
 }
 

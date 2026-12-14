@@ -57,6 +57,55 @@ let inFlight: InFlightUsageRead | null = null;
 /** When the last read actually started, used to resume after being hidden. */
 let lastAttemptMs = 0;
 
+/**
+ * Merges a successful snapshot with the previous same-epoch one when a provider
+ * failed transiently (`status === "error"`): its last good windows stay on
+ * screen, marked stale and carrying the provider error, instead of collapsing to
+ * an empty card. Providers absent from the new snapshot are never carried over,
+ * and invalidation clears the previous snapshot, so a signed-out account cannot
+ * be resurrected here.
+ */
+function mergePartialFailure(
+  previous: UsageSnapshot | null,
+  next: UsageSnapshot,
+): { snapshot: UsageSnapshot; error: string | null } {
+  const failed: string[] = [];
+  let preserved = false;
+  const elapsedSecs =
+    previous !== null &&
+    Number.isFinite(previous.fetchedAt) &&
+    Number.isFinite(next.fetchedAt)
+      ? Math.max(0, next.fetchedAt - previous.fetchedAt)
+      : 0;
+
+  const quotas = next.quotas.map((quota) => {
+    if (quota.status !== "error") return quota;
+    failed.push(quota.error ?? `${quota.name} quota failed`);
+    const prior = previous?.quotas.find(
+      (candidate) => candidate.providerId === quota.providerId,
+    );
+    if (
+      prior === undefined ||
+      prior.windows.length === 0 ||
+      quota.windows.length > 0
+    ) {
+      return quota;
+    }
+    preserved = true;
+    const windows = prior.windows.map((win) =>
+      win.resetInSecs === null
+        ? win
+        : { ...win, resetInSecs: Math.max(0, win.resetInSecs - elapsedSecs) },
+    );
+    return { ...quota, plan: quota.plan ?? prior.plan, windows };
+  });
+
+  return {
+    snapshot: preserved ? { ...next, quotas } : next,
+    error: failed.length > 0 ? failed.join("; ") : null,
+  };
+}
+
 function startRead(): Promise<UsageSnapshot | null> {
   const readGeneration = generation;
   lastAttemptMs = Date.now();
@@ -68,11 +117,12 @@ function startRead(): Promise<UsageSnapshot | null> {
       // A newer epoch (account/config invalidation) already replaced this read:
       // its answer describes the previous state and must not land.
       if (readGeneration !== generation) return usageSnapshot.value;
-      usageSnapshot.value = snapshot;
-      usageError.value = null;
-      usageStale.value = false;
+      const merged = mergePartialFailure(usageSnapshot.value, snapshot);
+      usageSnapshot.value = merged.snapshot;
+      usageError.value = merged.error;
+      usageStale.value = merged.error !== null;
       usageSettled.value = true;
-      return snapshot;
+      return merged.snapshot;
     })
     .catch((cause: unknown) => {
       if (readGeneration !== generation) return usageSnapshot.value;
@@ -179,7 +229,12 @@ function handleVisibilityChange(): void {
     lastAttemptMs === 0
       ? Number.POSITIVE_INFINITY
       : Date.now() - lastAttemptMs;
-  if (lastAttemptMs === 0 || usageStale.value || elapsed >= USAGE_REFRESH_INTERVAL_MS) {
+  // A failed read marks the cache stale; retrying on every visibility bounce
+  // would hammer a failing provider. Only an invalidation (no error) retries
+  // immediately; a failure waits for the normal interval from its attempt.
+  const invalidated =
+    usageStale.value && usageError.value === null && usageSettled.value === false;
+  if (lastAttemptMs === 0 || elapsed >= USAGE_REFRESH_INTERVAL_MS || invalidated) {
     void runPollTick();
   } else {
     schedulePoll(USAGE_REFRESH_INTERVAL_MS - elapsed);

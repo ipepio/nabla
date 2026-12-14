@@ -887,6 +887,9 @@ async function confirmRemove() {
   removing.value = true;
   error.value = null;
   warning.value = null;
+  // Drop the deleted provider's quota immediately, before the delete and
+  // catalogue awaits, regardless of whether the dialog unmounts mid-flow.
+  invalidateUsageSnapshot();
   try {
     // An editor left open on the removed row would have no provider to write.
     if (keyTarget.value === target.id) closeKeyEditor();
@@ -1936,7 +1939,6 @@ watch(open, (isOpen) => {
               <AccountsSection
                 :configured="configuredProviderIds"
                 @signed-in="handleSignedIn"
-                @account-changed="refreshUsageAfterAccountChange"
               />
               <Separator />
             </template>
