@@ -317,7 +317,7 @@
   "chat.expandTools": "Abrir el panel de herramientas",
   "chat.turnsAndSteps": "{turns} turnos · {steps} pasos",
   "chat.composer.prompt": "Mensaje",
-  "chat.composer.placeholder": "Describe lo que quieres construir, / comandos, @ archivos o sesiones",
+  "chat.composer.placeholder": "Escribe el siguiente prompt…",
   "chat.composer.writingIn": "Escribiendo en {workspace}",
   "chat.composer.provider": "Proveedor",
   "chat.composer.selectProvider": "Elige proveedor",

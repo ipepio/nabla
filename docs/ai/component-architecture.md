@@ -254,6 +254,16 @@ turn. A text-only preview keeps the old first-paint path and reads no file. Pinn
 transcript and preview tests plus `tests/session-message-images.test.ts` and
 `tests/session-preview-hydration.test.ts`.
 
+## Composer ghost suggestions
+
+The composer shows one inline suggestion without turning the native `<textarea>` into a
+`contenteditable` (issue #8). An empty prompt shows the localized next-prompt phrase; a plain
+`ArrowRight` inserts it for editing. While typing, `composer-prediction.ts` completes the current
+prefix from recent plain prompts of the same conversation, shown as a non-interactive overlay and
+accepted with `Tab` or `ArrowRight`. IME composition, disabled input, an open `/` or `@` menu, a
+selection, or a caret away from the end suppresses prediction, so normal navigation and menus keep
+priority. The pure policy is pinned by `tests/composer-prediction.test.ts`.
+
 ## Composer PDFs and tool requests — four seams
 
 The same feature (`odd/tasks/composer-tools-pdf.md`, S2-S3) adds two things a turn can carry besides

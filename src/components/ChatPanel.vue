@@ -51,6 +51,7 @@ import {
 } from "@/components/chat/composer-pdfs";
 import type { ComposerToolIntent } from "@/components/chat/composer-tools";
 import { composeTurnDisplay, composeTurnPrompt } from "@/components/chat/composer-turn";
+import { recentPromptCandidates } from "@/components/chat/composer-prediction";
 import { draftKeyFor, usePromptDraft } from "@/components/chat/use-prompt-draft";
 import { useThrottledText, type LiveTail } from "@/components/chat/use-throttled-text";
 import { createTranscriptFollow } from "@/components/chat/transcript-follow";
@@ -548,6 +549,7 @@ const buffer = computed<SessionBuffer | null>(() =>
   sessionBuffer(currentSession.value?.sessionId ?? null),
 );
 const transcript = computed(() => buffer.value?.transcript ?? []);
+const recentPrompts = computed(() => recentPromptCandidates(transcript.value));
 /**
  * Every tool call of the session, oldest first, each one stamped with the human
  * turn it was made for (`ToolEntry.turnId`) and with the step it ran in
@@ -2124,6 +2126,7 @@ onUnmounted(() => {
           <Composer
             v-else
             v-model="prompt"
+            :recent-prompts="recentPrompts"
             :max-width="COMPOSER_MAX_WIDTH"
             :provider-id="providerId"
             :model-id="modelId"
@@ -2386,6 +2389,7 @@ onUnmounted(() => {
         <Composer
           v-else
           v-model="prompt"
+          :recent-prompts="recentPrompts"
           :max-width="CONVERSATION_COMPOSER_MAX_WIDTH"
           :provider-id="providerId"
           :model-id="modelId"

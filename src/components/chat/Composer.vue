@@ -91,6 +91,12 @@ import {
   type CompletionTrigger,
   type SuggestionItem,
 } from "@/components/chat/composer-completion";
+import {
+  applyPrediction,
+  composerPrediction,
+  predictionAcceptsKey,
+  type ComposerPrediction,
+} from "@/components/chat/composer-prediction";
 import ComposerEffort from "@/components/chat/ComposerEffort.vue";
 import ComposerSuggestions from "@/components/chat/ComposerSuggestions.vue";
 import {
@@ -136,6 +142,8 @@ const props = withDefaults(
   defineProps<{
     /** Prompt text (v-model). */
     modelValue: string;
+    /** Recent plain prompts of this chat, newest first, for inline prediction. */
+    recentPrompts?: string[];
     /**
      * Providers with their models, from `list_provider_models` (S1 of
      * `providers-pane-refinements.md`). The UI never hardcodes a model id: the
@@ -500,6 +508,11 @@ const activeIndex = ref(0);
  * us what was typed — no template ref and no DOM query needed.
  */
 const textareaEl = ref<HTMLTextAreaElement | null>(null);
+const ghostEl = ref<HTMLDivElement | null>(null);
+const focused = ref(false);
+const composing = ref(false);
+const caret = ref(0);
+const selectionEnd = ref(0);
 /** The workspace path of the session, resolved once for the `@` walk. */
 let workspacePath: { id: number; path: string } | null = null;
 /** Bumped per request, so a slow answer cannot overwrite a newer list. */
@@ -517,6 +530,21 @@ const suggestionsTitle = computed(() =>
     : t("chat.composer.workspacePaths"),
 );
 
+/** The single ghost suggestion for the current input, if any. */
+const prediction = computed<ComposerPrediction | null>(() =>
+  composerPrediction({
+    text: props.modelValue,
+    caret: caret.value,
+    selectionEnd: selectionEnd.value,
+    candidates: props.recentPrompts ?? [],
+    emptySuggestion: t("chat.composer.placeholder"),
+    disabled: props.disabled,
+    composing: composing.value,
+    menuOpen: suggestionsOpen.value,
+    focused: focused.value,
+  }),
+);
+
 function closeCompletion(): void {
   trigger.value = null;
   items.value = [];
@@ -530,11 +558,56 @@ function closeCompletion(): void {
  * now, which is what the caret arithmetic needs: `modelValue` is a render behind
  * during the same tick.
  */
+function syncSelection(element: HTMLTextAreaElement): void {
+  caret.value = element.selectionStart ?? element.value.length;
+  selectionEnd.value = element.selectionEnd ?? caret.value;
+  if (ghostEl.value) ghostEl.value.scrollTop = element.scrollTop;
+}
+
 function handleInput(event: Event): void {
   const element = event.target;
   if (!(element instanceof HTMLTextAreaElement)) return;
   textareaEl.value = element;
+  syncSelection(element);
   void refreshCompletion(element.value, element.selectionStart ?? element.value.length);
+}
+
+function handleSelect(event: Event): void {
+  if (event.target instanceof HTMLTextAreaElement) syncSelection(event.target);
+}
+
+function handleFocus(event: FocusEvent): void {
+  focused.value = true;
+  if (event.target instanceof HTMLTextAreaElement) {
+    textareaEl.value = event.target;
+    syncSelection(event.target);
+  }
+}
+
+function handleBlur(): void {
+  focused.value = false;
+  composing.value = false;
+}
+
+function handleScroll(event: Event): void {
+  if (event.target instanceof HTMLTextAreaElement && ghostEl.value) {
+    ghostEl.value.scrollTop = event.target.scrollTop;
+  }
+}
+
+function acceptPrediction(): void {
+  const current = prediction.value;
+  if (current === null) return;
+  const applied = applyPrediction(current);
+  emit("update:modelValue", applied.text);
+  closeCompletion();
+  void nextTick(() => {
+    const element = textareaEl.value;
+    element?.focus();
+    element?.setSelectionRange(applied.caret, applied.caret);
+    caret.value = applied.caret;
+    selectionEnd.value = applied.caret;
+  });
 }
 
 /**
@@ -808,6 +881,7 @@ function moveActive(step: number): void {
  * yet) hijacks nothing: its keys fall through to rule 2.
  */
 function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing) return;
   const element = event.target;
   if (element instanceof HTMLTextAreaElement) textareaEl.value = element;
   if (suggestionsOpen.value) {
@@ -832,6 +906,18 @@ function onKeydown(event: KeyboardEvent): void {
       default:
         break;
     }
+  }
+  if (
+    predictionAcceptsKey(prediction.value, event.key, {
+      shift: event.shiftKey,
+      ctrl: event.ctrlKey,
+      meta: event.metaKey,
+      alt: event.altKey,
+    })
+  ) {
+    event.preventDefault();
+    acceptPrediction();
+    return;
   }
   if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
     event.preventDefault();
@@ -1188,18 +1274,35 @@ watch(() => props.workspaceId, prewarmCommands);
       {{ t("chat.composer.imageUnsupported") }}
     </p>
 
-    <Textarea
-      :model-value="modelValue"
-      :aria-label="t('chat.composer.prompt')"
-      :placeholder="t('chat.composer.placeholder')"
-      class="max-h-64 min-h-[3.7rem] resize-none border-0 bg-transparent px-3.5 pt-2 pb-1.5 text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
-      :disabled="disabled"
-      @update:model-value="emit('update:modelValue', String($event))"
-      @input="handleInput"
-      @keydown="onKeydown"
-      @click="handleInput"
-      @paste="handlePaste"
-    />
+    <div class="relative min-w-0">
+      <!-- Ghost text only paints; the textarea keeps native selection and IME. -->
+      <div
+        v-if="prediction"
+        ref="ghostEl"
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 overflow-hidden px-3.5 pt-2 pb-1.5 text-sm whitespace-pre-wrap break-words select-none"
+      >
+        <span v-if="prediction.kind === 'inline'" class="invisible">{{ modelValue }}</span><span class="text-muted-foreground/60">{{ prediction.suffix }}</span>
+      </div>
+      <Textarea
+        :model-value="modelValue"
+        :aria-label="t('chat.composer.prompt')"
+        :placeholder="prediction?.kind === 'empty' ? '' : t('chat.composer.placeholder')"
+        class="relative z-10 max-h-64 min-h-[3.7rem] resize-none border-0 bg-transparent px-3.5 pt-2 pb-1.5 text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
+        :disabled="disabled"
+        @update:model-value="emit('update:modelValue', String($event))"
+        @input="handleInput"
+        @keydown="onKeydown"
+        @click="handleInput"
+        @paste="handlePaste"
+        @select="handleSelect"
+        @focus="handleFocus"
+        @blur="handleBlur"
+        @scroll="handleScroll"
+        @compositionstart="composing = true"
+        @compositionend="composing = false"
+      />
+    </div>
 
     <div class="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1.5 px-2 pb-2">
       <!-- S1/S2/S3: attaching (an image or a PDF) and the per-turn tool
