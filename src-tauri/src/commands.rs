@@ -3,7 +3,7 @@
 // module, which reads and writes the store/settings owned by the app. Payloads
 // are camelCase so the TS contracts (T6) can mirror them field by field.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -3493,21 +3493,70 @@ fn transcript_message(value: &serde_json::Value) -> Option<TranscriptMessage> {
     })
 }
 
-/// Normalizes a whole pi JSONL file: malformed lines and unrecognized entries
-/// are dropped silently (no panic on any input), and only the newest `limit`
-/// messages are kept, oldest first.
-fn transcript_messages(raw: &str, limit: usize) -> Vec<TranscriptMessage> {
-    let mut messages: Vec<TranscriptMessage> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|value| transcript_message(&value))
-        .collect();
-    if messages.len() > limit {
-        messages.drain(..messages.len() - limit);
+/// Accumulates the newest `limit` normalized messages from a stream, dropping
+/// older entries as they roll off. Shared by full reads and the child tail.
+pub(super) struct LatestMessages {
+    messages: VecDeque<TranscriptMessage>,
+    limit: usize,
+}
+
+impl LatestMessages {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            messages: VecDeque::new(),
+            limit,
+        }
     }
-    messages
+
+    pub(super) fn push(&mut self, message: TranscriptMessage) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.messages.len() == self.limit {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(message);
+    }
+
+    pub(super) fn into_vec(self) -> Vec<TranscriptMessage> {
+        self.messages.into()
+    }
+}
+
+/// Normalizes a pi JSONL stream one buffered line at a time: malformed lines
+/// and unrecognized entries are dropped silently (no panic on any input), and
+/// only the newest `limit` messages are kept, oldest first. An invalid UTF-8
+/// stream remains an error, like `read_to_string` was.
+fn read_transcript_messages<R: std::io::BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Vec<TranscriptMessage>> {
+    let mut messages = LatestMessages::new(limit);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if let Some(message) = transcript_message(&value) {
+            messages.push(message);
+        }
+    }
+    Ok(messages.into_vec())
+}
+
+#[cfg(test)]
+fn transcript_messages(raw: &str, limit: usize) -> Vec<TranscriptMessage> {
+    let mut reader = raw.as_bytes();
+    read_transcript_messages(&mut reader, limit).expect("in-memory transcript is valid UTF-8")
 }
 
 fn session_transcript_for(
@@ -3517,8 +3566,8 @@ fn session_transcript_for(
     let row = session_row_by_id(store, session_id)?;
     let path = PathBuf::from(&row.pi_session_path);
     // pi owns the file: it is read here, never copied into the index (S1).
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         // A session pi has not written yet has no transcript, not an error.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
@@ -3528,7 +3577,9 @@ fn session_transcript_for(
             ));
         }
     };
-    Ok(transcript_messages(&raw, TRANSCRIPT_MESSAGE_LIMIT))
+    let mut reader = std::io::BufReader::new(file);
+    read_transcript_messages(&mut reader, TRANSCRIPT_MESSAGE_LIMIT)
+        .map_err(|err| format!("cannot read pi session file {}: {err}", path.display()))
 }
 
 #[tauri::command]
@@ -3540,6 +3591,30 @@ pub async fn session_transcript(
     tauri::async_runtime::spawn_blocking(move || session_transcript_for(&store, &session_id))
         .await
         .map_err(|err| format!("transcript task failed: {err}"))?
+}
+
+mod transcript_tail;
+pub use transcript_tail::{TranscriptCursor, TranscriptDelta};
+
+/// Follow only an indexed child's own file. The cursor is a position hint, never
+/// a path or a request to start a runtime for the child.
+#[tauri::command]
+pub async fn subagent_transcript_delta(
+    state: State<'_, AppState>,
+    session_id: String,
+    cursor: Option<TranscriptCursor>,
+) -> Result<TranscriptDelta, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let row = session_row_by_id(&store, &session_id)?;
+        if row.parent_session_id.is_none() {
+            return Err(format!("session {session_id} is not a subagent"));
+        }
+        transcript_tail::read(Path::new(&row.pi_session_path), row.id, cursor)
+            .map_err(|err| format!("cannot read subagent transcript: {err}"))
+    })
+    .await
+    .map_err(display_err)?
 }
 
 // ── subagent sessions (H3 of `subagent-helpers.md`) ─────────────────────────
@@ -7483,6 +7558,151 @@ exit 1
             Some("m449"),
             "the newest message is kept"
         );
+    }
+
+    // Phase 3.4: streaming keeps the newest 400 messages from a long history,
+    // still parses a final record without a trailing newline, and preserves
+    // user images under the shared normalizer.
+    #[test]
+    fn session_transcript_streams_the_newest_messages_without_a_trailing_newline() {
+        let fixture = SessionFixture::new("transcript_streaming");
+        let mut raw = String::new();
+        for index in 0..450 {
+            if index > 0 {
+                raw.push('\n');
+            }
+            if index == 449 {
+                raw.push_str(&format!(
+                    r#"{{"type":"message","message":{{"role":"user","content":[{{"type":"text","text":"m{index}"}},{{"type":"image","data":" AAAA ","mimeType":"image/jpg"}}]}}}}"#
+                ));
+            } else {
+                raw.push_str(&format!(
+                    "{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"m{index}\"}}}}"
+                ));
+            }
+        }
+        let row = fixture.add_session("streamed.jsonl", true, &raw);
+
+        let messages =
+            session_transcript_for(&fixture.store, &row.id.to_string()).expect("transcript");
+        assert_eq!(messages.len(), TRANSCRIPT_MESSAGE_LIMIT);
+        assert_eq!(
+            messages.first().map(|message| message.text.as_str()),
+            Some("m50"),
+            "older records are dropped while streaming"
+        );
+        let last = messages.last().expect("newest message is kept");
+        assert_eq!(last.text, "m449");
+        assert_eq!(
+            last.images,
+            vec![PromptImage {
+                mime_type: "image/jpeg".to_string(),
+                data: "AAAA".to_string(),
+            }],
+            "the no-trailing-newline final record still normalizes its image"
+        );
+    }
+
+    // The streamed line normalizer keeps the old semantics: surrounding
+    // whitespace and CRLF are tolerated, blank and malformed lines are skipped,
+    // and a zero limit keeps nothing.
+    #[test]
+    fn transcript_message_normalization_keeps_trimmed_lines_and_drops_garbage() {
+        let raw = " \r\n {\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hola\"}} \r\nnot json\n{\"type\":\"message_delta\"}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[]}}";
+        let messages = transcript_messages(raw, TRANSCRIPT_MESSAGE_LIMIT);
+        assert_eq!(messages.len(), 1, "got {messages:?}");
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].text, "hola");
+        assert!(transcript_messages(raw, 0).is_empty());
+    }
+
+    // Phase 3.4: images are validated before their payload is copied, and the
+    // first four valid images win while malformed and excess blocks are skipped.
+    #[test]
+    fn bounded_user_images_skips_invalid_and_excess_blocks() {
+        let content = serde_json::json!([
+            {"type": "image", "data": "not base64!", "mimeType": "image/png"},
+            {"type": "image", "data": " AAAA ", "mimeType": "image/jpg"},
+            {"type": "text", "text": "ignored"},
+            {"type": "image", "data": "BBBB", "mimeType": "text/plain"},
+            {"type": "image", "data": "CCCC", "mimeType": "image/png"},
+            {"type": "image", "data": "DDDD", "mimeType": "image/gif"},
+            {"type": "image", "data": "EEEE", "mimeType": "image/webp"},
+            {"type": "image", "data": "FFFF", "mimeType": "image/png"}
+        ]);
+        let images = bounded_user_images(Some(&content));
+        assert_eq!(
+            images,
+            vec![
+                PromptImage {
+                    mime_type: "image/jpeg".to_string(),
+                    data: "AAAA".to_string(),
+                },
+                PromptImage {
+                    mime_type: "image/png".to_string(),
+                    data: "CCCC".to_string(),
+                },
+                PromptImage {
+                    mime_type: "image/gif".to_string(),
+                    data: "DDDD".to_string(),
+                },
+                PromptImage {
+                    mime_type: "image/webp".to_string(),
+                    data: "EEEE".to_string(),
+                },
+            ]
+        );
+        assert!(bounded_user_images(None).is_empty());
+
+        let list = vec![
+            PromptImage {
+                mime_type: "image/png".to_string(),
+                data: "AAAA".to_string(),
+            },
+            PromptImage {
+                mime_type: "text/plain".to_string(),
+                data: "BBBB".to_string(),
+            },
+            PromptImage {
+                mime_type: "image/png".to_string(),
+                data: "CCCC".to_string(),
+            },
+            PromptImage {
+                mime_type: "image/gif".to_string(),
+                data: "DDDD".to_string(),
+            },
+            PromptImage {
+                mime_type: "image/webp".to_string(),
+                data: "EEEE".to_string(),
+            },
+            PromptImage {
+                mime_type: "image/png".to_string(),
+                data: "FFFF".to_string(),
+            },
+        ];
+        assert_eq!(bounded_image_list(&list).len(), image_input::MAX_PROMPT_IMAGES);
+        assert!(bounded_image_list(&[]).is_empty());
+    }
+
+    // A file that is not valid UTF-8 is still reported as a read error, exactly
+    // like the old whole-file read did, never silently truncated.
+    #[test]
+    fn session_transcript_reports_an_invalid_utf8_file_as_a_read_error() {
+        let fixture = SessionFixture::new("transcript_bad_utf8");
+        let row = fixture.add_session("bad.jsonl", false, "");
+        std::fs::write(
+            fixture.path("bad.jsonl"),
+            b"{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"ok\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"\xff\"}}\n",
+        )
+        .expect("write invalid UTF-8 transcript");
+
+        let err = session_transcript_for(&fixture.store, &row.id.to_string())
+            .expect_err("invalid UTF-8 is a read error");
+        assert!(
+            err.contains("cannot read pi session file"),
+            "got {err:?}"
+        );
+        assert!(err.contains("UTF-8"), "got {err:?}");
     }
 
     // S3 contract shape: `{ role, text, at }`, `at` is null when the file line

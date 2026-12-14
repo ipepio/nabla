@@ -415,6 +415,23 @@ export interface TranscriptMessage {
   usage?: TranscriptUsage;
 }
 
+/** Position returned by Rust for one open child. Pass it back unchanged. */
+export interface TranscriptCursor {
+  identity: string;
+  revision: string | null;
+  offset: number;
+  observedLen: number;
+  anchor: string;
+}
+
+/** A bounded JSONL append, or a new snapshot when the cursor no longer matches. */
+export interface TranscriptDelta {
+  reset: boolean;
+  cursor: TranscriptCursor | null;
+  messages: TranscriptMessage[];
+  limit: number;
+}
+
 /** The roles a pi transcript line can have; anything else is ignored by Rust. */
 export type TranscriptRole = "user" | "assistant" | "tool";
 
@@ -426,8 +443,8 @@ export type TranscriptRole = "user" | "assistant" | "tool";
  * `status` is read from the extension's manifest on every call, never from the
  * database, so it cannot go stale: `queued`, `running`, `done`, `failed`, or
  * `unknown` when the manifest no longer names a child the index still has. The
- * child's transcript is a normal pi session file — `sessionTranscript` takes
- * `sessionId` and works unchanged, which is why there is no child-specific reader.
+ * child's transcript is a normal pi session file. The live view follows it with
+ * `subagentTranscriptDelta` rather than repeatedly requesting a full snapshot.
  */
 export interface SubagentSession {
   sessionId: number;

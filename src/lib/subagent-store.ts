@@ -9,8 +9,8 @@
 //    (new records in the child's own pi JSONL).
 //    This module deliberately does not import `openSession`, `startSession` or
 //    `sendPrompt`: opening a child can therefore never spawn a pi for it, and the
-//    command path stays in the parent chat (S3). `src/lib/session-store.ts` is not
-//    involved either — no buffer, no live subscription, no queue — because a child
+//    command path stays in the parent chat (S3). We observe the selected chat but
+//    create no buffer, live subscription or queue for the child, because it
 //    has no process of its own inside Nabla and must not look like a chat the app
 //    is running.
 //
@@ -28,7 +28,7 @@
 import { computed, reactive, ref, watch } from "vue";
 import {
   commandErrorMessage,
-  sessionTranscript,
+  subagentTranscriptDelta,
   subagentSessions,
   subagentSessionsBatch,
 } from "../contracts/commands";
@@ -36,13 +36,13 @@ import type {
   SubagentParentGroup,
   SubagentSession,
   SubagentStatus,
-  TranscriptMessage,
 } from "../contracts/types";
 import { t } from "./i18n";
 import { sendAppNotification } from "./notifications";
 import { activeSession } from "./session-store";
 import type { ChatMessage } from "./session-store";
 import { subagentViewSurvivesSelection } from "./subagent-selection";
+import { followSubagentTranscript } from "./subagent-transcript";
 
 /** Everything known about one chat's children, keyed by the parent's session id. */
 interface ParentChildren {
@@ -518,63 +518,7 @@ export async function syncWorkspaceSubagents(
 
 // ── the read-only view (S3) ──────────────────────────────────────────────────
 
-/**
- * Paints the child's transcript into the shape the turn-group renderer takes.
- *
- * pi's lines carry no id (and no reasoning: the JSONL never stored it for us), so
- * each one gets a handle here — derived from the child and its position, which is
- * stable across refreshes because a transcript only grows at the end.
- */
-function toChildTranscript(
-  childSessionId: number,
-  history: TranscriptMessage[],
-): ChatMessage[] {
-  return history.map((message, index) => ({
-    id: `subagent:${childSessionId}:${index}`,
-    role: message.role,
-    text: message.text,
-    at: message.at,
-  }));
-}
-
-/** Whether two reads describe the same transcript (a poll mostly repeats itself). */
-function sameTranscript(current: ChatMessage[], next: ChatMessage[]): boolean {
-  if (current.length !== next.length) return false;
-  const lastCurrent = current[current.length - 1];
-  const lastNext = next[next.length - 1];
-  if (lastCurrent === undefined || lastNext === undefined) return true;
-  return lastCurrent.text === lastNext.text && lastCurrent.at === lastNext.at;
-}
-
-/**
- * Re-reads the file of the child on screen. This is the whole "live" part of the
- * view: pi's child writes its own JSONL as it works, so following the file is
- * enough to watch it — no protocol, no event stream for a session Nabla does not
- * own (S3).
- */
-async function refreshSubagentTranscript(): Promise<void> {
-  const open = openSubagent.value;
-  if (open === null) return;
-  if (subagentTranscript.value.length === 0) subagentTranscriptLoading.value = true;
-  try {
-    const history = await sessionTranscript(String(open.child.sessionId));
-    if (openSubagent.value?.child.sessionId !== open.child.sessionId) return;
-    const next = toChildTranscript(open.child.sessionId, history);
-    if (!sameTranscript(subagentTranscript.value, next)) {
-      subagentTranscript.value = next;
-    }
-    subagentTranscriptError.value = null;
-  } catch (cause) {
-    if (openSubagent.value?.child.sessionId !== open.child.sessionId) return;
-    subagentTranscriptError.value = commandErrorMessage(cause);
-  } finally {
-    // Only the read of the child still on screen may say it finished loading: a
-    // second view opened in the meantime owns that flag now.
-    if (openSubagent.value?.child.sessionId === open.child.sessionId) {
-      subagentTranscriptLoading.value = false;
-    }
-  }
-}
+let follower: ReturnType<typeof followSubagentTranscript> | null = null;
 
 /**
  * Opens the read-only view of one child. Nothing is spawned and nothing is
@@ -586,12 +530,22 @@ export function openSubagentView(
   parentSessionId: string,
   workspaceId: number,
 ): void {
+  follower?.close();
   openSubagent.value = { child, parentSessionId, workspaceId };
   subagentTranscript.value = [];
   subagentTranscriptError.value = null;
   subagentTranscriptLoading.value = true;
   ensureParentEntry(workspaceId, parentSessionId);
-  void refreshSubagentTranscript();
+  follower = followSubagentTranscript(
+    String(child.sessionId),
+    subagentTranscriptDelta,
+    (messages) => { subagentTranscript.value = messages; },
+    (cause) => {
+      subagentTranscriptError.value = cause === null ? null : commandErrorMessage(cause);
+      subagentTranscriptLoading.value = false;
+    },
+  );
+  void follower.refresh();
   // The status shown next to the header comes from the parent's list, so read it
   // now instead of waiting for the sidebar's next tick.
   void loadOne(workspaceId, parentSessionId, true);
@@ -602,6 +556,8 @@ export function openSubagentView(
  * is touched: it was never left, only covered (S3/S4).
  */
 export function closeSubagentView(): void {
+  follower?.close();
+  follower = null;
   openSubagent.value = null;
   subagentTranscript.value = [];
   subagentTranscriptError.value = null;
@@ -681,8 +637,8 @@ async function pollRunningChildren(): Promise<void> {
   for (const [workspaceId, ids] of activeByWorkspace) {
     tasks.push(loadBatch(workspaceId, ids));
   }
-  if (openSubagent.value !== null && isSubagentActive(openSubagentStatus.value)) {
-    tasks.push(refreshSubagentTranscript());
+  if (follower && isSubagentActive(openSubagentStatus.value)) {
+    tasks.push(follower.refresh());
   }
   await Promise.all(tasks);
 }
@@ -695,6 +651,7 @@ async function pollRunningChildren(): Promise<void> {
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
     stopSelectionWatch();
+    follower?.close();
     stopPolling();
   });
 }

@@ -64,6 +64,8 @@ import type {
   SubagentParentGroup,
   SubagentSession,
   ThinkingLevel,
+  TranscriptCursor,
+  TranscriptDelta,
   TranscriptMessage,
   UiAnswer,
   WorktreeCreateResult,
@@ -1046,6 +1048,14 @@ export function sessionTranscript(
   sessionId: string,
 ): Promise<TranscriptMessage[]> {
   return invoke<TranscriptMessage[]>("session_transcript", { sessionId });
+}
+
+/** Read only the new part of an indexed child's JSONL. Null starts a new view. */
+export function subagentTranscriptDelta(
+  sessionId: string,
+  cursor: TranscriptCursor | null,
+): Promise<TranscriptDelta> {
+  return invoke<TranscriptDelta>("subagent_transcript_delta", { sessionId, cursor });
 }
 
 /**

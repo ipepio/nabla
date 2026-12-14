@@ -102,7 +102,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 /** The five tools this extension registers. Also the recursion strip list (S5). */
@@ -616,7 +616,16 @@ function publishManifest(
       endedAt: child.endedAt,
       parentSessionPath: parent.path,
     }));
-    writeFileSync(file, `${JSON.stringify(entries, null, 2)}\n`, "utf8");
+    // A partial manifest looks like a stopped child to the live transcript poll.
+    // Publish atomically; the host only scans .json files, never the temporary one.
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, `${JSON.stringify(entries, null, 2)}\n`, "utf8");
+      renameSync(temporary, file);
+    } catch (error) {
+      try { unlinkSync(temporary); } catch { /* best-effort cleanup */ }
+      throw error;
+    }
     return undefined;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);

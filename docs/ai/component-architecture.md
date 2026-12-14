@@ -130,18 +130,44 @@ be stated once:
   watched by the same handler.
 - **A snapshot is written once per tail.** `turn_end` and `agent_end` both close the same turn and both
   snapshot the session preview. `savePreviewOnce(sessionId, tail, write)` fingerprints the payload
-  (role, text, reasoning and time — reasoning is what pi's file never stored) and skips a tail it
-  already stored, so the duplicate completion costs no serialization and no row write. The semantics
-  are unchanged: every turn that moved the conversation is written, a write that answered `false` or
-  rejected is not remembered (the next completion retries it), and `forgetSavedPreview` drops the
-  memory when the session is deleted.
-- **One manifest scan per query.** `subagent_sessions_for` reads the extension's `<data dir>/subagents/`
-  directory once and passes that snapshot to `sync_subagent_children`, which uses it for the rows it
-  indexes *and* for the live status the answer carries. The directory is never walked twice for one
-  listing; the scan counter behind that claim is test-only and per thread.
+  (role, text, reasoning, time and the `hasImages` marker — reasoning is what pi's file never stored,
+  and the marker is the only trace of an attachment) and skips a tail it already stored, so the
+  duplicate completion costs no serialization and no row write. The semantics are unchanged: every
+  turn that moved the conversation is written, a write that answered `false` or rejected is not
+  remembered (the next completion retries it), and `forgetSavedPreview` drops the memory when the
+  session is deleted.
+- **One manifest scan per workspace refresh.** `syncWorkspaceSubagents` and the running-child poll
+  each batch parents by workspace. `subagent_sessions_batch` scans once off the UI thread, groups by
+  parent path, and looks up live status by child path. Individual card reads share this logic. Indexing
+  and deletion are serialized so a stale manifest cannot reinsert a dismissed child. The store drops
+  superseded answers per parent; a forced refresh after deletion supersedes an in-flight batch.
+- **A session guard is a primary-key lookup.** `ensure_session_in_workspace` checks the workspace
+  and rejects child rows before returning the validated row. `prepare_prompt` reuses it and the
+  resolved model for routing and dispatch rather than listing all sessions or validating twice.
 
-The two frontend rules are pure and covered in `tests/session-refresh.test.ts`; the scan is covered by
-`subagent_sessions_scans_the_manifests_once_per_query` in `src-tauri/src/commands.rs`.
+See `tests/session-refresh.test.ts`, `tests/subagent-batch.test.ts` and the Rust manifest scan and
+workspace guard tests in `src-tauri/src/commands.rs`.
+
+## Document synchronization
+
+The visible editor polls every 1.5 seconds. `doc_read` returns null for a matching revision, without
+reading or transferring the text. A revision is a hint, not proof: `document-sync.ts` requests a full
+read on focus and every 30 seconds to catch changes hidden by coarse timestamps. Saves and document
+switches invalidate pending reads. Local edits still take precedence over external changes; undoing
+them triggers a fresh check when an external update is pending. See `tests/document-sync.test.ts`.
+
+## Live child transcripts
+
+`subagent_transcript_delta` reads the indexed child's JSONL, not a path supplied by Vue. A new
+view gets the newest 400 messages. The next poll sends the previous byte cursor: unchanged metadata
+skips parsing, and growth checks a short anchor at the previous EOF before parsing the suffix.
+An incomplete final line is retried on growth. A missing, truncated or replaced file resets the
+view. The anchor detects local rewrites, not arbitrary edits to earlier bytes in a growing file.
+
+`followSubagentTranscript` keeps the same bound and stable IDs as old messages roll off. It ignores
+late replies after close, coalesces overlapping polls and queues a final read when the manifest
+reports completion. The extension publishes manifests by rename so readers do not see partial JSON.
+See `tests/subagent-transcript.test.ts` and `src-tauri/src/commands/transcript_tail.rs`.
 
 ## Sidebar session rows — active children inline, finished children folded
 
