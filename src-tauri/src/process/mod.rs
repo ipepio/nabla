@@ -100,11 +100,9 @@ pub enum StartupOutcome {
     Crashed,
     Timeout,
     // 'aborted' is the deliberate-teardown outcome of the reference state
-    // machine (`pi-rpc-manager.ts` `abortStartup`). Nabla cannot tear a start
-    // down yet: a session is only reachable by key once `spawn` returned it,
-    // so this outcome stays in the contract without a producer until a
-    // cancellable start exists.
-    #[allow(dead_code)]
+    // machine (`pi-rpc-manager.ts` `abortStartup`): a stop/shutdown while the
+    // spawn is still waiting for readiness cancels the pending attempt instead
+    // of leaving an orphan child behind.
     Aborted,
 }
 
@@ -148,6 +146,8 @@ pub enum ProcessError {
     NotRunning(String),
     Transport(String),
     ResponseTimeout(String),
+    /// Waiting for a cancelled pending start to clean up exceeded its bound.
+    StopTimeout(String),
 }
 
 impl std::fmt::Display for ProcessError {
@@ -161,6 +161,9 @@ impl std::fmt::Display for ProcessError {
             }
             ProcessError::Transport(msg) => write!(f, "pi rpc transport error: {msg}"),
             ProcessError::ResponseTimeout(msg) => write!(f, "pi rpc response timeout: {msg}"),
+            ProcessError::StopTimeout(key) => {
+                write!(f, "timed out waiting for session {key} to stop")
+            }
         }
     }
 }
@@ -186,6 +189,8 @@ enum StartupSignal {
     Ready,
     /// The child exited before becoming ready: a startup crash.
     Exited,
+    /// A stop/shutdown cancelled a spawn that had not registered yet.
+    Aborted,
 }
 
 /// One-shot exit latch so any thread can wait for the child to be reaped
@@ -280,8 +285,16 @@ fn tail_snapshot(tail: &Mutex<VecDeque<String>>) -> Vec<String> {
     lock(tail).iter().cloned().collect()
 }
 
+/// A status from which a live session can never come back. `Crashed` and
+/// `Stopped` are terminal, so a late `Ready` racing an exit watcher or a stop
+/// must not resurrect the session.
+fn is_terminal_status(status: RuntimeStatus) -> bool {
+    matches!(status, RuntimeStatus::Crashed | RuntimeStatus::Stopped)
+}
+
 /// Publishes a lifecycle transition, emitting an event only when the status
 /// actually changes so subscribers never see repeated identical states.
+/// Terminal statuses are never overwritten by a non-terminal one.
 fn set_status(
     sink: &EventSink,
     key: &str,
@@ -289,13 +302,13 @@ fn set_status(
     next: RuntimeStatus,
     error: Option<String>,
 ) -> RuntimeStatus {
-    let changed = {
+    let (changed, current) = {
         let mut guard = lock(status);
-        if *guard == next {
-            false
+        if *guard == next || (is_terminal_status(*guard) && !is_terminal_status(next)) {
+            (false, *guard)
         } else {
             *guard = next;
-            true
+            (true, next)
         }
     };
     if changed {
@@ -307,7 +320,7 @@ fn set_status(
             },
         );
     }
-    next
+    current
 }
 
 /// One decoded frame, delivered to the handles that answer for its session.
@@ -414,6 +427,139 @@ fn force_stop(pid: u32, exit: &ExitSignal, timeouts: &Timeouts) {
     let _ = exit.wait(timeouts.kill_grace);
 }
 
+/// What the registry holds under a key: an addressable live session, or a
+/// spawn reservation that is still starting (including its single retry).
+///
+/// Keeping the pending entry in the registry makes the duplicate check and the
+/// final registration atomic without holding the registry lock across the slow
+/// startup wait: another `spawn` for the same key sees `Pending` and gets
+/// `AlreadyRunning`, and a stop can cancel the reservation and wait for its
+/// cleanup.
+enum RegistryEntry {
+    Pending(Arc<PendingSpawn>),
+    Live(Arc<SessionProcess>),
+}
+
+/// A key reserved by `spawn` before a child exists and during its startup wait.
+///
+/// The actual attempt reports its child pid and startup channel here so a stop
+/// can flag the child deliberate and wake `await_startup` immediately, while
+/// the condvar lets `stop_and_wait` return only after the spawn cleaned up.
+struct PendingSpawn {
+    /// Thread that owns the spawn. A stop re-entered synchronously from that
+    /// thread (a sink callback) must not wait for itself.
+    owner: thread::ThreadId,
+    cancelled: AtomicBool,
+    attempt: Mutex<PendingAttempt>,
+    finished: Mutex<bool>,
+    finished_cv: Condvar,
+}
+
+#[derive(Default)]
+struct PendingAttempt {
+    pid: Option<u32>,
+    startup: Option<mpsc::Sender<StartupSignal>>,
+    stopping: Option<Arc<AtomicBool>>,
+}
+
+impl PendingSpawn {
+    fn new() -> PendingSpawn {
+        PendingSpawn {
+            owner: thread::current().id(),
+            cancelled: AtomicBool::new(false),
+            attempt: Mutex::new(PendingAttempt::default()),
+            finished: Mutex::new(false),
+            finished_cv: Condvar::new(),
+        }
+    }
+
+    fn is_owner_thread(&self) -> bool {
+        thread::current().id() == self.owner
+    }
+
+    /// Registers the current attempt before its child is spawned. `false` when
+    /// a stop cancelled the reservation first, so nothing must be started.
+    fn install_attempt(
+        &self,
+        startup: mpsc::Sender<StartupSignal>,
+        stopping: Arc<AtomicBool>,
+    ) -> bool {
+        let mut attempt = lock(&self.attempt);
+        if self.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        attempt.pid = None;
+        attempt.startup = Some(startup);
+        attempt.stopping = Some(stopping);
+        true
+    }
+
+    fn set_pid(&self, pid: u32) {
+        let mut attempt = lock(&self.attempt);
+        if attempt.startup.is_some() {
+            attempt.pid = Some(pid);
+        }
+    }
+
+    fn clear_attempt(&self) {
+        let mut attempt = lock(&self.attempt);
+        attempt.pid = None;
+        attempt.startup = None;
+        attempt.stopping = None;
+    }
+
+    fn pid(&self) -> Option<u32> {
+        lock(&self.attempt).pid
+    }
+
+    /// Marks the current attempt deliberate as soon as a stop has flagged the
+    /// reservation, so the exit watcher cannot classify its exit as a crash.
+    fn mark_stopping(&self) {
+        let attempt = lock(&self.attempt);
+        if let Some(stopping) = &attempt.stopping {
+            stopping.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Wakes the attempt a stop just cancelled. Called after the registry lock
+    /// has recorded `cancelled`, so the spawn's final registration can see it.
+    fn wake_cancel(&self) {
+        let attempt = lock(&self.attempt);
+        if let Some(stopping) = &attempt.stopping {
+            stopping.store(true, Ordering::SeqCst);
+        }
+        if let Some(startup) = &attempt.startup {
+            let _ = startup.send(StartupSignal::Aborted);
+        }
+    }
+
+    fn mark_finished(&self) {
+        *lock(&self.finished) = true;
+        self.finished_cv.notify_all();
+    }
+
+    /// Waits at most `timeout` for the spawn to release the reservation.
+    /// Returns `false` when the wait timed out.
+    fn wait_finished(&self, timeout: Duration) -> bool {
+        let guard = lock(&self.finished);
+        let (guard, _) = self
+            .finished_cv
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    }
+}
+
+/// A process status that still counts as one live child for duplicate checks
+/// and `live_ids`. `Running` is a live session just as much as `Ready` and
+/// `Spawning`.
+fn is_live_status(status: RuntimeStatus) -> bool {
+    matches!(
+        status,
+        RuntimeStatus::Spawning | RuntimeStatus::Ready | RuntimeStatus::Running
+    )
+}
+
 /// Supervisor of all per-session pi children.
 ///
 /// Cheap to clone: every handle shares the same registry behind the `Arc`, so a
@@ -423,7 +569,7 @@ fn force_stop(pid: u32, exit: &ExitSignal, timeouts: &Timeouts) {
 pub struct ProcessManager {
     sink: EventSink,
     timeouts: Timeouts,
-    sessions: Arc<Mutex<HashMap<String, Arc<SessionProcess>>>>,
+    sessions: Arc<Mutex<HashMap<String, RegistryEntry>>>,
     /// The first-party extension that lets the agent ask the human a question
     /// (`agent-question-bridge.md`, S2). `None` when it could not be
     /// materialized: sessions still work, they just cannot ask anything.
@@ -521,35 +667,116 @@ impl ProcessManager {
         model: SessionModel<'_>,
         cwd: &Path,
     ) -> Result<SpawnReport, ProcessError> {
-        // S3: one live process per session. If a previous child already crashed
-        // or stopped, evict its stale snapshot so reopening recovers cleanly
-        // instead of failing forever with `AlreadyRunning`.
-        {
-            let mut sessions = lock(&self.sessions);
-            if let Some(existing) = sessions.get(key) {
-                let live = matches!(
-                    *lock(&existing.status),
-                    RuntimeStatus::Spawning | RuntimeStatus::Ready
-                );
-                if live {
-                    return Err(ProcessError::AlreadyRunning(key.to_string()));
-                }
-                sessions.remove(key);
-            }
-        }
+        // S3: one live process per session. Reserve the key before releasing the
+        // registry lock and keep that reservation across the readiness wait and
+        // the single crash retry, so a concurrent spawn (or an open racing a
+        // start) can never create a second child for the same key. If a previous
+        // child already crashed or stopped, evict its stale snapshot so
+        // reopening recovers cleanly instead of failing forever with
+        // `AlreadyRunning`.
+        let pending = self.reserve_start(key)?;
         let mut attempt = 1;
-        loop {
-            let report = self.spawn_once(key, pi_binary, session_file, model, cwd);
+        let report = loop {
+            if pending.cancelled.load(Ordering::SeqCst) {
+                break SpawnReport {
+                    outcome: StartupOutcome::Aborted,
+                    pid: None,
+                    status: RuntimeStatus::Stopped,
+                    stderr_tail: Vec::new(),
+                };
+            }
+            let report = self.spawn_once(key, pi_binary, session_file, model, cwd, &pending);
             match report.outcome {
                 // A crash before ready is often transient (an AV lock, a
                 // momentary ENOENT): retry exactly once. A timeout is not
                 // retried — respawning would just burn another full deadline.
                 StartupOutcome::Crashed if attempt < STARTUP_MAX_ATTEMPTS => {
+                    if pending.cancelled.load(Ordering::SeqCst) {
+                        let status = Mutex::new(report.status);
+                        set_status(&self.sink, key, &status, RuntimeStatus::Stopped, None);
+                        break SpawnReport {
+                            outcome: StartupOutcome::Aborted,
+                            pid: report.pid,
+                            status: RuntimeStatus::Stopped,
+                            stderr_tail: report.stderr_tail,
+                        };
+                    }
                     attempt += 1;
                 }
-                _ => return Ok(report),
+                _ => break report,
+            }
+        };
+        self.release_pending(key, &pending);
+        Ok(report)
+    }
+
+    /// Atomically claims `key` for one spawn, rejecting a live session or an
+    /// in-flight start. Only this brief check takes the registry lock.
+    fn reserve_start(&self, key: &str) -> Result<Arc<PendingSpawn>, ProcessError> {
+        let mut sessions = lock(&self.sessions);
+        let mut stale = false;
+        if let Some(entry) = sessions.get(key) {
+            match entry {
+                RegistryEntry::Pending(_) => {
+                    return Err(ProcessError::AlreadyRunning(key.to_string()));
+                }
+                RegistryEntry::Live(existing) => {
+                    if is_live_status(*lock(&existing.status)) {
+                        return Err(ProcessError::AlreadyRunning(key.to_string()));
+                    }
+                    stale = true;
+                }
             }
         }
+        if stale {
+            sessions.remove(key);
+        }
+        let pending = Arc::new(PendingSpawn::new());
+        sessions.insert(
+            key.to_string(),
+            RegistryEntry::Pending(Arc::clone(&pending)),
+        );
+        Ok(pending)
+    }
+
+    /// Releases the reservation after the spawn loop ends. A successful spawn
+    /// has already replaced it with a `Live` entry, which is left untouched.
+    fn release_pending(&self, key: &str, pending: &Arc<PendingSpawn>) {
+        {
+            let mut sessions = lock(&self.sessions);
+            let still_pending = matches!(
+                sessions.get(key),
+                Some(RegistryEntry::Pending(existing)) if Arc::ptr_eq(existing, pending)
+            );
+            if still_pending {
+                sessions.remove(key);
+            }
+        }
+        pending.clear_attempt();
+        pending.mark_finished();
+    }
+
+    /// Flags a pending spawn for cancellation while the registry lock still
+    /// makes its final registration check see the flag. The caller wakes the
+    /// attempt and waits without holding that lock.
+    fn flag_pending_cancel(
+        sessions: &mut HashMap<String, RegistryEntry>,
+        key: &str,
+    ) -> Option<Arc<PendingSpawn>> {
+        match sessions.get(key) {
+            Some(RegistryEntry::Pending(pending)) => {
+                pending.cancelled.store(true, Ordering::SeqCst);
+                pending.mark_stopping();
+                Some(Arc::clone(pending))
+            }
+            _ => None,
+        }
+    }
+
+    /// Upper bound for a cancelled pending start to finish reaping its child:
+    /// the worst-case `force_stop` sequence plus scheduling margin.
+    fn pending_stop_timeout(&self) -> Duration {
+        self.timeouts.stop_grace + self.timeouts.kill_grace * 2 + Duration::from_millis(100)
     }
 
     /// One spawn attempt: start the child, wait for readiness, and either
@@ -561,6 +788,7 @@ impl ProcessManager {
         session_file: &Path,
         model: SessionModel<'_>,
         cwd: &Path,
+        reservation: &Arc<PendingSpawn>,
     ) -> SpawnReport {
         // Announce the attempt before anything can fail (S4).
         (self.sink)(
@@ -580,6 +808,17 @@ impl ProcessManager {
         let settled = Arc::new(TurnSettled::default());
         let pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<RpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let (startup_tx, startup_rx) = mpsc::channel::<StartupSignal>();
+        if !reservation.install_attempt(startup_tx.clone(), Arc::clone(&stopping)) {
+            reservation.clear_attempt();
+            set_status(&self.sink, key, &status, RuntimeStatus::Stopped, None);
+            return SpawnReport {
+                outcome: StartupOutcome::Aborted,
+                pid: None,
+                status: RuntimeStatus::Stopped,
+                stderr_tail: tail_snapshot(&stderr_tail),
+            };
+        }
 
         // S3/S8 of `agent-profiles.md`: the delegation gate is decided HERE, per
         // spawn, from the file on disk — never cached at boot, so the switch the
@@ -609,30 +848,35 @@ impl ProcessManager {
         {
             Ok(child) => child,
             Err(err) => {
+                reservation.clear_attempt();
+                let canceled = reservation.cancelled.load(Ordering::SeqCst);
                 let message = format!("failed to spawn pi ({pi_binary}): {err}");
                 push_stderr(&stderr_tail, message.clone());
-                set_status(
-                    &self.sink,
-                    key,
-                    &status,
-                    RuntimeStatus::Crashed,
-                    Some(message),
-                );
+                let (outcome, final_status, error) = if canceled {
+                    (StartupOutcome::Aborted, RuntimeStatus::Stopped, None)
+                } else {
+                    (
+                        StartupOutcome::Crashed,
+                        RuntimeStatus::Crashed,
+                        Some(message),
+                    )
+                };
+                set_status(&self.sink, key, &status, final_status, error);
                 return SpawnReport {
-                    outcome: StartupOutcome::Crashed,
+                    outcome,
                     pid: None,
-                    status: RuntimeStatus::Crashed,
+                    status: final_status,
                     stderr_tail: tail_snapshot(&stderr_tail),
                 };
             }
         };
         let pid = child.id();
+        reservation.set_pid(pid);
         let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
         let (stdin_tx, stdin_rx) = mpsc::channel::<StdinMsg>();
-        let (startup_tx, startup_rx) = mpsc::channel::<StartupSignal>();
 
         // stdin writer: one channel in, one pipe out, nothing else touches it.
         if let Some(mut pipe) = stdin_pipe {
@@ -719,11 +963,15 @@ impl ProcessManager {
             let pending = Arc::clone(&pending);
             let exit = Arc::clone(&exit);
             let settled = Arc::clone(&settled);
+            let reservation = Arc::clone(reservation);
             thread::spawn(move || {
                 let code = child.wait().ok().and_then(|status| status.code());
                 // Nobody can answer a pending request once the child is gone.
                 lock(&pending).clear();
-                let deliberate = stopping.load(Ordering::SeqCst);
+                // A cancelled reservation is a deliberate stop even if the exit
+                // beats the stop's `stopping` store; never call it a crash.
+                let deliberate =
+                    stopping.load(Ordering::SeqCst) || reservation.cancelled.load(Ordering::SeqCst);
                 let final_status = if deliberate {
                     RuntimeStatus::Stopped
                 } else {
@@ -761,7 +1009,7 @@ impl ProcessManager {
             });
         }
 
-        let outcome = self.await_startup(&startup_rx, &stdin_tx);
+        let outcome = self.await_startup(&startup_rx, &stdin_tx, reservation);
         match outcome {
             StartupOutcome::Ready => {
                 let session = Arc::new(SessionProcess {
@@ -775,27 +1023,80 @@ impl ProcessManager {
                     exit,
                     settled,
                 });
-                lock(&self.sessions).insert(key.to_string(), session);
-                set_status(&self.sink, key, &status, RuntimeStatus::Ready, None);
-                SpawnReport {
-                    outcome,
-                    pid: Some(pid),
-                    status: RuntimeStatus::Ready,
-                    stderr_tail: tail_snapshot(&stderr_tail),
+                // Swap the reservation for the live session atomically. If a
+                // stop cancelled the reservation while readiness was arriving,
+                // do not register it: tear the child down and report Aborted.
+                let registered = {
+                    let mut sessions = lock(&self.sessions);
+                    let ours = matches!(
+                        sessions.get(key),
+                        Some(RegistryEntry::Pending(existing))
+                            if Arc::ptr_eq(existing, reservation)
+                    );
+                    if ours && !reservation.cancelled.load(Ordering::SeqCst) {
+                        sessions.insert(key.to_string(), RegistryEntry::Live(Arc::clone(&session)));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                reservation.clear_attempt();
+                if registered {
+                    let final_status =
+                        set_status(&self.sink, key, &status, RuntimeStatus::Ready, None);
+                    let outcome = match final_status {
+                        RuntimeStatus::Ready => StartupOutcome::Ready,
+                        RuntimeStatus::Stopped => StartupOutcome::Aborted,
+                        _ => StartupOutcome::Crashed,
+                    };
+                    SpawnReport {
+                        outcome,
+                        pid: Some(pid),
+                        status: final_status,
+                        stderr_tail: tail_snapshot(&stderr_tail),
+                    }
+                } else {
+                    session.stopping.store(true, Ordering::SeqCst);
+                    let _ = session.stdin.send(StdinMsg::Close);
+                    force_stop(pid, &session.exit, &self.timeouts);
+                    let tail = tail_snapshot(&stderr_tail);
+                    set_status(&self.sink, key, &status, RuntimeStatus::Stopped, None);
+                    SpawnReport {
+                        outcome: StartupOutcome::Aborted,
+                        pid: Some(pid),
+                        status: RuntimeStatus::Stopped,
+                        stderr_tail: tail,
+                    }
                 }
             }
             _ => {
+                // A stop that raced the failure wins: cancellation is never
+                // reported as a crash.
+                let cancelled = outcome == StartupOutcome::Aborted
+                    || reservation.cancelled.load(Ordering::SeqCst);
+                if cancelled {
+                    stopping.store(true, Ordering::SeqCst);
+                }
+                reservation.clear_attempt();
                 // Close stdin, then reap the whole tree: a timed-out or crashed
                 // attempt must leave no process behind for the retry to inherit.
                 let _ = stdin_tx.send(StdinMsg::Close);
                 force_stop(pid, &exit, &self.timeouts);
                 let tail = tail_snapshot(&stderr_tail);
-                let error = Some(tail.join("\n")).filter(|text| !text.trim().is_empty());
-                set_status(&self.sink, key, &status, RuntimeStatus::Crashed, error);
+                let (outcome, final_status, error) = if cancelled {
+                    (StartupOutcome::Aborted, RuntimeStatus::Stopped, None)
+                } else {
+                    (
+                        outcome,
+                        RuntimeStatus::Crashed,
+                        Some(tail.join("\n")).filter(|text| !text.trim().is_empty()),
+                    )
+                };
+                set_status(&self.sink, key, &status, final_status, error);
                 SpawnReport {
                     outcome,
                     pid: Some(pid),
-                    status: RuntimeStatus::Crashed,
+                    status: final_status,
                     stderr_tail: tail,
                 }
             }
@@ -808,6 +1109,7 @@ impl ProcessManager {
         &self,
         startup: &mpsc::Receiver<StartupSignal>,
         stdin: &mpsc::Sender<StdinMsg>,
+        reservation: &PendingSpawn,
     ) -> StartupOutcome {
         let probe =
             format!("{{\"type\":\"{STARTUP_PROBE_COMMAND}\",\"id\":\"{STARTUP_PROBE_ID}\"}}\n");
@@ -815,11 +1117,18 @@ impl ProcessManager {
         let deadline = Instant::now() + self.timeouts.ready;
         let mut next_probe = Instant::now();
         loop {
+            if reservation.cancelled.load(Ordering::SeqCst) {
+                return StartupOutcome::Aborted;
+            }
             let now = Instant::now();
             if now >= next_probe {
                 if stdin.send(StdinMsg::Line(probe.clone())).is_err() {
                     // stdin is already gone: the child cannot answer any more.
-                    return StartupOutcome::Crashed;
+                    return if reservation.cancelled.load(Ordering::SeqCst) {
+                        StartupOutcome::Aborted
+                    } else {
+                        StartupOutcome::Crashed
+                    };
                 }
                 next_probe = now + tick;
             }
@@ -827,10 +1136,29 @@ impl ProcessManager {
                 return StartupOutcome::Timeout;
             }
             match startup.recv_timeout((deadline - now).min(tick)) {
-                Ok(StartupSignal::Ready) => return StartupOutcome::Ready,
-                Ok(StartupSignal::Exited) => return StartupOutcome::Crashed,
+                Ok(StartupSignal::Ready) => {
+                    return if reservation.cancelled.load(Ordering::SeqCst) {
+                        StartupOutcome::Aborted
+                    } else {
+                        StartupOutcome::Ready
+                    };
+                }
+                Ok(StartupSignal::Exited) => {
+                    return if reservation.cancelled.load(Ordering::SeqCst) {
+                        StartupOutcome::Aborted
+                    } else {
+                        StartupOutcome::Crashed
+                    };
+                }
+                Ok(StartupSignal::Aborted) => return StartupOutcome::Aborted,
                 Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return StartupOutcome::Crashed,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return if reservation.cancelled.load(Ordering::SeqCst) {
+                        StartupOutcome::Aborted
+                    } else {
+                        StartupOutcome::Crashed
+                    };
+                }
             }
         }
     }
@@ -842,10 +1170,13 @@ impl ProcessManager {
         command: &str,
         fields: Map<String, Value>,
     ) -> Result<RpcResponse, ProcessError> {
-        let session = lock(&self.sessions)
-            .get(key)
-            .cloned()
-            .ok_or_else(|| ProcessError::NotRunning(key.to_string()))?;
+        let session = {
+            let sessions = lock(&self.sessions);
+            match sessions.get(key) {
+                Some(RegistryEntry::Live(session)) => session.clone(),
+                _ => return Err(ProcessError::NotRunning(key.to_string())),
+            }
+        };
         let encoded = lock(&session.codec).encode_request(command, fields);
         let (waiter, response) = mpsc::sync_channel::<RpcResponse>(1);
         lock(&session.pending).insert(encoded.id.clone(), waiter);
@@ -886,10 +1217,13 @@ impl ProcessManager {
         request_id: &str,
         answer: &UiAnswer,
     ) -> Result<(), ProcessError> {
-        let session = lock(&self.sessions)
-            .get(key)
-            .cloned()
-            .ok_or_else(|| ProcessError::NotRunning(key.to_string()))?;
+        let session = {
+            let sessions = lock(&self.sessions);
+            match sessions.get(key) {
+                Some(RegistryEntry::Live(session)) => session.clone(),
+                _ => return Err(ProcessError::NotRunning(key.to_string())),
+            }
+        };
         let line = encode_ui_response(request_id, answer);
         session
             .stdin
@@ -900,8 +1234,38 @@ impl ProcessManager {
     /// Stops the session's child: stdin EOF, then signal the whole process tree
     /// after the grace periods. Idempotent, like `stopAndWait` for a dead child.
     pub fn stop_and_wait(&self, key: &str) -> Result<(), ProcessError> {
-        let Some(session) = lock(&self.sessions).remove(key) else {
-            return Ok(());
+        enum Target {
+            Live(Arc<SessionProcess>),
+            Pending(Arc<PendingSpawn>),
+            None,
+        }
+        let target = {
+            let mut sessions = lock(&self.sessions);
+            if let Some(pending) = Self::flag_pending_cancel(&mut sessions, key) {
+                Target::Pending(pending)
+            } else {
+                match sessions.remove(key) {
+                    Some(RegistryEntry::Live(session)) => Target::Live(session),
+                    _ => Target::None,
+                }
+            }
+        };
+        let session = match target {
+            Target::None => return Ok(()),
+            Target::Pending(pending) => {
+                // The spawn owns cleanup; wait (bounded) until it has killed its
+                // child and left the registry so a stop cannot race a late
+                // registration. A synchronous stop from the spawn owner's own
+                // sink callback cannot wait for itself: the owner is guaranteed
+                // to see the flag and clean up as soon as the callback returns.
+                pending.wake_cancel();
+                if !pending.is_owner_thread() && !pending.wait_finished(self.pending_stop_timeout())
+                {
+                    return Err(ProcessError::StopTimeout(key.to_string()));
+                }
+                return Ok(());
+            }
+            Target::Live(session) => session,
         };
         // Set before closing stdin: the exit watcher reads it to tell a deliberate
         // stop (Stopped) from an unexpected exit (Crashed).
@@ -949,8 +1313,36 @@ impl ProcessManager {
     /// Idempotent like `stop_and_wait`: a key with no child is nothing to abort
     /// and nothing to kill.
     pub fn abort_and_wait(&self, key: &str) -> Result<AbortOutcome, ProcessError> {
-        let Some(session) = lock(&self.sessions).get(key).cloned() else {
-            return Ok(AbortOutcome::NotRunning);
+        enum Target {
+            Live(Arc<SessionProcess>),
+            Pending(Arc<PendingSpawn>),
+            None,
+        }
+        let target = {
+            let mut sessions = lock(&self.sessions);
+            if let Some(pending) = Self::flag_pending_cancel(&mut sessions, key) {
+                Target::Pending(pending)
+            } else {
+                match sessions.get(key) {
+                    Some(RegistryEntry::Live(session)) => Target::Live(session.clone()),
+                    _ => Target::None,
+                }
+            }
+        };
+        let session = match target {
+            Target::None => return Ok(AbortOutcome::NotRunning),
+            Target::Pending(pending) => {
+                // There is no turn to settle yet; a stop during startup must
+                // cancel the pending child rather than report NotRunning and
+                // leave it to register afterwards.
+                pending.wake_cancel();
+                if !pending.is_owner_thread() && !pending.wait_finished(self.pending_stop_timeout())
+                {
+                    return Err(ProcessError::StopTimeout(key.to_string()));
+                }
+                return Ok(AbortOutcome::Killed);
+            }
+            Target::Live(session) => session,
         };
         session.settled.reset();
         let encoded = lock(&session.codec).encode_request("abort", Map::new());
@@ -975,18 +1367,39 @@ impl ProcessManager {
 
     /// Status of a live session, `None` when nothing is running under `key`.
     pub fn status(&self, key: &str) -> Option<SessionSnapshot> {
-        let session = lock(&self.sessions).get(key).cloned()?;
-        let status = *lock(&session.status);
-        let error = if status == RuntimeStatus::Crashed {
-            Some(tail_snapshot(&session.stderr_tail).join("\n")).filter(|text| !text.is_empty())
-        } else {
-            None
+        enum EntrySnapshot {
+            Live(Arc<SessionProcess>),
+            Pending(Arc<PendingSpawn>),
+        }
+        let entry = {
+            let sessions = lock(&self.sessions);
+            match sessions.get(key) {
+                Some(RegistryEntry::Live(session)) => EntrySnapshot::Live(session.clone()),
+                Some(RegistryEntry::Pending(pending)) => EntrySnapshot::Pending(pending.clone()),
+                None => return None,
+            }
         };
-        Some(SessionSnapshot {
-            status,
-            pid: session.pid,
-            error,
-        })
+        match entry {
+            EntrySnapshot::Pending(pending) => Some(SessionSnapshot {
+                status: RuntimeStatus::Spawning,
+                pid: pending.pid().unwrap_or(0),
+                error: None,
+            }),
+            EntrySnapshot::Live(session) => {
+                let status = *lock(&session.status);
+                let error = if status == RuntimeStatus::Crashed {
+                    Some(tail_snapshot(&session.stderr_tail).join("\n"))
+                        .filter(|text| !text.is_empty())
+                } else {
+                    None
+                };
+                Some(SessionSnapshot {
+                    status,
+                    pid: session.pid,
+                    error,
+                })
+            }
+        }
     }
 
     /// Stops every session. Called when the app exits: the children die with
@@ -998,19 +1411,21 @@ impl ProcessManager {
         }
     }
 
-    /// Ids of the sessions that currently have a live child (`Spawning` or
-    /// `Ready`), sorted so the answer is stable across calls. Reads the registry
-    /// only: this never spawns or touches a process (S5, `live_session_ids`).
+    /// Ids of the sessions that currently have a live child (`Spawning`,
+    /// `Ready` or `Running`), sorted so the answer is stable across calls. Reads
+    /// the registry only: this never spawns or touches a process (S5,
+    /// `live_session_ids`). A pending start counts until a stop cancels it.
     pub fn live_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = lock(&self.sessions)
             .iter()
-            .filter(|(_, session)| {
-                matches!(
-                    *lock(&session.status),
-                    RuntimeStatus::Spawning | RuntimeStatus::Ready
-                )
+            .filter_map(|(key, entry)| match entry {
+                RegistryEntry::Live(session) => {
+                    is_live_status(*lock(&session.status)).then(|| key.clone())
+                }
+                RegistryEntry::Pending(pending) => {
+                    (!pending.cancelled.load(Ordering::SeqCst)).then(|| key.clone())
+                }
             })
-            .map(|(key, _)| key.clone())
             .collect();
         ids.sort();
         ids
@@ -1801,6 +2216,48 @@ exit 3
     const FAKE_PI_SILENT: &str = r#"#!/bin/sh
 printf 'attempt\n' >> '@ATTEMPTS@'
 sleep 30
+"#;
+
+    /// Slow-ready child: answers the probe after a short delay, leaving a wide
+    /// window for a concurrent spawn or stop to race the pending reservation.
+    const FAKE_PI_SLOW_READY: &str = r#"#!/bin/sh
+printf 'attempt\n' >> '@ATTEMPTS@'
+sleep 0.3
+printf '%s\n' '{"type":"response","id":"__startup_probe__","command":"get_state","success":true,"data":{}}'
+while IFS= read -r line; do :; done
+printf 'exited\n' >> '@MARKER@'
+"#;
+
+    /// Starting child: reads stdin but never answers the probe, so it stays
+    /// pending until a stop cancels the startup.
+    const FAKE_PI_SLOW_START: &str = r#"#!/bin/sh
+printf 'attempt\n' >> '@ATTEMPTS@'
+while IFS= read -r line; do :; done
+printf 'exited\n' >> '@MARKER@'
+"#;
+
+    /// Crashes once, then stays pending on the retry so a concurrent spawn can
+    /// prove the key stays reserved across the retry.
+    const FAKE_PI_CRASH_THEN_SLOW_READY: &str = r#"#!/bin/sh
+count=0
+if [ -f '@ATTEMPTS@' ]; then count=$(wc -l < '@ATTEMPTS@' | tr -d ' '); fi
+printf 'attempt\n' >> '@ATTEMPTS@'
+if [ "$count" -eq 0 ]; then exit 3; fi
+sleep 0.3
+printf '%s\n' '{"type":"response","id":"__startup_probe__","command":"get_state","success":true,"data":{}}'
+while IFS= read -r line; do :; done
+printf 'exited\n' >> '@MARKER@'
+"#;
+
+    /// Crashes once, then waits without answering the retry probe so a stop can
+    /// cancel the startup during the retry.
+    const FAKE_PI_CRASH_THEN_WAIT: &str = r#"#!/bin/sh
+count=0
+if [ -f '@ATTEMPTS@' ]; then count=$(wc -l < '@ATTEMPTS@' | tr -d ' '); fi
+printf 'attempt\n' >> '@ATTEMPTS@'
+if [ "$count" -eq 0 ]; then exit 3; fi
+while IFS= read -r line; do :; done
+printf 'exited\n' >> '@MARKER@'
 "#;
 
     /// A child that asks the human one question and records every answer line it
@@ -3173,6 +3630,635 @@ printf 'exited\n' >> '@MARKER@'
 
         manager.stop_all();
         assert!(!manager.contains("s1") && !manager.contains("s2"));
+    }
+
+    // Concurrency: two spawns racing while the first is still starting must
+    // reserve the key atomically, so only one child is ever started.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_spawns_for_one_key_start_a_single_child() {
+        let scratch = Scratch::new("concurrent_spawn");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(
+            &scratch,
+            "fake-pi.sh",
+            &attempts,
+            &marker,
+            FAKE_PI_SLOW_READY,
+        );
+        let collected = Arc::new(Collected::default());
+        let manager = ProcessManager::with_timeouts(collected.sink(), test_timeouts());
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let results: Vec<Result<SpawnReport, ProcessError>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let manager = manager.clone();
+                let binary = binary.clone();
+                let session_file = session_file.clone();
+                let cwd = cwd.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    manager.spawn(
+                        "s1",
+                        &binary,
+                        &session_file,
+                        SessionModel {
+                            provider: TEST_PROVIDER,
+                            model: TEST_MODEL,
+                            thinking: None,
+                        },
+                        &cwd,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("spawn thread panicked"))
+                .collect()
+        });
+
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "exactly one spawn wins the key: {results:?}"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(ProcessError::AlreadyRunning(_))))
+                .count(),
+            1,
+            "the losing spawn is rejected, never a second child: {results:?}"
+        );
+        assert_eq!(
+            attempts_count(&attempts),
+            1,
+            "only one pi child may be started for the key"
+        );
+        assert_eq!(
+            manager.status("s1").map(|snapshot| snapshot.status),
+            Some(RuntimeStatus::Ready)
+        );
+        assert_eq!(manager.live_ids(), vec!["s1".to_string()]);
+        manager.stop_all();
+    }
+
+    // Concurrency across the retry: the reservation outlives a crashed first
+    // attempt, so a spawn arriving while the retry is starting is rejected.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_spawn_during_retry_is_rejected() {
+        let scratch = Scratch::new("retry_reserved");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(
+            &scratch,
+            "fake-pi.sh",
+            &attempts,
+            &marker,
+            FAKE_PI_CRASH_THEN_SLOW_READY,
+        );
+        let collected = Arc::new(Collected::default());
+        let manager = ProcessManager::with_timeouts(collected.sink(), test_timeouts());
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+
+        let spawner = {
+            let manager = manager.clone();
+            let binary = binary.clone();
+            let session_file = session_file.clone();
+            let cwd = cwd.clone();
+            thread::spawn(move || {
+                manager.spawn(
+                    "s1",
+                    &binary,
+                    &session_file,
+                    SessionModel {
+                        provider: TEST_PROVIDER,
+                        model: TEST_MODEL,
+                        thinking: None,
+                    },
+                    &cwd,
+                )
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts_count(&attempts) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            attempts_count(&attempts),
+            2,
+            "the crashed attempt must have reached its retry"
+        );
+        let duplicate = manager.spawn(
+            "s1",
+            &binary,
+            &session_file,
+            SessionModel {
+                provider: TEST_PROVIDER,
+                model: TEST_MODEL,
+                thinking: None,
+            },
+            &cwd,
+        );
+        assert!(
+            matches!(duplicate, Err(ProcessError::AlreadyRunning(_))),
+            "a spawn during the retry must be rejected: {duplicate:?}"
+        );
+
+        let report = spawner
+            .join()
+            .expect("spawn thread panicked")
+            .expect("spawn");
+        assert_eq!(
+            report.outcome,
+            StartupOutcome::Ready,
+            "stderr: {:?}",
+            report.stderr_tail
+        );
+        assert_eq!(
+            attempts_count(&attempts),
+            2,
+            "one initial try plus one retry"
+        );
+        assert_eq!(manager.live_ids(), vec!["s1".to_string()]);
+        manager.stop_all();
+    }
+
+    // A Running session is still live: it must be reported by live_ids and block
+    // a duplicate spawn just like Ready/Spawning.
+    #[cfg(unix)]
+    #[test]
+    fn running_session_counts_as_live_and_blocks_duplicate_spawn() {
+        let scratch = Scratch::new("running_live");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(&scratch, "fake-pi.sh", &attempts, &marker, FAKE_PI);
+        let collected = Arc::new(Collected::default());
+        let manager = ProcessManager::with_timeouts(collected.sink(), test_timeouts());
+
+        let report = manager
+            .spawn(
+                "s1",
+                script.to_str().unwrap(),
+                &scratch.path("s1.jsonl"),
+                SessionModel {
+                    provider: TEST_PROVIDER,
+                    model: TEST_MODEL,
+                    thinking: None,
+                },
+                &scratch.dir,
+            )
+            .expect("spawn");
+        assert_eq!(report.outcome, StartupOutcome::Ready);
+        let pid = report.pid.expect("ready child has a pid");
+        let response = manager
+            .send("s1", "prompt", {
+                let mut map = Map::new();
+                map.insert("message".to_string(), json!("hi"));
+                map
+            })
+            .expect("prompt response");
+        assert!(response.success);
+        assert_eq!(
+            manager.status("s1").map(|snapshot| snapshot.status),
+            Some(RuntimeStatus::Running)
+        );
+        assert_eq!(
+            manager.live_ids(),
+            vec!["s1".to_string()],
+            "Running must count as a live session"
+        );
+
+        let duplicate = manager.spawn(
+            "s1",
+            script.to_str().unwrap(),
+            &scratch.path("s1.jsonl"),
+            SessionModel {
+                provider: TEST_PROVIDER,
+                model: TEST_MODEL,
+                thinking: None,
+            },
+            &scratch.dir,
+        );
+        assert!(
+            matches!(duplicate, Err(ProcessError::AlreadyRunning(_))),
+            "a Running session must not be replaced by a competing spawn: {duplicate:?}"
+        );
+        assert_eq!(
+            manager.status("s1"),
+            Some(SessionSnapshot {
+                status: RuntimeStatus::Running,
+                pid,
+                error: None,
+            }),
+            "the live Running process stays registered untouched"
+        );
+        assert_eq!(attempts_count(&attempts), 1);
+        manager.stop_all();
+    }
+
+    // A late Ready must never resurrect a terminal status published by the exit
+    // watcher or by a stop.
+    #[test]
+    fn terminal_status_is_not_resurrected_by_late_ready() {
+        let collected = Arc::new(Collected::default());
+        let sink = collected.sink();
+        for terminal in [RuntimeStatus::Crashed, RuntimeStatus::Stopped] {
+            let status = Mutex::new(RuntimeStatus::Ready);
+            let error = (terminal == RuntimeStatus::Crashed).then(|| "boom".to_string());
+            set_status(&sink, "s1", &status, terminal, error);
+            let final_status = set_status(&sink, "s1", &status, RuntimeStatus::Ready, None);
+            assert_eq!(
+                final_status, terminal,
+                "a late Ready must not overwrite {terminal:?}"
+            );
+            assert_eq!(*lock(&status), terminal);
+        }
+        let seen = statuses(&collected.snapshot());
+        assert!(
+            !seen.contains(&RuntimeStatus::Ready),
+            "no Ready event may follow a terminal one: {seen:?}"
+        );
+    }
+
+    // A sink callback that synchronously stops its own in-flight spawn must not
+    // wait for the spawn owner thread (itself) or panic: it flags cancellation
+    // and the owner cleans up as soon as the callback returns.
+    #[cfg(unix)]
+    #[test]
+    fn reentrant_stop_from_spawn_sink_cancels_without_deadlock() {
+        let scratch = Scratch::new("reentrant_stop");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(&scratch, "fake-pi.sh", &attempts, &marker, FAKE_PI);
+        let manager_slot: Arc<StdMutex<Option<ProcessManager>>> = Arc::new(StdMutex::new(None));
+        let stop_ok = Arc::new(StdMutex::new(None));
+        let reentered = Arc::new(AtomicBool::new(false));
+        let sink: EventSink = {
+            let manager_slot = Arc::clone(&manager_slot);
+            let stop_ok = Arc::clone(&stop_ok);
+            let reentered = Arc::clone(&reentered);
+            Arc::new(move |key: &str, event: &AgentEvent| {
+                if matches!(
+                    event,
+                    AgentEvent::ProcessStatus {
+                        status: RuntimeStatus::Spawning,
+                        ..
+                    }
+                ) && !reentered.swap(true, Ordering::SeqCst)
+                {
+                    let manager = manager_slot
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("manager installed before spawn");
+                    let ok = manager.stop_and_wait(key).is_ok();
+                    *stop_ok.lock().unwrap() = Some(ok);
+                }
+            })
+        };
+        let manager = ProcessManager::with_timeouts(sink, test_timeouts());
+        *manager_slot.lock().unwrap() = Some(manager.clone());
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let spawner = {
+            let manager = manager.clone();
+            thread::spawn(move || {
+                let report = manager.spawn(
+                    "s1",
+                    &binary,
+                    &session_file,
+                    SessionModel {
+                        provider: TEST_PROVIDER,
+                        model: TEST_MODEL,
+                        thinking: None,
+                    },
+                    &cwd,
+                );
+                let _ = done_tx.send(report);
+            })
+        };
+
+        let report = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reentrant stop must not deadlock the spawn owner")
+            .expect("spawn");
+        assert_eq!(report.outcome, StartupOutcome::Aborted);
+        assert_eq!(report.status, RuntimeStatus::Stopped);
+        assert_eq!(
+            *stop_ok.lock().unwrap(),
+            Some(true),
+            "owner-thread cancellation is accepted without waiting"
+        );
+        assert_eq!(attempts_count(&attempts), 0, "no child may be started");
+        assert!(!manager.contains("s1"));
+        spawner.join().expect("spawn thread panicked");
+        manager.stop_all();
+    }
+
+    // A stop for a pending start whose owner is blocked must time out bounded
+    // and return an error instead of claiming success or hanging.
+    #[cfg(unix)]
+    #[test]
+    fn stop_of_stuck_pending_spawn_is_bounded_and_not_success() {
+        let scratch = Scratch::new("pending_timeout");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(&scratch, "fake-pi.sh", &attempts, &marker, FAKE_PI);
+        let entered = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        let sink: EventSink = {
+            let entered = Arc::clone(&entered);
+            let gate = Arc::clone(&gate);
+            Arc::new(move |_, event: &AgentEvent| {
+                if matches!(
+                    event,
+                    AgentEvent::ProcessStatus {
+                        status: RuntimeStatus::Spawning,
+                        ..
+                    }
+                ) && !entered.swap(true, Ordering::SeqCst)
+                {
+                    let (released, cv) = &*gate;
+                    let mut guard = released.lock().unwrap();
+                    while !*guard {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                }
+            })
+        };
+        let timeouts = Timeouts {
+            stop_grace: Duration::from_millis(40),
+            kill_grace: Duration::from_millis(40),
+            ..test_timeouts()
+        };
+        let manager = ProcessManager::with_timeouts(sink, timeouts);
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+        let spawner = {
+            let manager = manager.clone();
+            thread::spawn(move || {
+                manager.spawn(
+                    "s1",
+                    &binary,
+                    &session_file,
+                    SessionModel {
+                        provider: TEST_PROVIDER,
+                        model: TEST_MODEL,
+                        thinking: None,
+                    },
+                    &cwd,
+                )
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "spawn never reached its sink"
+        );
+
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let stopper = {
+            let manager = manager.clone();
+            thread::spawn(move || {
+                let _ = stop_tx.send(manager.stop_and_wait("s1"));
+            })
+        };
+        let stopped = stop_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop must return within its bound");
+        {
+            let (released, cv) = &*gate;
+            *released.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(
+            matches!(stopped, Err(ProcessError::StopTimeout(_))),
+            "a timed-out pending stop must not report success: {stopped:?}"
+        );
+        let report = spawner
+            .join()
+            .expect("spawn thread panicked")
+            .expect("spawn");
+        assert_eq!(report.outcome, StartupOutcome::Aborted);
+        assert_eq!(attempts_count(&attempts), 0);
+        stopper.join().expect("stop thread panicked");
+        assert!(!manager.contains("s1"));
+    }
+
+    // Stop during the startup wait cancels the pending spawn, kills its child and
+    // returns only after the reservation is gone; the spawn reports Aborted.
+    #[cfg(unix)]
+    #[test]
+    fn stop_during_pending_spawn_cancels_it_and_leaves_no_child() {
+        let scratch = Scratch::new("stop_pending");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(
+            &scratch,
+            "fake-pi.sh",
+            &attempts,
+            &marker,
+            FAKE_PI_SLOW_START,
+        );
+        let collected = Arc::new(Collected::default());
+        let manager = ProcessManager::with_timeouts(collected.sink(), test_timeouts());
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+
+        let spawner = {
+            let manager = manager.clone();
+            thread::spawn(move || {
+                manager.spawn(
+                    "s1",
+                    &binary,
+                    &session_file,
+                    SessionModel {
+                        provider: TEST_PROVIDER,
+                        model: TEST_MODEL,
+                        thinking: None,
+                    },
+                    &cwd,
+                )
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = manager.status("s1");
+            if matches!(&snapshot, Some(snapshot) if snapshot.status == RuntimeStatus::Spawning && snapshot.pid > 0)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the pending child never became visible: {snapshot:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            manager.live_ids(),
+            vec!["s1".to_string()],
+            "a pending start is live until cancelled"
+        );
+
+        let started = Instant::now();
+        manager.stop_and_wait("s1").expect("stop pending");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stopping a pending startup must not wait out the whole ready deadline: {:?}",
+            started.elapsed()
+        );
+        let report = spawner
+            .join()
+            .expect("spawn thread panicked")
+            .expect("spawn");
+        assert_eq!(report.outcome, StartupOutcome::Aborted);
+        assert_eq!(report.status, RuntimeStatus::Stopped);
+        assert!(!statuses(&collected.snapshot()).contains(&RuntimeStatus::Crashed));
+        assert_eq!(attempts_count(&attempts), 1, "no retry after cancellation");
+        assert!(!manager.contains("s1"), "the reservation must be gone");
+        assert!(manager.status("s1").is_none());
+        assert!(manager.live_ids().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            std::fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .contains("exited"),
+            "the cancelled child must be reaped"
+        );
+    }
+
+    // Shutdown uses the same pending coordination: stop_all cancels a start that
+    // has not registered yet instead of leaving it to become ready afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_during_pending_spawn_cancels_it() {
+        let scratch = Scratch::new("stop_all_pending");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(
+            &scratch,
+            "fake-pi.sh",
+            &attempts,
+            &marker,
+            FAKE_PI_SLOW_START,
+        );
+        let collected = Arc::new(Collected::default());
+        let manager = ProcessManager::with_timeouts(collected.sink(), test_timeouts());
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+
+        let spawner = {
+            let manager = manager.clone();
+            thread::spawn(move || {
+                manager.spawn(
+                    "s1",
+                    &binary,
+                    &session_file,
+                    SessionModel {
+                        provider: TEST_PROVIDER,
+                        model: TEST_MODEL,
+                        thinking: None,
+                    },
+                    &cwd,
+                )
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts_count(&attempts) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(attempts_count(&attempts), 1);
+
+        manager.stop_all();
+        let report = spawner
+            .join()
+            .expect("spawn thread panicked")
+            .expect("spawn");
+        assert_eq!(report.outcome, StartupOutcome::Aborted);
+        assert!(manager.status("s1").is_none());
+        assert!(manager.live_ids().is_empty());
+        assert_eq!(attempts_count(&attempts), 1);
+    }
+
+    // Stop during the retry cancels the second attempt too and never starts a
+    // third one.
+    #[cfg(unix)]
+    #[test]
+    fn stop_during_retry_cancels_the_pending_spawn() {
+        let scratch = Scratch::new("stop_retry");
+        let attempts = scratch.path("attempts");
+        let marker = scratch.path("marker");
+        let script = write_script(
+            &scratch,
+            "fake-pi.sh",
+            &attempts,
+            &marker,
+            FAKE_PI_CRASH_THEN_WAIT,
+        );
+        let collected = Arc::new(Collected::default());
+        let manager = ProcessManager::with_timeouts(collected.sink(), test_timeouts());
+        let binary = script.to_string_lossy().to_string();
+        let session_file = scratch.path("s1.jsonl");
+        let cwd = scratch.dir.clone();
+
+        let spawner = {
+            let manager = manager.clone();
+            thread::spawn(move || {
+                manager.spawn(
+                    "s1",
+                    &binary,
+                    &session_file,
+                    SessionModel {
+                        provider: TEST_PROVIDER,
+                        model: TEST_MODEL,
+                        thinking: None,
+                    },
+                    &cwd,
+                )
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts_count(&attempts) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(attempts_count(&attempts), 2, "retry must have started");
+
+        manager.stop_and_wait("s1").expect("stop retry");
+        let report = spawner
+            .join()
+            .expect("spawn thread panicked")
+            .expect("spawn");
+        assert_eq!(report.outcome, StartupOutcome::Aborted);
+        assert_eq!(
+            attempts_count(&attempts),
+            2,
+            "no third attempt after cancellation"
+        );
+        assert!(manager.status("s1").is_none());
+        assert!(manager.live_ids().is_empty());
     }
 
     // Handles are cheap to clone so a Tauri command can move one onto a worker

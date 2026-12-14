@@ -96,8 +96,10 @@ in the local `.docs/04-arquitectura-base.md`; treat it as provisional until vers
   one line per requested tool, then the page-numbered document — and the label the transcript and the
   queue keep names the attachments without copying the text. A request is a line of the prompt, never
   an execution, a settings write or a permission bypass.
-- **Session start (planned):** command → runtime supervisor spawns `pi --mode rpc` → events → typed
-  Tauri events → Vue; `upsert_session` records the pi session path in the index.
+- **Session start:** the supervisor reserves a key before launching `pi --mode rpc`. The reservation
+  spans the readiness probe and crash retry. Concurrent callers see `Spawning` instead of starting
+  another child. Stop can cancel a reserved launch; it waits outside the registry lock. Both `Ready`
+  and `Running` remain live. Typed Tauri events update the Vue buffer for the originating session.
 - **Zoom (`⌘`/`Ctrl` `+`, `-`, `0`):** a document-level `keydown` in `src/App.vue` → `zoomAction` /
   `nextZoomLevel` in `src/lib/zoom.ts` (pure; covered by `tests/zoom.test.ts`) → `setWebviewZoom()` in
   `src/contracts/window.ts` → `commands::set_webview_zoom` → `zoom::validate_scale` → Tauri
