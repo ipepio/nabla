@@ -24,7 +24,7 @@
 // session file: the extension answers the call with it and the index row carries
 // it, so `resolveSubagentChild` matches on `sessionPath` first and only falls back
 // to the agent name.
-import { computed, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import {
   commandErrorMessage,
   sessionTranscript,
@@ -37,7 +37,9 @@ import type {
 } from "../contracts/types";
 import { t } from "./i18n";
 import { sendAppNotification } from "./notifications";
+import { activeSession } from "./session-store";
 import type { ChatMessage } from "./session-store";
+import { subagentViewSurvivesSelection } from "./subagent-selection";
 
 /** Everything known about one chat's children, keyed by the parent's session id. */
 interface ParentChildren {
@@ -480,6 +482,22 @@ export function closeSubagentView(): void {
   syncPolling();
 }
 
+// A child view covers exactly one chat. Every way of selecting a chat — the
+// sidebar, the workspace activation and the command palette — lands on the shared
+// selection, so this is the one place that has to make the covered column give
+// way to a different target (issue #1). Selecting the child's own parent keeps the
+// view: opening a child is deliberate, and re-selecting its chat is not a request
+// to leave it.
+const stopSelectionWatch = watch(
+  [() => activeSession.value?.sessionId, () => activeSession.value?.workspaceId],
+  () => {
+    if (!subagentViewSurvivesSelection(openSubagent.value, activeSession.value)) {
+      closeSubagentView();
+    }
+  },
+  { flush: "sync" },
+);
+
 // ── the one interval (H4.1) ──────────────────────────────────────────────────
 
 /** Is any known child (or the one on screen) working right now? */
@@ -543,6 +561,7 @@ async function pollRunningChildren(): Promise<void> {
  */
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
+    stopSelectionWatch();
     stopPolling();
   });
 }

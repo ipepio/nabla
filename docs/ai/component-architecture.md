@@ -59,11 +59,28 @@ one contracts module. Do not add layers that the current screens do not need.
 - After a successful write, reload or patch the affected data deliberately — do not assume the
   database changed the UI state.
 
+## The update check — one retryable action
+
+A network failure is a state to retry from, never a terminal one (issue #6):
+
+- **The sidebar check is disabled only while an attempt is in flight.** `src/lib/update-check.ts`
+  owns the transition (`idle → checking → idle | failed`), and every outcome leaves `checking`, so a
+  failed check can always be started again. A manual failure stays in the footer as a destructive
+  `Alert` with its own "Try again" button (plus the icon's "click to retry" tooltip); the silent
+  background poll records nothing. Pinned by `tests/update-check.test.ts`.
+- **A failed download offers "Try again".** `UpdateDialog.vue` keeps the same button enabled and
+  relabels it, and the retry calls `install_update` again — a whole new download, since the Rust
+  installer releases its in-progress guard on every error path. Reopening the dialog clears the
+  previous failure and progress frame.
+
 ## Drawer startup — one chooser tab, one boot read
 
 The tools drawer is the first screen a session reaches for, so its startup path is one open and one
 settings read (S1/S2 of `odd/tasks/drawer-responsiveness-oauth.md`):
 
+- **Visibility follows the selected chat.** `App.vue` remembers whether the drawer was open for
+  each chat while the app is running. New chats start closed, and the empty shell has its own
+  visibility state. The dock layout and running tools remain scoped to the workspace.
 - **The drawer opens on its chooser.** `openDrawer()` in `src/components/tools/dock.ts` is the only
   path that seeds a tab: it reconciles the dock with the active workspace and the enabled tools
   first, then adds one EMPTY tab when the drawer has none, so choosing a tool is one click instead
@@ -145,6 +162,11 @@ context-menu variant (`finishedGroup`) offering show/hide plus
 first when the open child is inside the set, deletes with `Promise.allSettled` so one failure does not
 strand the rest, forgets the group's expanded state, and force-reloads that parent's children only —
 never the whole drawer.
+- **A selected chat replaces an open child view.** `src/lib/subagent-selection.ts` owns the policy:
+the watcher follows chat identity, not transcript loads or child opens. A change to a chat other
+than the child's parent — in the same workspace or another — closes the child view. Opening a
+child of a stopped parent still does not select or start that parent.
+Pinned by `tests/subagent-selection.test.ts`.
 
 ## The Browser pane — one pane, N tabs
 

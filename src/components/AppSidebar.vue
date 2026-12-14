@@ -70,6 +70,14 @@ import { themedBrand } from "@/lib/brand";
 import { t } from "@/lib/i18n";
 import { sessionRefresh } from "@/lib/session-refresh";
 import {
+  applyUpdateCheckOutcome,
+  beginUpdateCheck,
+  canCheckForUpdate,
+  idleUpdateCheck,
+  type UpdateCheckOutcome,
+  type UpdateCheckState,
+} from "@/lib/update-check";
+import {
   activeSession,
   activeSessionTitle,
   busyIds,
@@ -849,14 +857,21 @@ async function handleOpenSubagent(
 ) {
   const parent = opened.parent;
   const child = opened.child;
-  if (workspace.id !== props.activeWorkspaceId) await handleSelectWorkspace(workspace);
-  if (
-    activeSession.value?.sessionId !== String(parent.id) &&
-    liveIds.value.includes(String(parent.id))
-  ) {
-    await selectSession(parent);
+  if (workspace.id !== props.activeWorkspaceId) {
+    const selectedId = activeSession.value?.sessionId;
+    await handleSelectWorkspace(workspace);
+    if (
+      props.activeWorkspaceId !== workspace.id ||
+      activeSession.value?.sessionId !== selectedId
+    ) return;
   }
-  openSubagentView(child, String(parent.id), workspace.id);
+  const parentId = String(parent.id);
+  if (activeSession.value?.sessionId !== parentId && liveIds.value.includes(parentId)) {
+    // Selection lands synchronously. Do not wait for transcript loading before
+    // opening the child, or an older click could cover a subsequent selection.
+    void selectSession(parent);
+  }
+  openSubagentView(child, parentId, workspace.id);
 }
 
 /**
@@ -1008,7 +1023,12 @@ async function handleSaveWorkspaceRename() {
 // ── In-app GitHub Releases updater ─────────────────────────────────────────
 const updateInfo = ref<UpdateInfo | null>(null);
 const updateAvailable = computed(() => updateInfo.value?.available === true);
-const checkingUpdate = ref(false);
+// Issue #6: a network failure ends an attempt, it does not close the action.
+// The state module keeps `checking` the only disabled state and remembers the
+// failure so the button can offer the retry instead of looking inert.
+const updateCheck = ref<UpdateCheckState>(idleUpdateCheck());
+const checkingUpdate = computed(() => updateCheck.value.checking);
+const updateError = computed(() => updateCheck.value.error);
 const upToDateFlash = ref(false);
 const updateDialogOpen = ref(false);
 let updateBootTimer: number | null = null;
@@ -1020,6 +1040,9 @@ const updateTooltip = computed(() => {
   if (updateAvailable.value && updateInfo.value) {
     return `Update available: v${updateInfo.value.latestVersion}`;
   }
+  if (updateError.value !== null) {
+    return `Update check failed: ${updateError.value} — click to retry`;
+  }
   if (upToDateFlash.value && updateInfo.value) {
     return `Up to date (v${updateInfo.value.currentVersion})`;
   }
@@ -1027,24 +1050,34 @@ const updateTooltip = computed(() => {
 });
 
 async function runUpdateCheck(interactive: boolean): Promise<void> {
-  if (checkingUpdate.value) return;
-  checkingUpdate.value = true;
+  if (!canCheckForUpdate(updateCheck.value)) return;
+  updateCheck.value = beginUpdateCheck();
+  // The flash belongs to the previous answer; a retry must show the spinner.
+  upToDateFlash.value = false;
+  if (upToDateTimer !== null) {
+    window.clearTimeout(upToDateTimer);
+    upToDateTimer = null;
+  }
+
+  let outcome: UpdateCheckOutcome;
   try {
-    const info = await checkForUpdate();
-    updateInfo.value = info;
-    if (info.available && interactive) {
-      updateDialogOpen.value = true;
-    } else if (!info.available && interactive) {
-      upToDateFlash.value = true;
-      if (upToDateTimer !== null) window.clearTimeout(upToDateTimer);
-      upToDateTimer = window.setTimeout(() => {
-        upToDateFlash.value = false;
-      }, 3500);
-    }
-  } catch {
-    // Silent background check failures stay quiet; manual check simply settles.
-  } finally {
-    checkingUpdate.value = false;
+    outcome = { ok: true, info: await checkForUpdate() };
+  } catch (cause) {
+    // The failure settles the attempt either way. A manual check surfaces the
+    // message next to the retry; the silent background poll keeps quiet.
+    outcome = { ok: false, error: commandErrorMessage(cause) };
+  }
+  updateCheck.value = applyUpdateCheckOutcome(outcome, interactive);
+  if (!outcome.ok) return;
+
+  updateInfo.value = outcome.info;
+  if (outcome.info.available && interactive) {
+    updateDialogOpen.value = true;
+  } else if (!outcome.info.available && interactive) {
+    upToDateFlash.value = true;
+    upToDateTimer = window.setTimeout(() => {
+      upToDateFlash.value = false;
+    }, 3500);
   }
 }
 
@@ -1053,6 +1086,13 @@ function handleUpdateClick(): void {
     updateDialogOpen.value = true;
     return;
   }
+  // Idle, up to date or failed: the click always starts a whole new check, which
+  // is the retry after a network error and needs no restart.
+  void runUpdateCheck(true);
+}
+
+/** The inline retry next to a failed check; the icon button does the same. */
+function retryUpdateCheck(): void {
   void runUpdateCheck(true);
 }
 
@@ -1360,6 +1400,28 @@ onUnmounted(() => {
     </SidebarContent>
 
     <SidebarFooter class="overflow-x-hidden px-2.5 py-2.5">
+      <!-- Issue #6: a failed check is a state to retry from, so the footer keeps
+           the reason visible (hover alone is not an offer) and its retry is the
+           same check path, not a restart. Hidden in the icon rail, where the
+           update button itself is hidden too. -->
+      <Alert
+        v-if="updateError"
+        variant="destructive"
+        class="mb-2 group-data-[collapsible=icon]:hidden"
+      >
+        <AlertDescription class="space-y-2 text-xs">
+          <span class="block break-words">Update check failed: {{ updateError }}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            :disabled="checkingUpdate"
+            @click="retryUpdateCheck"
+          >
+            Try again
+          </Button>
+        </AlertDescription>
+      </Alert>
       <!-- S1 of `settings-dialog.md`: the gear opens the two-pane settings
            dialog; the icon-only update button sits on the right (hidden when
            collapsed, where a dot on the Settings icon signals an available update). -->
@@ -1392,7 +1454,9 @@ onUnmounted(() => {
               :class="
                 updateAvailable
                   ? 'border border-primary/40 bg-primary/15 text-primary hover:bg-primary/25 hover:text-primary'
-                  : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
+                  : updateError
+                    ? 'text-destructive hover:bg-secondary hover:text-destructive'
+                    : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
               "
               :disabled="checkingUpdate"
               :aria-label="updateTooltip"

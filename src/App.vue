@@ -4,7 +4,7 @@
 //
 // The drawer owns the workspace and settings data; this component owns only the
 // active selection, so ChatPanel receives one workspace instead of the list.
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from "vue";
 import { PanelRightCloseIcon, RotateCcwIcon } from "@lucide/vue";
 import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
@@ -37,7 +37,11 @@ import { setWebviewZoom } from "./contracts/window";
 import { t } from "./lib/i18n";
 import { pendingOpenFileRequest } from "./lib/open-file-request";
 import { enabledTools, isToolEnabled, showChatPreviews } from "./lib/preferences";
-import { selectSession } from "./lib/session-store";
+import { activeSession, selectSession } from "./lib/session-store";
+import {
+  toolsDrawerVisible,
+  writeToolsDrawerVisible,
+} from "./lib/tools-drawer-visibility";
 import {
   applyDocumentZoom,
   createZoomController,
@@ -74,12 +78,41 @@ async function handlePaletteSelectSession(payload: {
 }
 
 const activeWorkspace = ref<WorkspaceInfo | null>(null);
-// Right tools drawer (S6): collapsed by default; the chat header and the empty
-// state both expose the toggle, so it is reachable in every state. `toolsLoaded`
-// defers mounting `ResizableAside` and `ToolTabs` until the first open, while
-// `v-show` keeps them mounted afterwards so collapsing preserves Terminal PTYs
-// and Browser views.
-const toolsOpen = ref(false);
+// Right tools drawer (S6): visibility follows the selected chat (issues #2/#3),
+// while the tabs inside it stay workspace-scoped in `dock.ts`. A chat that never
+// wrote a value is closed, so opening it in one chat never covers another. The
+// no-session fallback is separate on purpose: opening the drawer in the empty
+// shell must not make the first chat selected afterwards start open. Every write
+// goes through this writable computed, including the template's assignments.
+//
+// `toolsLoaded` stays app-wide: it defers mounting `ResizableAside` and
+// `ToolTabs` until the drawer first opens in any chat, and `v-show` keeps them
+// mounted afterwards so collapsing preserves Terminal PTYs and Browser views.
+const toolsOpenBySession = reactive(new Map<string, boolean>());
+const toolsOpenWithoutSession = ref(false);
+// The sidebar can change workspaces before selecting its next chat.
+const drawerSessionId = computed(() => {
+  const session = activeSession.value;
+  return session && session.workspaceId === activeWorkspace.value?.id
+    ? session.sessionId
+    : null;
+});
+const toolsOpen = computed<boolean>({
+  get: () =>
+    toolsDrawerVisible(
+      toolsOpenBySession,
+      drawerSessionId.value,
+      toolsOpenWithoutSession.value,
+    ),
+  set: (open) => {
+    const fallback = writeToolsDrawerVisible(
+      toolsOpenBySession,
+      drawerSessionId.value,
+      open,
+    );
+    if (fallback !== null) toolsOpenWithoutSession.value = fallback;
+  },
+});
 const toolsLoaded = ref(false);
 watch(
   toolsOpen,
@@ -198,10 +231,14 @@ async function openPathInFilesDrawer(
   rootOverride?: string | null,
 ): Promise<void> {
   if (!isToolEnabled("files")) return;
+  const workspaceId = activeWorkspace.value?.id;
+  const sessionId = drawerSessionId.value;
   const rootPath = rootOverride || activeWorkspace.value?.path || "";
   if (rootPath === "") return;
   try {
     const resolved = await fsResolveEntry(rootPath, candidate);
+    // Do not open the drawer on a different chat while the path is resolving.
+    if (activeWorkspace.value?.id !== workspaceId || drawerSessionId.value !== sessionId) return;
     const tabId =
       resolved.kind === "dir"
         ? openDirectoryInDrawer(

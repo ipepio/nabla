@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ArrowDownToLineIcon, ExternalLinkIcon, LoaderCircleIcon } from "@lucide/vue";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -36,6 +36,13 @@ const progressPercent = computed<number | null>(() => {
   const p = progress.value;
   if (!p || !p.total || p.total <= 0) return null;
   return Math.min(100, Math.round((p.downloaded / p.total) * 100));
+});
+
+// Issue #6: a failed download is retryable. The same button starts the whole
+// attempt again — a fresh download, not a cached failure — and says so.
+const installLabel = computed(() => {
+  if (installing.value) return "Updating…";
+  return error.value ? "Try again" : "Update now";
 });
 
 const stageLabel = computed(() => {
@@ -104,6 +111,15 @@ onBeforeUnmount(() => {
   disposed = true;
   unlistenProgress?.();
   unlistenProgress = null;
+});
+
+// A reopened dialog belongs to the next attempt: the previous failure and its
+// last progress frame must not read as the current state. A live install keeps
+// its frame, since it is still the attempt on screen.
+watch(open, (isOpen) => {
+  if (!isOpen) return;
+  error.value = null;
+  if (!installing.value) progress.value = null;
 });
 </script>
 
@@ -175,7 +191,7 @@ onBeforeUnmount(() => {
             :disabled="installing || !info.assetUrl"
             @click="handleInstall"
           >
-            {{ installing ? "Updating…" : "Update now" }}
+            {{ installLabel }}
           </Button>
         </div>
       </DialogFooter>
