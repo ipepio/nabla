@@ -32,8 +32,6 @@ const loading = usageLoading;
 const error = usageError;
 const snapshot = usageSnapshot;
 const selectedTab = ref<string>("all");
-/** The human picked this tab explicitly, so background refreshes must not move it. */
-const tabChosenByUser = ref(false);
 
 /** Maps a session/composer provider id to its corresponding quota providerId. */
 function mapProviderToQuotaId(provider: string | null | undefined): string | null {
@@ -49,17 +47,6 @@ const activeQuotaId = computed<string | null>(() => mapProviderToQuotaId(props.a
 
 function selectTab(id: string): void {
   selectedTab.value = id;
-  tabChosenByUser.value = true;
-}
-
-function syncTabToActiveProvider(): void {
-  const s = snapshot.value;
-  const target = activeQuotaId.value;
-  if (s && target && s.quotas.some((q) => q.providerId === target)) {
-    selectedTab.value = target;
-  } else {
-    selectedTab.value = "all";
-  }
 }
 
 function refresh(): void {
@@ -71,17 +58,12 @@ function refresh(): void {
 function handleOpenChange(next: boolean): void {
   open.value = next;
   if (next) {
-    tabChosenByUser.value = false;
-    syncTabToActiveProvider();
+    // Open on All: the header pill already summarizes the active provider, and
+    // the popover is where the human sees every subscribed account at once.
+    selectedTab.value = "all";
     void ensureUsageLoaded();
   }
 }
-
-watch(activeQuotaId, () => {
-  if (!open.value) {
-    syncTabToActiveProvider();
-  }
-});
 
 watch(snapshot, (current) => {
   if (!current) {
@@ -93,9 +75,6 @@ watch(snapshot, (current) => {
     !current.quotas.some((quota) => quota.providerId === selectedTab.value)
   ) {
     selectedTab.value = "all";
-  }
-  if (open.value && selectedTab.value === "all" && !tabChosenByUser.value) {
-    syncTabToActiveProvider();
   }
 });
 

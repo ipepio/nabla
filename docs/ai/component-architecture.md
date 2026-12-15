@@ -180,6 +180,10 @@ in-flight prefetch is joined.
   accessible `role="status"` announcement; a loaded popover shows the snapshot timestamp and keeps the
   previous data visible beside any error. The snapshot lives in memory only — never `localStorage`,
   `sessionStorage` or SQLite.
+- **Fresh subscription tokens.** `usage.rs` resolves Anthropic and OpenAI Codex bearer tokens through
+  `pi auth print-bearer-token --min-expiry`, so an expired OAuth credential is refreshed under pi's lock
+  instead of scraped stale from `auth.json`; legacy `~/.codex`, `~/.pi/agent` and `~/.claude` files are
+  fallback sources only while unexpired. The token stays in Rust — only quota numbers cross IPC.
 
 Pinned by `tests/usage-store.test.ts`.
 

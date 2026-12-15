@@ -2,8 +2,11 @@
 //!
 //! Combines:
 //! 1. Live subscription quota windows (5h / 7d) for authenticated accounts:
-//!    - OpenAI/ChatGPT via Nabla's `auth.json` (`openai-codex`) or `~/.codex/auth.json`
-//!    - Claude Code via `~/.claude/.credentials.json`, Nabla's `auth.json`, or macOS Keychain
+//!    - OpenAI/ChatGPT Codex and Anthropic via `pi auth print-bearer-token`, which
+//!      refreshes an expired OAuth token under pi's credential lock before
+//!      returning it; legacy `~/.codex/auth.json`, `~/.pi/agent/auth.json`,
+//!      `~/.claude/.credentials.json` and macOS Keychain are read only as a
+//!      fallback and only while their token is still valid.
 //!    - Antigravity via local language server Connect-RPC probe (`RetrieveUserQuotaSummary` /
 //!      `GetUserStatus`), falling back to local Nabla usage tracking
 //! 2. Declarative custom provider usage endpoints & native presets (e.g. NaN Builders,
@@ -14,8 +17,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -26,6 +30,10 @@ const QUOTA_TIMEOUT: Duration = Duration::from_secs(8);
 const AGY_CLI_TIMEOUT: Duration = Duration::from_secs(25);
 const BILLING_TIMEOUT: Duration = Duration::from_secs(2);
 const USAGE_CONFIG_FILE: &str = "provider-usage.json";
+/// Deadline for the one-shot `pi auth print-bearer-token` child.
+const PI_TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Remaining lifetime pi requires before reusing a stored OAuth token.
+const PI_TOKEN_MIN_EXPIRY: &str = "5m";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1201,6 +1209,134 @@ async fn fetch_antigravity_quota(home_dir: &Path) -> Option<ProviderQuotaSnapsho
     })
 }
 
+/// Reads the bearer token printed by `pi auth print-bearer-token`.
+/// Diagnostics live on stderr (discarded); stdout is a single token line.
+fn parse_bearer_token_stdout(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| !line.is_empty())
+        .filter(|line| !line.chars().any(char::is_whitespace))
+        .map(str::to_string)
+}
+
+/// Resolves a fresh OAuth bearer token through pi's own credential store.
+///
+/// `pi auth print-bearer-token --min-expiry` refreshes an expired token under
+/// pi's lock and persists the rotated credentials, so the usage snapshot never
+/// scrapes an auth.json that no session has touched for an hour. The child runs
+/// with the same isolated agent dir and environment allowlist as any other pi
+/// spawn, and the deadline kills it instead of leaking a process. The token
+/// stays in Rust: only quota numbers cross IPC.
+fn pi_bearer_token(pi_binary: &str, agent_dir: &Path, provider: &str) -> Option<String> {
+    let resolved = crate::pi_runtime::resolve_pi(pi_binary);
+    let mut command = Command::new(&resolved.program);
+    command.args(&resolved.prefix_args);
+    command.args([
+        "auth",
+        "print-bearer-token",
+        "--provider",
+        provider,
+        "--min-expiry",
+        PI_TOKEN_MIN_EXPIRY,
+    ]);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::null());
+    command.env_clear();
+    for (name, value) in crate::process::forwarded_env(std::env::vars()) {
+        command.env(name, value);
+    }
+    if let Some(node_path) = resolved.node_path {
+        command.env("NODE_PATH", node_path);
+    }
+    command.env("PI_CODING_AGENT_DIR", agent_dir);
+    let mut child = command.spawn().ok()?;
+    let deadline = std::time::Instant::now() + PI_TOKEN_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut stdout = String::new();
+    child.stdout.take()?.read_to_string(&mut stdout).ok()?;
+    parse_bearer_token_stdout(&stdout)
+}
+
+/// Tries Nabla's isolated pi account first, then the user's global pi auth as a
+/// legacy fallback. The global directory is only touched when it has an auth
+/// file; other directories never spawn a probing CLI child.
+fn resolve_pi_bearer_token(
+    pi_binary: &str,
+    pi_agent_dir: &Path,
+    home_dir: &Path,
+    provider: &str,
+) -> Option<String> {
+    if let Some(token) = pi_bearer_token(pi_binary, pi_agent_dir, provider) {
+        return Some(token);
+    }
+    let global_agent = home_dir.join(".pi").join("agent");
+    if global_agent.as_path() != pi_agent_dir && global_agent.join("auth.json").is_file() {
+        return pi_bearer_token(pi_binary, &global_agent, provider);
+    }
+    None
+}
+
+/// Whether a stored `~/.claude/.credentials.json` payload is still valid.
+fn claude_credentials_fresh(raw: &str, now_ms: u64) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let expires = val
+        .get("claudeAiOauth")
+        .and_then(|o| o.get("expiresAt"))
+        .or_else(|| val.get("expiresAt"))
+        .and_then(Value::as_u64);
+    expires.is_none_or(|ms| ms > now_ms.saturating_add(30_000))
+}
+
+fn has_claude_auth_signal(pi_agent_dir: &Path, home_dir: &Path) -> bool {
+    let has_oauth_entry = |path: &Path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|val| {
+                val.get("anthropic")
+                    .and_then(Value::as_object)
+                    .is_some_and(|entry| {
+                        entry.get("type").and_then(Value::as_str) == Some("oauth")
+                            && entry
+                                .get("access")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+            })
+    };
+    has_oauth_entry(&pi_agent_dir.join("auth.json"))
+        || has_oauth_entry(&home_dir.join(".pi").join("agent").join("auth.json"))
+        || home_dir.join(".claude").join(".credentials.json").is_file()
+        || crate::acp::catalog::find_in_path("claude").is_some()
+}
+
 fn extract_claude_token_from_json(raw: &str) -> Option<String> {
     let val: Value = serde_json::from_str(raw).ok()?;
     val.get("claudeAiOauth")
@@ -1214,25 +1350,35 @@ fn extract_claude_token_from_json(raw: &str) -> Option<String> {
 }
 
 fn read_claude_oauth_token(pi_agent_dir: &Path, home_dir: &Path) -> Option<String> {
-    let path = home_dir.join(".claude").join(".credentials.json");
-    if let Ok(raw) = fs::read_to_string(path)
+    let now_ms = now_secs().saturating_mul(1000);
+    let creds = home_dir.join(".claude").join(".credentials.json");
+    if let Ok(raw) = fs::read_to_string(&creds)
+        && claude_credentials_fresh(&raw, now_ms)
         && let Some(tok) = extract_claude_token_from_json(&raw)
     {
         return Some(tok);
     }
 
-    let nabla_auth = pi_agent_dir.join("auth.json");
-    if let Ok(raw) = fs::read_to_string(nabla_auth)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(entry) = val.get("anthropic").and_then(Value::as_object)
-        && entry.get("type").and_then(Value::as_str) == Some("oauth")
-        && let Some(tok) = entry
-            .get("access")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Some(tok.to_string());
+    for auth_path in [
+        pi_agent_dir.join("auth.json"),
+        home_dir.join(".pi").join("agent").join("auth.json"),
+    ] {
+        if let Ok(raw) = fs::read_to_string(auth_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(entry) = val.get("anthropic").and_then(Value::as_object)
+            && entry.get("type").and_then(Value::as_str) == Some("oauth")
+            && entry
+                .get("expires")
+                .and_then(Value::as_u64)
+                .is_none_or(|ms| ms > now_ms.saturating_add(30_000))
+            && let Some(tok) = entry
+                .get("access")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(tok.to_string());
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1248,13 +1394,56 @@ fn read_claude_oauth_token(pi_agent_dir: &Path, home_dir: &Path) -> Option<Strin
             && out.status.success()
         {
             let raw = String::from_utf8_lossy(&out.stdout);
-            if let Some(tok) = extract_claude_token_from_json(raw.trim()) {
+            let raw = raw.trim();
+            if claude_credentials_fresh(raw, now_ms)
+                && let Some(tok) = extract_claude_token_from_json(raw)
+            {
                 return Some(tok);
             }
         }
     }
 
     None
+}
+
+fn jwt_exp_ms(token: &str) -> Option<u64> {
+    let payload_b64 = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let payload: Value = serde_json::from_slice(&decoded).ok()?;
+    payload
+        .get("exp")
+        .and_then(Value::as_u64)
+        .map(|secs| secs.saturating_mul(1000))
+}
+
+fn jwt_unexpired(token: &str, now_ms: u64) -> bool {
+    jwt_exp_ms(token).is_none_or(|exp| exp > now_ms.saturating_add(30_000))
+}
+
+/// Whether any OpenAI Codex OAuth credential exists, fresh or expired. Used
+/// only to pick a clearer error than a bare HTTP 401 when a refresh failed.
+fn has_openai_codex_credential(pi_agent_dir: &Path, home_dir: &Path) -> bool {
+    let has_entry = |path: &Path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|val| {
+                val.get("openai-codex")
+                    .and_then(Value::as_object)
+                    .is_some_and(|entry| {
+                        entry.get("type").and_then(Value::as_str) == Some("oauth")
+                            && entry
+                                .get("access")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+            })
+    };
+    has_entry(&pi_agent_dir.join("auth.json"))
+        || has_entry(&home_dir.join(".pi").join("agent").join("auth.json"))
+        || home_dir.join(".codex").join("auth.json").is_file()
 }
 
 fn extract_chatgpt_account_id_from_jwt(token: &str) -> Option<String> {
@@ -1277,6 +1466,14 @@ fn read_openai_codex_from_auth_file(path: &Path) -> Option<(String, Option<Strin
     let val: Value = serde_json::from_str(&raw).ok()?;
     let entry = val.get("openai-codex").and_then(Value::as_object)?;
     if entry.get("type").and_then(Value::as_str) != Some("oauth") {
+        return None;
+    }
+    let now_ms = now_secs().saturating_mul(1000);
+    if entry
+        .get("expires")
+        .and_then(Value::as_u64)
+        .is_some_and(|ms| ms <= now_ms.saturating_add(30_000))
+    {
         return None;
     }
     let token = entry
@@ -1307,6 +1504,7 @@ fn read_openai_oauth_token(
         return Some(found);
     }
 
+    let now_ms = now_secs().saturating_mul(1000);
     let codex_auth = home_dir.join(".codex").join("auth.json");
     if let Ok(raw) = fs::read_to_string(codex_auth)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
@@ -1315,7 +1513,7 @@ fn read_openai_oauth_token(
             .and_then(|t| t.get("access_token"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && jwt_unexpired(s, now_ms))
     {
         let account_id = val
             .get("tokens")
@@ -1373,13 +1571,23 @@ fn detect_openai_direct_auth_kind(pi_agent_dir: &Path, home_dir: &Path) -> Optio
 
 async fn fetch_claude_quota(
     client: &reqwest::Client,
+    pi_binary: &str,
     pi_agent_dir: &Path,
     home_dir: &Path,
 ) -> Option<ProviderQuotaSnapshot> {
-    let token = match read_claude_oauth_token(pi_agent_dir, home_dir) {
+    let pi_binary_owned = pi_binary.to_string();
+    let agent = pi_agent_dir.to_path_buf();
+    let home = home_dir.to_path_buf();
+    let cli_token = tokio::task::spawn_blocking(move || {
+        resolve_pi_bearer_token(&pi_binary_owned, &agent, &home, "anthropic")
+    })
+    .await
+    .ok()
+    .flatten();
+    let token = match cli_token.or_else(|| read_claude_oauth_token(pi_agent_dir, home_dir)) {
         Some(t) => t,
         None => {
-            if crate::acp::catalog::find_in_path("claude").is_some() {
+            if has_claude_auth_signal(pi_agent_dir, home_dir) {
                 return Some(ProviderQuotaSnapshot {
                     provider_id: "claude".to_string(),
                     name: "Claude".to_string(),
@@ -1387,7 +1595,7 @@ async fn fetch_claude_quota(
                     windows: Vec::new(),
                     status: "unavailable".to_string(),
                     error: Some(
-                        "Sign in with `claude auth login` (or grant macOS Keychain access)."
+                        "Anthropic session expired or missing — sign in again from Settings → Providers → Anthropic."
                             .to_string(),
                     ),
                 });
@@ -1425,14 +1633,25 @@ async fn fetch_claude_quota(
                 error: Some(e.to_string()),
             }),
         },
-        Ok(r) => Some(ProviderQuotaSnapshot {
-            provider_id: "claude".to_string(),
-            name: "Claude".to_string(),
-            plan: None,
-            windows: Vec::new(),
-            status: "unavailable".to_string(),
-            error: Some(format!("HTTP {}", r.status().as_u16())),
-        }),
+        Ok(r) => {
+            let status = r.status();
+            let code = status.as_u16();
+            let error = if code == 401 || code == 403 {
+                format!(
+                    "Anthropic session rejected (HTTP {code}) — sign in again from Settings → Providers → Anthropic."
+                )
+            } else {
+                format!("HTTP {code}")
+            };
+            Some(ProviderQuotaSnapshot {
+                provider_id: "claude".to_string(),
+                name: "Claude".to_string(),
+                plan: None,
+                windows: Vec::new(),
+                status: "unavailable".to_string(),
+                error: Some(error),
+            })
+        }
         Err(e) => Some(ProviderQuotaSnapshot {
             provider_id: "claude".to_string(),
             name: "Claude".to_string(),
@@ -1446,38 +1665,67 @@ async fn fetch_claude_quota(
 
 async fn fetch_openai_quota(
     client: &reqwest::Client,
+    pi_binary: &str,
     pi_agent_dir: &Path,
     home_dir: &Path,
 ) -> Option<ProviderQuotaSnapshot> {
-    let (token, account_id) = match read_openai_oauth_token(pi_agent_dir, home_dir) {
-        Some(pair) => pair,
-        None => {
-            return match detect_openai_direct_auth_kind(pi_agent_dir, home_dir) {
-                Some("chatgpt-direct") => Some(ProviderQuotaSnapshot {
-                    provider_id: "openai".to_string(),
-                    name: "ChatGPT / OpenAI".to_string(),
-                    plan: Some("ChatGPT".to_string()),
-                    windows: Vec::new(),
-                    status: "unavailable".to_string(),
-                    error: Some(
-                        "Sign in with ChatGPT does not expose a quota API yet — open chatgpt.com/settings/usage (or connect Codex CLI for live 5h/7d bars)."
-                            .to_string(),
-                    ),
-                }),
-                Some("api-key") => Some(ProviderQuotaSnapshot {
-                    provider_id: "openai".to_string(),
-                    name: "OpenAI API".to_string(),
-                    plan: Some("API".to_string()),
-                    windows: Vec::new(),
-                    status: "unavailable".to_string(),
-                    error: Some(
-                        "API key accounts track billing at platform.openai.com/usage; local token usage is shown below."
-                            .to_string(),
-                    ),
-                }),
-                _ => None,
-            };
+    let pi_binary_owned = pi_binary.to_string();
+    let agent = pi_agent_dir.to_path_buf();
+    let home = home_dir.to_path_buf();
+    let cli_token = tokio::task::spawn_blocking(move || {
+        resolve_pi_bearer_token(&pi_binary_owned, &agent, &home, "openai-codex")
+    })
+    .await
+    .ok()
+    .flatten();
+    let (token, account_id) = match cli_token {
+        Some(token) => {
+            let account_id = extract_chatgpt_account_id_from_jwt(&token);
+            (token, account_id)
         }
+        None => match read_openai_oauth_token(pi_agent_dir, home_dir) {
+            Some(pair) => pair,
+            None => {
+                if has_openai_codex_credential(pi_agent_dir, home_dir) {
+                    return Some(ProviderQuotaSnapshot {
+                        provider_id: "openai".to_string(),
+                        name: "ChatGPT / Codex".to_string(),
+                        plan: None,
+                        windows: Vec::new(),
+                        status: "unavailable".to_string(),
+                        error: Some(
+                            "OpenAI Codex session expired — sign in again from Settings → Providers → OpenAI Codex."
+                                .to_string(),
+                        ),
+                    });
+                }
+                return match detect_openai_direct_auth_kind(pi_agent_dir, home_dir) {
+                    Some("chatgpt-direct") => Some(ProviderQuotaSnapshot {
+                        provider_id: "openai".to_string(),
+                        name: "ChatGPT / OpenAI".to_string(),
+                        plan: Some("ChatGPT".to_string()),
+                        windows: Vec::new(),
+                        status: "unavailable".to_string(),
+                        error: Some(
+                            "Sign in with ChatGPT does not expose a quota API yet — open chatgpt.com/settings/usage (or connect OpenAI Codex for live 5h/7d bars)."
+                                .to_string(),
+                        ),
+                    }),
+                    Some("api-key") => Some(ProviderQuotaSnapshot {
+                        provider_id: "openai".to_string(),
+                        name: "OpenAI API".to_string(),
+                        plan: Some("API".to_string()),
+                        windows: Vec::new(),
+                        status: "unavailable".to_string(),
+                        error: Some(
+                            "API key accounts track billing at platform.openai.com/usage; local token usage is shown below."
+                                .to_string(),
+                        ),
+                    }),
+                    _ => None,
+                };
+            }
+        },
     };
     let mut req = client
         .get("https://chatgpt.com/backend-api/wham/usage")
@@ -1509,14 +1757,25 @@ async fn fetch_openai_quota(
                 error: Some(e.to_string()),
             }),
         },
-        Ok(r) => Some(ProviderQuotaSnapshot {
-            provider_id: "openai".to_string(),
-            name: "ChatGPT / Codex".to_string(),
-            plan: None,
-            windows: Vec::new(),
-            status: "unavailable".to_string(),
-            error: Some(format!("HTTP {}", r.status().as_u16())),
-        }),
+        Ok(r) => {
+            let status = r.status();
+            let code = status.as_u16();
+            let error = if code == 401 || code == 403 {
+                format!(
+                    "OpenAI Codex session rejected (HTTP {code}) — sign in again from Settings → Providers → OpenAI Codex."
+                )
+            } else {
+                format!("HTTP {code}")
+            };
+            Some(ProviderQuotaSnapshot {
+                provider_id: "openai".to_string(),
+                name: "ChatGPT / Codex".to_string(),
+                plan: None,
+                windows: Vec::new(),
+                status: "unavailable".to_string(),
+                error: Some(error),
+            })
+        }
         Err(e) => Some(ProviderQuotaSnapshot {
             provider_id: "openai".to_string(),
             name: "ChatGPT / Codex".to_string(),
@@ -1683,6 +1942,7 @@ pub async fn collect_usage_snapshot(
     data_dir: &Path,
     pi_agent_dir: &Path,
     home_dir: &Path,
+    pi_binary: &str,
 ) -> UsageSnapshot {
     let now = now_secs();
     let local_dirs = vec![data_dir.join("sessions"), pi_agent_dir.join("sessions")];
@@ -1700,8 +1960,8 @@ pub async fn collect_usage_snapshot(
 
     if let Ok(client) = reqwest::Client::builder().timeout(QUOTA_TIMEOUT).build() {
         let (claude, openai, agy) = tokio::join!(
-            fetch_claude_quota(&client, pi_agent_dir, home_dir),
-            fetch_openai_quota(&client, pi_agent_dir, home_dir),
+            fetch_claude_quota(&client, pi_binary, pi_agent_dir, home_dir),
+            fetch_openai_quota(&client, pi_binary, pi_agent_dir, home_dir),
             fetch_antigravity_quota(home_dir),
         );
         if let Some(q) = openai {
@@ -1918,6 +2178,67 @@ mod tests {
             Some("acct_123")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bearer_token_stdout_accepts_one_line_and_rejects_garbage() {
+        assert_eq!(
+            parse_bearer_token_stdout("\n  eyJ.token.sig \n"),
+            Some("eyJ.token.sig".to_string())
+        );
+        assert_eq!(parse_bearer_token_stdout("   \n"), None);
+        assert_eq!(
+            parse_bearer_token_stdout("two words\n"),
+            None,
+            "a diagnostic line is never mistaken for a token"
+        );
+    }
+
+    #[test]
+    fn stale_oauth_credentials_are_skipped_and_jwt_expiry_is_respected() {
+        let now_ms = 1_800_000_000_000u64;
+        assert!(claude_credentials_fresh(
+            r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1800000060000}}"#,
+            now_ms
+        ));
+        assert!(!claude_credentials_fresh(
+            r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1799999999000}}"#,
+            now_ms
+        ));
+        assert!(!claude_credentials_fresh("not json", now_ms));
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"exp":1800000000}"#);
+        let jwt = format!("hdr.{payload}.sig");
+        assert!(jwt_unexpired(&jwt, 1_799_999_000_000));
+        assert!(!jwt_unexpired(&jwt, 1_800_001_000_000));
+
+        let dir = std::env::temp_dir().join(format!(
+            "nabla-usage-token-freshness-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let auth = dir.join("auth.json");
+        fs::write(
+            &auth,
+            r#"{"openai-codex":{"type":"oauth","access":"old","expires":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_openai_codex_from_auth_file(&auth), None);
+        let future = now_secs().saturating_mul(1000).saturating_add(60_000);
+        fs::write(
+            &auth,
+            format!(
+                r#"{{"openai-codex":{{"type":"oauth","access":"fresh","expires":{future}}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_openai_codex_from_auth_file(&auth).map(|(token, _)| token),
+            Some("fresh".to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

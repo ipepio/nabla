@@ -4466,10 +4466,14 @@ pub fn acp_start_login(
 pub async fn get_usage_snapshot(
     state: State<'_, AppState>,
 ) -> Result<crate::usage::UsageSnapshot, String> {
+    let pi_binary = settings::load(&settings_path(&state))
+        .map(|settings| settings.pi_binary)
+        .unwrap_or_else(|_| "pi".to_string());
     Ok(crate::usage::collect_usage_snapshot(
         &state.data_dir,
         &state.pi_agent_dir,
         &state.home_dir,
+        &pi_binary,
     )
     .await)
 }
