@@ -149,6 +149,8 @@ import {
   setShowResponseMetrics,
   setShowToolDetails,
   nextPromptEnabled,
+  predictiveTextEnabled,
+  setPredictiveText,
   setToolEnabled,
   setWebSearchCredentials,
   setWebSearchEnabled,
@@ -640,6 +642,10 @@ async function setNextPromptEnabled(next: boolean) {
   }
 }
 
+function handlePredictiveText(next: boolean) {
+  void setPredictiveText(next);
+}
+
 function handleShowToolDetails(next: boolean) {
   void setShowToolDetails(next);
 }
@@ -1025,6 +1031,7 @@ async function handleSaveAll(): Promise<void> {
       showReasoning: showReasoning.value,
       showToolDetails: showToolDetails.value,
       suggestNextPrompt: nextPromptEnabled.value,
+      predictiveText: predictiveTextEnabled.value,
       showResponseMetrics: showResponseMetrics.value,
       showChatPreviews: showChatPreviews.value,
       queueMessages: queueMessages.value,
@@ -1374,14 +1381,63 @@ watch(open, (isOpen) => {
                       {{ t("settings.general.nextPrompt.description") }}
                     </p>
                   </div>
-                  <button type="button" role="switch" :aria-checked="nextPromptEnabled"
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="nextPromptEnabled"
                     :aria-label="t('settings.general.nextPrompt')"
-                    class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors"
-                    :class="nextPromptEnabled ? 'bg-primary' : 'bg-muted-foreground/30'"
                     :disabled="saving"
-                    @click="setNextPromptEnabled(!nextPromptEnabled)">
-                    <span aria-hidden="true" class="size-4 rounded-full bg-background transition-transform"
-                      :class="nextPromptEnabled ? 'translate-x-4' : 'translate-x-0'" />
+                    :class="[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50',
+                      nextPromptEnabled
+                        ? 'border-primary/40 bg-primary/15'
+                        : 'border-border bg-accent',
+                    ]"
+                    @click="setNextPromptEnabled(!nextPromptEnabled)"
+                  >
+                    <span
+                      :class="[
+                        'size-3.5 rounded-full transition-transform',
+                        nextPromptEnabled
+                          ? 'translate-x-4.5 bg-primary'
+                          : 'translate-x-0.5 bg-muted-foreground',
+                      ]"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+
+                <div class="flex items-start justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
+                  <div class="min-w-0">
+                    <p class="text-xs font-medium text-foreground">
+                      {{ t("settings.general.predictiveText") }}
+                    </p>
+                    <p class="mt-0.5 text-[11px] text-muted-foreground">
+                      {{ t("settings.general.predictiveText.description") }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="predictiveTextEnabled"
+                    :aria-label="t('settings.general.predictiveText')"
+                    :class="[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
+                      predictiveTextEnabled
+                        ? 'border-primary/40 bg-primary/15'
+                        : 'border-border bg-accent',
+                    ]"
+                    @click="handlePredictiveText(!predictiveTextEnabled)"
+                  >
+                    <span
+                      :class="[
+                        'size-3.5 rounded-full transition-transform',
+                        predictiveTextEnabled
+                          ? 'translate-x-4.5 bg-primary'
+                          : 'translate-x-0.5 bg-muted-foreground',
+                      ]"
+                      aria-hidden="true"
+                    />
                   </button>
                 </div>
 

@@ -307,6 +307,11 @@ export interface AppSettings {
    * absent or false value must never trigger a model call.
    */
   suggestNextPrompt: boolean;
+  /**
+   * Mirrors `Settings.predictiveText`: local inline composer completions while
+   * typing. Rust defaults it to `true`, so an absent field keeps the feature on.
+   */
+  predictiveText?: boolean;
   /** Model ids hidden from the composer picker (`Settings.hidden_models`). */
   hiddenModels?: string[];
   /** Behavior controls for external ACP CLI sessions. */

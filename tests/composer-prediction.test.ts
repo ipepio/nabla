@@ -119,3 +119,19 @@ test("recent prompt candidates are newest-first, unique and exclude attachments 
   assert.deepEqual(recentPromptCandidates(messages), ["fourth", "first", "third"]);
   assert.deepEqual(recentPromptCandidates(messages, 2), ["fourth", "first"]);
 });
+
+test("predictive text is optional while the empty AI follow-up has its own switch", () => {
+  const off = { ...base, predictiveText: false, focused: true };
+  assert.equal(
+    composerPrediction({ ...off, text: "explain the d", caret: 13, selectionEnd: 13 }),
+    null,
+  );
+  assert.deepEqual(
+    composerPrediction({ ...off, text: "" }),
+    {
+      kind: "empty",
+      text: "Type the next prompt…",
+      suffix: "Type the next prompt…",
+    },
+  );
+});

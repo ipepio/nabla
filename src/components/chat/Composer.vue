@@ -75,6 +75,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/lib/i18n";
 import { COMPOSER_MAX_WIDTH } from "@/lib/layout";
+import { predictiveTextEnabled } from "@/lib/preferences";
 import type { FsEntry, ProviderModels, SkillEntry } from "@/contracts/types";
 import {
   debugLog,
@@ -544,6 +545,7 @@ const prediction = computed<ComposerPrediction | null>(() =>
     disabled: props.disabled,
     composing: composing.value,
     menuOpen: suggestionsOpen.value,
+    predictiveText: predictiveTextEnabled.value,
     focused: focused.value,
   }),
 );

@@ -304,11 +304,13 @@ memory and ignored after navigation. When the draft becomes empty, the composer 
 skipped suggestion. An unavailable suggestion offers explicit retry instead of failing silently.
 A plain `ArrowRight` inserts it for editing. Bundles use the embedded SDK; unbundled debug builds
 can also resolve `dist/index.js` beside the configured npm Pi CLI, never from a chat workspace.
-While typing, `composer-prediction.ts` works offline. An in-memory index of recent plain user
+While typing, `composer-prediction.ts` works offline and is governed by Settings → General →
+Predictive text (default on, `settings.predictiveText`). An in-memory index of recent plain user
 prompts and common phrases matches the last one to three words, including after a space, and
 suggests a short continuation. No draft is sent. Accept with `Tab` or `ArrowRight`. IME composition, disabled input, an open `/` or `@` menu, a
 selection, or a caret away from the end suppresses prediction, so normal navigation and menus keep
-priority. The pure policy is pinned by `tests/composer-prediction.test.ts`.
+priority. Turning predictive text off leaves the empty-state AI follow-up to its own toggle. The pure
+policy is pinned by `tests/composer-prediction.test.ts`.
 
 ## What's New per release
 

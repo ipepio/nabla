@@ -46,6 +46,13 @@ export const showToolDetails = ref(false);
 export const nextPromptEnabled = ref(false);
 
 /**
+ * Local inline predictive text in the composer (offline phrases and recent
+ * prompts). Default `true`, matching Rust; AI follow-ups have their own
+ * `nextPromptEnabled` opt-in toggle.
+ */
+export const predictiveTextEnabled = ref(true);
+
+/**
  * Opt-in per-response metrics strip under assistant replies (duration, tokens,
  * tokens/sec, and cost). Default `false` until enabled in Settings.
  */
@@ -241,6 +248,7 @@ export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
   showToolDetails.value = settings?.showToolDetails ?? false;
   nextPromptEnabled.value = settings?.suggestNextPrompt ?? false;
+  predictiveTextEnabled.value = settings?.predictiveText ?? true;
   showResponseMetrics.value = settings?.showResponseMetrics ?? false;
   showChatPreviews.value = settings?.showChatPreviews ?? true;
   queueMessages.value = settings?.queueMessages ?? true;
@@ -287,6 +295,12 @@ export async function setShowReasoning(next: boolean): Promise<void> {
 export async function setShowToolDetails(next: boolean): Promise<void> {
   showToolDetails.value = next;
   await persist({ showToolDetails: next });
+}
+
+/** Turns local inline predictive text on or off and persists the choice. */
+export async function setPredictiveText(next: boolean): Promise<void> {
+  predictiveTextEnabled.value = next;
+  await persist({ predictiveText: next });
 }
 
 /** Shows or hides per-response telemetry (duration, tokens, tok/s, cost). */

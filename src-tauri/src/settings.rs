@@ -211,6 +211,12 @@ pub struct Settings {
     /// command checks this field server-side on every call.
     #[serde(default)]
     pub suggest_next_prompt: bool,
+    /// Local inline predictive text in the composer (offline phrases and recent
+    /// prompts). On by default, matching fresh installs and files written before
+    /// this field existed; turning it off leaves AI follow-ups to their own
+    /// `suggest_next_prompt` toggle.
+    #[serde(default = "default_true")]
+    pub predictive_text: bool,
     /// Behavior controls for external ACP CLI sessions.
     #[serde(default)]
     pub acp: AcpPreferences,
@@ -315,6 +321,7 @@ impl Default for Settings {
             show_response_metrics: false,
             show_chat_previews: default_true(),
             suggest_next_prompt: false,
+            predictive_text: default_true(),
             acp: AcpPreferences::default(),
         }
     }
@@ -1512,6 +1519,39 @@ mod tests {
         assert!(
             !legacy.suggest_next_prompt,
             "an absent preference keeps AI suggestions off"
+        );
+    }
+
+    #[test]
+    fn predictive_text_defaults_on_and_serializes_camel_case() {
+        let s = Settings::default();
+        assert!(s.predictive_text, "local predictive text ships enabled");
+        let json = serde_json::to_value(&s).expect("serialize");
+        assert_eq!(json["predictiveText"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn predictive_text_round_trips_false_and_legacy_files_read_true() {
+        let cfg = TempCfg::new("predictive_text");
+        let s = Settings {
+            predictive_text: false,
+            ..Settings::default()
+        };
+        save(&cfg.0, &s).expect("save");
+        let loaded = load(&cfg.0).expect("load");
+        assert!(!loaded.predictive_text);
+        let json = serde_json::to_value(&loaded).expect("serialize");
+        assert_eq!(json["predictiveText"], serde_json::json!(false));
+
+        std::fs::write(
+            &cfg.0,
+            r#"{"theme":"light","piBinary":"pi","provider":"nan","model":"glm5.3"}"#,
+        )
+        .expect("write fixture");
+        let legacy = load(&cfg.0).expect("an older settings file must load");
+        assert!(
+            legacy.predictive_text,
+            "an absent preference keeps local predictive text on"
         );
     }
 
