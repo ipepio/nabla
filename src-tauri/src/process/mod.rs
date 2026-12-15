@@ -2175,7 +2175,10 @@ mod tests {
 
     fn test_timeouts() -> Timeouts {
         Timeouts {
-            ready: Duration::from_millis(400),
+            // Above FAKE_PI_SLOW_READY's 300 ms sleep with room for shell and
+            // process spawn on a busy host; a 400 ms deadline made the
+            // concurrent-spawn test flaky.
+            ready: Duration::from_millis(1000),
             probe_interval: Duration::from_millis(50),
             stop_grace: Duration::from_millis(800),
             kill_grace: Duration::from_millis(400),
