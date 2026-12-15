@@ -1,0 +1,90 @@
+{
+  "version": "0.4.15",
+  "date": "2026-12-15",
+  "title": {
+    "en": "Nabla 0.4.15",
+    "es": "Nabla 0.4.15"
+  },
+  "summary": {
+    "en": "A faster, steadier day-to-day Nabla: session switches keep your prompt, Usage opens from cache, and composer suggestions are easier to use.",
+    "es": "Una versión más rápida y estable para el día a día: cambiar de sesión ya no pierde el prompt, Usage abre desde caché y las sugerencias del composer son más fáciles de usar."
+  },
+  "sections": [
+    {
+      "id": "sessions",
+      "title": {
+        "en": "Chat & sessions",
+        "es": "Chat y sesiones"
+      },
+      "items": {
+        "en": [
+          "Sending a prompt while switching sessions no longer hides the sent message or leaves a session stuck as busy.",
+          "The composer only shows one suggestion at a time: a ghost prompt when the field is empty, and a local inline completion while typing. Tab or → accepts it; IME and the / and @ menus keep priority.",
+          "Optional AI next-prompt suggestions (Settings → General). It uses the model of the current Pi session; the typing predictor remains local and never uses AI."
+        ],
+        "es": [
+          "El mensaje enviado al cambiar de sesión ya no desaparece ni deja la sesión atascada como si siguiera trabajando.",
+          "El composer muestra una sola sugerencia a la vez: un prompt fantasma con el campo vacío y una completion local mientras escribes. Tab o → la acepta; el IME y los menús / y @ conservan prioridad.",
+          "Sugerencia opcional del siguiente mensaje con IA (Ajustes → General). Usa el modelo de la sesión Pi actual; el predictor mientras escribes sigue siendo local y nunca usa IA."
+        ]
+      }
+    },
+    {
+      "id": "updates",
+      "title": {
+        "en": "Updates & Arch Linux",
+        "es": "Actualización y Arch Linux"
+      },
+      "items": {
+        "en": [
+          "Failed update checks and downloads can be retried from the update dialog.",
+          "Tagged releases now include a native nabla-bin Arch package, and the Arch updater selects that package only after verifying its published SHA-256.",
+          "On Arch, the updater hands off a verified package with a copyable sudo pacman -U command instead of silently finishing without installing."
+        ],
+        "es": [
+          "Los errores al comprobar o descargar una actualización se pueden reintentar desde el diálogo.",
+          "Las releases etiquetadas incluyen ahora un paquete nativo nabla-bin de Arch, y el actualizador de Arch lo elige sólo tras verificar el SHA-256 publicado.",
+          "En Arch, el actualizador entrega el paquete verificado con un comando sudo pacman -U copiable en lugar de terminar en silencio sin instalar."
+        ]
+      }
+    },
+    {
+      "id": "performance",
+      "title": {
+        "en": "Performance & memory",
+        "es": "Rendimiento y memoria"
+      },
+      "items": {
+        "en": [
+          "Faster session opening: transcript reads, queued prompts and document sync do less redundant work.",
+          "ACP and subagent transcripts are followed incrementally, and long session files are read with bounded memory.",
+          "Streaming chat and open code blocks are more stable; inactive session images are compacted to binary copies while preserving their bytes."
+        ],
+        "es": [
+          "Apertura de sesiones más rápida: las lecturas de transcripción, la cola de prompts y la sincronización de documentos hacen menos trabajo redundante.",
+          "Las transcripciones ACP y de subagentes se siguen de forma incremental, y los archivos de sesión largos se leen con memoria acotada.",
+          "El streaming del chat y los bloques de código abiertos son más estables; las imágenes de sesiones inactivas se compactan a copias binarias conservando sus bytes."
+        ]
+      }
+    },
+    {
+      "id": "usage",
+      "title": {
+        "en": "Usage & quotas",
+        "es": "Usage y cuotas"
+      },
+      "items": {
+        "en": [
+          "Usage opens from a shared in-memory snapshot instead of rescanning every session and provider each time.",
+          "The snapshot refreshes every five minutes while Nabla is visible, updates on demand, and keeps the last valid data when a provider fails.",
+          "Account and provider changes invalidate stale data immediately; the popover never blocks on a loading screen."
+        ],
+        "es": [
+          "Usage abre desde una instantánea compartida en memoria en lugar de volver a escanear sesiones y proveedores cada vez.",
+          "La instantánea se actualiza cada cinco minutos mientras Nabla es visible, admite actualización manual y conserva los últimos datos válidos si un proveedor falla.",
+          "Los cambios de cuenta y proveedor invalidan los datos antiguos al instante; el popover nunca bloquea con una pantalla de carga."
+        ]
+      }
+    }
+  ]
+}

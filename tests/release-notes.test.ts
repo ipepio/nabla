@@ -1,0 +1,54 @@
+// The release body and the in-app modal must use the same bundled changelog.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import {
+  releaseNotesMarkdown,
+  validateReleaseNotes,
+} from "../scripts/release-notes.mjs";
+
+const version = "0.4.15";
+const notes = JSON.parse(
+  readFileSync(`src/locales/release-notes/${version}.json`, "utf8"),
+);
+
+test("renders the same release notes in English and Spanish", () => {
+  const en = releaseNotesMarkdown(notes, "en");
+  const es = releaseNotesMarkdown(notes, "es");
+  assert.match(en, /^# Nabla 0\.4\.15$/m);
+  assert.match(es, /^## Rendimiento y memoria$/m);
+  assert.match(en, /^## Performance & memory$/m);
+  assert.match(es, /sudo pacman -U/);
+  assert.match(en, /sha256|SHA-256/);
+  assert.ok(en.includes(notes.sections[0].items.en[0]));
+  assert.ok(es.includes(notes.sections[0].items.es[0]));
+  assert.ok(en.includes("macOS Apple silicon"));
+});
+
+test("rejects a release body whose version or translations do not match", () => {
+  assert.throws(() => validateReleaseNotes(notes, "0.4.16"));
+  assert.throws(() => validateReleaseNotes({ ...notes, sections: [] }));
+  assert.throws(() => validateReleaseNotes({
+    ...notes,
+    sections: [{ ...notes.sections[0], items: { en: ["only english"], es: [] } }],
+  }));
+});
+
+test("the CLI writes a validated Markdown release body", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nabla-notes-"));
+  try {
+    const out = join(dir, "notes.md");
+    const result = spawnSync(process.execPath, [
+      "scripts/release-notes.mjs", "--version", version, "--out", out,
+    ], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const body = readFileSync(out, "utf8");
+    assert.match(body, /^# Nabla 0\.4\.15$/m);
+    assert.match(body, /## Updates & Arch Linux/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

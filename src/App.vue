@@ -9,6 +9,7 @@ import { PanelRightCloseIcon, RotateCcwIcon } from "@lucide/vue";
 import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatPanel from "./components/ChatPanel.vue";
+import WhatsNewDialog from "./components/WhatsNewDialog.vue";
 import ResizableAside from "./components/ResizableAside.vue";
 import ToolTabs from "./components/tools/ToolTabs.vue";
 import {
@@ -34,8 +35,10 @@ import {
 } from "./contracts/commands";
 import type { SessionSummary, WorkspaceInfo } from "./contracts/types";
 import { setWebviewZoom } from "./contracts/window";
+import { getAppVersion } from "./contracts/app";
 import { t } from "./lib/i18n";
 import { pendingOpenFileRequest } from "./lib/open-file-request";
+import { markVersionSeen, whatsNewToShow } from "./lib/whats-new";
 import { enabledTools, isToolEnabled, showChatPreviews } from "./lib/preferences";
 import { activeSession, selectSession } from "./lib/session-store";
 import {
@@ -59,6 +62,8 @@ const sidebarRef = ref<{
 } | null>(null);
 const paletteOpen = ref(false);
 const paletteLoaded = ref(false);
+const whatsNewOpen = ref(false);
+const whatsNewVersion = ref("");
 
 function openPalette(): void {
   paletteLoaded.value = true;
@@ -355,6 +360,27 @@ function onZoomKeydown(event: KeyboardEvent): void {
   void zoom.apply(action);
 }
 
+async function checkWhatsNew(): Promise<void> {
+  try {
+    const version = await getAppVersion();
+    const notes = whatsNewToShow(version);
+    if (!notes) return;
+    whatsNewVersion.value = notes.version;
+    whatsNewOpen.value = true;
+  } catch {
+    // A missing version API must never block the shell; the shell still works.
+  }
+}
+
+function dismissWhatsNew(): void {
+  if (whatsNewVersion.value) markVersionSeen(whatsNewVersion.value);
+  whatsNewOpen.value = false;
+}
+
+onMounted(() => {
+  void checkWhatsNew();
+});
+
 onMounted(async () => {
   document.addEventListener("keydown", onZoomKeydown);
   const [offNeedView, offDocOpen, offDrawerOpenTool] = await Promise.all([
@@ -499,6 +525,13 @@ onBeforeUnmount(() => {
       @new-document="void handleNewDocument()"
       @toggle-tools="toggleDrawer"
       @open-settings="sidebarRef?.openSettings()"
+    />
+
+    <WhatsNewDialog
+      :open="whatsNewOpen"
+      :version="whatsNewVersion"
+      @update:open="whatsNewOpen = $event"
+      @dismiss="dismissWhatsNew"
     />
 
     <AppContextMenu

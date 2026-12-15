@@ -859,5 +859,6 @@
   "context.copy": "Copy",
   "context.copyImage": "Copy image",
   "context.paste": "Paste",
-  "context.selectAll": "Select all"
+  "context.selectAll": "Select all",
+  "whatsNew.gotIt": "Got it"
 }
