@@ -296,10 +296,13 @@ The composer shows one inline suggestion without turning the native `<textarea>`
 Suggest the next message with AI is off by default. When enabled, the last completed exchange
 is excerpted for a separate, bounded Pi SDK completion using the session model (no tools, drafts,
 ACP fallback, or history writes). This can cost tokens. Responses are cached per turn/model in
-memory and ignored after navigation. A plain `ArrowRight` inserts the suggestion for editing.
-While typing, `composer-prediction.ts` always works offline: recent plain prompts, common phrases
-and word prefixes supply a non-interactive overlay, independent of AI preferences, and are
-accepted with `Tab` or `ArrowRight`. IME composition, disabled input, an open `/` or `@` menu, a
+memory and ignored after navigation. When the draft becomes empty, the composer can resume a
+skipped suggestion. An unavailable suggestion offers explicit retry instead of failing silently.
+A plain `ArrowRight` inserts it for editing. Bundles use the embedded SDK; unbundled debug builds
+can also resolve `dist/index.js` beside the configured npm Pi CLI, never from a chat workspace.
+While typing, `composer-prediction.ts` works offline. An in-memory index of recent plain user
+prompts and common phrases matches the last one to three words, including after a space, and
+suggests a short continuation. No draft is sent. Accept with `Tab` or `ArrowRight`. IME composition, disabled input, an open `/` or `@` menu, a
 selection, or a caret away from the end suppresses prediction, so normal navigation and menus keep
 priority. The pure policy is pinned by `tests/composer-prediction.test.ts`.
 

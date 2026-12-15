@@ -149,7 +149,6 @@ import {
   setShowResponseMetrics,
   setShowToolDetails,
   nextPromptEnabled,
-  setNextPromptEnabled,
   setToolEnabled,
   setWebSearchCredentials,
   setWebSearchEnabled,
@@ -617,6 +616,28 @@ async function handleThemeChange(next: ThemeMode) {
  */
 function handleShowReasoning(next: boolean) {
   void setShowReasoning(next);
+}
+
+async function setNextPromptEnabled(next: boolean) {
+  if (saving.value) return;
+  saving.value = true;
+  error.value = null;
+  // Don't claim opt-in on a failed write; revoke locally even if saving fails.
+  if (!next) nextPromptEnabled.value = false;
+  try {
+    const current = await getSettings();
+    const saved = await saveSettings({ ...current, suggestNextPrompt: next });
+    settings.value = saved;
+    if (saved.suggestNextPrompt !== next) {
+      error.value = t("settings.general.nextPrompt.saveError");
+      return;
+    }
+    nextPromptEnabled.value = next;
+  } catch (cause) {
+    error.value = commandErrorMessage(cause);
+  } finally {
+    saving.value = false;
+  }
 }
 
 function handleShowToolDetails(next: boolean) {
@@ -1357,6 +1378,7 @@ watch(open, (isOpen) => {
                     :aria-label="t('settings.general.nextPrompt')"
                     class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors"
                     :class="nextPromptEnabled ? 'bg-primary' : 'bg-muted-foreground/30'"
+                    :disabled="saving"
                     @click="setNextPromptEnabled(!nextPromptEnabled)">
                     <span aria-hidden="true" class="size-4 rounded-full bg-background transition-transform"
                       :class="nextPromptEnabled ? 'translate-x-4' : 'translate-x-0'" />

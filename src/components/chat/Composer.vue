@@ -145,6 +145,7 @@ const props = withDefaults(
     /** Recent plain prompts of this chat, newest first, for inline prediction. */
     recentPrompts?: string[];
     nextPrompt?: string;
+    nextPromptState?: "idle" | "pending" | "failed";
     /**
      * Providers with their models, from `list_provider_models` (S1 of
      * `providers-pane-refinements.md`). The UI never hardcodes a model id: the
@@ -253,6 +254,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: "update:modelValue", value: string): void;
+  (e: "retryNextPrompt"): void;
   (e: "selectModel", choice: ModelChoice): void;
   (e: "send"): void;
   (e: "queue"): void;
@@ -1284,21 +1286,24 @@ watch(() => props.workspaceId, prewarmCommands);
       {{ t("chat.composer.imageUnsupported") }}
     </p>
 
-    <div class="relative min-w-0">
-      <!-- Ghost text only paints; the textarea keeps native selection and IME. -->
+    <div class="relative grid min-w-0 grid-cols-1">
+      <!-- The empty suggestion sizes the same cell as the textarea so a wrapped
+           follow-up stays readable. Inline predictions never resize the draft. -->
       <div
         v-if="prediction"
         ref="ghostEl"
         aria-hidden="true"
-        class="pointer-events-none absolute inset-0 z-20 overflow-hidden px-3.5 pt-2 pb-1.5 text-sm whitespace-pre-wrap break-words select-none"
+        class="pointer-events-none z-20 min-w-0 overflow-hidden px-3.5 pt-2 pb-1.5 text-sm whitespace-pre-wrap break-words select-none"
+        :class="prediction.kind === 'empty' ? 'col-start-1 row-start-1' : 'absolute inset-0'"
       >
         <span v-if="prediction.kind === 'inline'" class="invisible">{{ modelValue }}</span><span class="text-muted-foreground">{{ prediction.suffix }}</span>
       </div>
       <Textarea
         :model-value="modelValue"
         :aria-label="t('chat.composer.prompt')"
-        :placeholder="prediction?.kind === 'empty' ? '' : t('chat.composer.placeholder')"
-        class="relative z-10 max-h-64 min-h-[3.7rem] resize-none border-0 bg-transparent px-3.5 pt-2 pb-1.5 text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
+        :placeholder="prediction?.kind === 'empty' ? '' : nextPromptState === 'pending'
+          ? t('chat.composer.nextPending') : t('chat.composer.placeholder')"
+        class="relative col-start-1 row-start-1 z-10 max-h-64 min-h-[3.7rem] min-w-0 resize-none border-0 bg-transparent px-3.5 pt-2 pb-1.5 text-sm shadow-none focus-visible:ring-0 dark:bg-transparent"
         :disabled="disabled"
         @update:model-value="emit('update:modelValue', String($event))"
         @input="handleInput"
@@ -1316,6 +1321,12 @@ watch(() => props.workspaceId, prewarmCommands);
       />
     </div>
 
+    <button
+      v-if="!modelValue && !disabled && nextPromptState === 'failed'"
+      type="button"
+      class="mx-3.5 mb-1 text-xs text-muted-foreground hover:text-foreground hover:underline"
+      @click="emit('retryNextPrompt')"
+    >{{ t('chat.composer.nextRetry') }}</button>
     <div class="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1.5 px-2 pb-2">
       <!-- S1/S2/S3: attaching (an image or a PDF) and the per-turn tool
            requests. The attachment rows come first and the tool requests under

@@ -52,7 +52,7 @@ import {
 import type { ComposerToolIntent } from "@/components/chat/composer-tools";
 import { composeTurnDisplay, composeTurnPrompt } from "@/components/chat/composer-turn";
 import { recentPromptCandidates } from "@/components/chat/composer-prediction";
-import { createNextPromptCache } from "@/components/chat/next-prompt";
+import { useNextPrompt } from "@/components/chat/next-prompt";
 import { suggestNextPrompt } from "@/contracts/commands";
 import { nextPromptEnabled } from "@/lib/preferences";
 import { draftKeyFor, usePromptDraft } from "@/components/chat/use-prompt-draft";
@@ -1430,31 +1430,24 @@ watch(
 
 /** The identity of the conversation on screen; `null` when there is none. */
 const activeSessionId = computed(() => currentSession.value?.sessionId ?? null);
-const nextPrompt = ref("");
-const followUps = createNextPromptCache(suggestNextPrompt);
-watch(
-  [nextPromptEnabled, activeSessionId, providerId, modelId, agentWorking, transcriptLoading,
-    () => transcript.value.at(-1)?.id, () => queuedCount(activeSessionId.value)],
-  (_, __, onCleanup) => {
-    nextPrompt.value = "";
-    if (!nextPromptEnabled.value) return followUps.clear();
+const { text: nextPrompt, state: nextPromptState, retry: retryNextPrompt } = useNextPrompt(
+  suggestNextPrompt,
+  () => nextPromptEnabled.value,
+  () => {
     const current = currentSession.value;
-    if (!current || agentWorking.value || transcriptLoading.value || queuedCount(current.sessionId)
-      || !providerId.value || !modelId.value) return;
-    const answer = transcript.value.at(-1);
-    if (answer?.role !== "assistant" || !answer.text.trim()) return;
-    const user = transcript.value.findLast(message => message.role === "user");
-    if (!user?.text.trim()) return;
-    const key = JSON.stringify([current.workspaceId, current.sessionId, providerId.value, modelId.value, answer.id]);
-    let stale = false;
-    // Let rapid tab changes settle before spending tokens. Never watch the draft.
-    const timer = setTimeout(async () => {
-      if (prompt.value) return;
-      const result = await followUps.get(key, current.workspaceId, Number(current.sessionId), user.text, answer.text);
-      if (!stale) nextPrompt.value = result ?? "";
-    }, 500);
-    onCleanup(() => { stale = true; clearTimeout(timer); });
-  }, { immediate: true },
+    if (!current || showsSubagentView.value || focusedQuestion.value || agentWorking.value
+      || transcriptLoading.value || queuedCount(current.sessionId) || !providerId.value
+      || providerId.value.startsWith("acp:") || !modelId.value) return null;
+    const answer = transcript.value.findLast(message => message.role !== "tool");
+    if (answer?.role !== "assistant" || answer.interruption || !answer.text.trim()) return null;
+    const user = transcript.value.findLast(message => message.role === "user" && !message.question);
+    if (!user?.text.trim() || user.interruption) return null;
+    return {
+      key: JSON.stringify([current.workspaceId, current.sessionId, providerId.value, modelId.value, answer.id]),
+      workspace: current.workspaceId, session: Number(current.sessionId), user: user.text, answer: answer.text,
+    };
+  },
+  () => prompt.value === "",
 );
 
 
@@ -2171,6 +2164,8 @@ onUnmounted(() => {
             v-model="prompt"
             :recent-prompts="recentPrompts"
             :next-prompt="nextPrompt"
+            :next-prompt-state="nextPromptState"
+            @retry-next-prompt="retryNextPrompt"
             :max-width="COMPOSER_MAX_WIDTH"
             :provider-id="providerId"
             :model-id="modelId"
@@ -2435,6 +2430,8 @@ onUnmounted(() => {
           v-model="prompt"
           :recent-prompts="recentPrompts"
           :next-prompt="nextPrompt"
+          :next-prompt-state="nextPromptState"
+          @retry-next-prompt="retryNextPrompt"
           :max-width="CONVERSATION_COMPOSER_MAX_WIDTH"
           :provider-id="providerId"
           :model-id="modelId"

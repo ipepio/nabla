@@ -2428,7 +2428,7 @@ fn suggest_next_prompt_core(
         return Ok(None);
     }
 
-    let Some(sdk) = env.sdk.clone().or_else(crate::pi_runtime::resolve_pi_sdk) else {
+    let Some(sdk) = env.sdk.clone().or_else(|| crate::pi_runtime::resolve_pi_sdk(&settings.pi_binary)) else {
         return Ok(None);
     };
     let Ok(helper_script) = crate::suggest_next_prompt::materialize_helper(&env.pi_agent_dir)

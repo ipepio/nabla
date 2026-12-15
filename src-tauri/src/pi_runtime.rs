@@ -299,13 +299,57 @@ pub fn resolve_pi_sdk_with_paths(
     None
 }
 
-/// Resolves the bundled Pi SDK for the current running Nabla process.
-pub fn resolve_pi_sdk() -> Option<ResolvedPiSdk> {
+/// In an unbundled dev build the session CLI is normally an npm symlink.
+/// Resolve its sibling SDK, never a package in the active workspace.
+#[cfg(any(debug_assertions, test))]
+fn development_sdk(cli: &Path, node: &Path) -> Option<ResolvedPiSdk> {
+    let cli = cli.canonicalize().ok()?;
+    if !cli.is_file() || !node.is_file() || cli.file_name()? != "cli.js" {
+        return None;
+    }
+    let mut dist = cli.parent()?;
+    if dist.ends_with("bundle") {
+        dist = dist.parent()?;
+    }
+    if !dist.ends_with("@earendil-works/pi-coding-agent/dist") {
+        return None;
+    }
+    let entry = dist.join("index.js");
+    if !entry.is_file() {
+        return None;
+    }
+    Some(ResolvedPiSdk {
+        node: node.to_path_buf(),
+        coding_agent_entry: strip_windows_verbatim_prefix(&entry),
+        node_modules: strip_windows_verbatim_prefix(dist.parent()?.parent()?.parent()?),
+    })
+}
+
+/// Release builds use only the packaged runtime. Debug builds can also use
+/// the same installation as the Pi CLI already selected for dev sessions.
+pub fn resolve_pi_sdk(_configured_binary: &str) -> Option<ResolvedPiSdk> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let res_dir = RESOURCE_DIR.get().map(PathBuf::as_path);
-    resolve_pi_sdk_with_paths(exe_dir.as_deref(), res_dir)
+    let bundled = resolve_pi_sdk_with_paths(exe_dir.as_deref(), res_dir);
+    #[cfg(debug_assertions)]
+    if bundled.is_none() {
+        let path = std::env::var_os("PATH")?;
+        let find = |name: &str| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(name))
+                .find(|file| file.is_file())
+        };
+        let cli = match _configured_binary.trim() {
+            "" | "pi" => find("pi")?,
+            custom if Path::new(custom).is_absolute() => PathBuf::from(custom),
+            _ => return None,
+        };
+        return development_sdk(&cli, &find(bundled_node_name())?);
+    }
+    bundled
 }
 
 #[cfg(test)]
@@ -416,6 +460,32 @@ mod tests {
         assert!(resolved.prefix_args.is_empty());
         assert!(resolved.node_path.is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn development_helpers_follow_the_cli_to_its_own_sdk() {
+        let dir = temp_dir("dev_sdk");
+        let modules = dir.join("node_modules");
+        let dist = modules.join("@earendil-works/pi-coding-agent/dist");
+        fs::create_dir_all(dist.join("bundle")).unwrap();
+        let cli = dist.join("bundle/cli.js");
+        let node = dir.join("node");
+        fs::write(&node, "").unwrap();
+        fs::write(&cli, "").unwrap();
+        assert!(development_sdk(&cli, &node).is_none());
+        fs::write(dist.join("index.js"), "").unwrap();
+        #[cfg(unix)]
+        let cli = {
+            let link = dir.join("pi");
+            std::os::unix::fs::symlink(&cli, &link).unwrap();
+            link
+        };
+        let sdk = development_sdk(&cli, &node).unwrap();
+        assert_eq!(sdk.node_modules, strip_windows_verbatim_prefix(&modules.canonicalize().unwrap()));
+        assert!(sdk.coding_agent_entry.ends_with("dist/index.js"));
+        fs::write(dir.join("cli.js"), "").unwrap();
+        assert!(development_sdk(&dir.join("cli.js"), &node).is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
