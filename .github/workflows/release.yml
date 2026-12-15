@@ -153,13 +153,18 @@ jobs:
           fi
           node scripts/build-arch-package.mjs --deb "$deb" --version "${GITHUB_REF_NAME#v}" --out dist-arch
 
-      - name: Attach Arch package to release
+      - name: Render release notes from the bundled changelog
+        run: |
+          set -euo pipefail
+          node scripts/release-notes.mjs --version "${GITHUB_REF_NAME#v}" --out release-notes.md
+
+      - name: Attach Arch package and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh release upload "$GITHUB_REF_NAME" dist-arch/nabla-bin-*.pkg.tar.zst --clobber
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md --draft=false
 
       - name: Keep the Arch package as a run artifact
         uses: actions/upload-artifact@v4

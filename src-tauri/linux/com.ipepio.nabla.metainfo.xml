@@ -37,6 +37,11 @@
   </supports>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.4.15" date="2026-12-15">
+      <description>
+        <p>Session-switch message fixes, native Arch updates with pacman handoff, local composer predictions, opt-in AI next-prompt suggestions, cached usage snapshots, runtime and tool-index performance improvements, and a per-version What's New modal.</p>
+      </description>
+    </release>
     <release version="0.4.14" date="2026-12-14">
       <description>
         <p>Per-session drawer state, image previews for ACP turns, retryable update checks, faster subagent and transcript loading, stabilized chat streaming, and inline composer suggestions.</p>
