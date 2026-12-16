@@ -1,0 +1,79 @@
+{
+  "version": "0.5.0",
+  "date": "2026-12-16",
+  "title": { "en": "Nabla 0.5.0", "es": "Nabla 0.5.0" },
+  "summary": {
+    "en": "Follow long conversations more easily, choose how Pi summarizes them and see what the agent is doing without opening every tool call.",
+    "es": "Sigue mejor las conversaciones largas, elige cómo las resume Pi y ve qué está haciendo el agente sin desplegar cada llamada a una herramienta."
+  },
+  "sections": [
+    {
+      "id": "chat",
+      "title": { "en": "Chat and sessions", "es": "Chat y sesiones" },
+      "items": {
+        "en": [
+          "Progress updates and the final answer stay visible. Reasoning and tool calls fold between messages, with failures visible on the collapsed row.",
+          "Open recent history first and load earlier turns on demand. Idle Pi processes can sleep and reopen without deleting their conversations.",
+          "Turn off local predictive text while typing independently of optional AI follow-up suggestions.",
+          "Recover an unsent message and its attachments after a failed send. Launching Nabla again brings the existing window forward."
+        ],
+        "es": [
+          "Los avances del agente y la respuesta final quedan visibles. El razonamiento y las herramientas se pliegan entre mensajes, con los fallos a la vista.",
+          "El chat abre primero el historial reciente y carga turnos anteriores a petición. Los procesos de Pi inactivos pueden suspenderse y reabrirse sin borrar la conversación.",
+          "Desactiva el texto predictivo local al escribir sin cambiar las sugerencias opcionales de seguimiento con IA.",
+          "Recupera un mensaje y sus adjuntos si falla el envío. Volver a abrir Nabla trae al frente la ventana existente."
+        ]
+      }
+    },
+    {
+      "id": "context",
+      "title": { "en": "Context and workspace memory", "es": "Contexto y memoria del espacio de trabajo" },
+      "items": {
+        "en": [
+          "Settings → General → Chat now lets you choose a separate compaction model. The session model remains the default. Choosing another provider sends the history being summarized to that provider.",
+          "See context usage, compaction activity and fallback warnings. Enable response metrics for completion details. Preventive compaction at 85% is optional.",
+          "Concise checkpoints, shortening duplicate read passages and recalling relevant workspace notes tagged `recall` are independent opt-ins. The original transcript stays intact."
+        ],
+        "es": [
+          "En Ajustes → General → Chat puedes elegir un modelo para compactar. Por defecto se usa el de la sesión. Si eliges otro proveedor, recibirá el historial que se va a resumir.",
+          "Consulta el uso del contexto, la actividad de compactación y los avisos si falla el modelo elegido. Activa las métricas de respuesta para ver los detalles al terminar. La compactación preventiva al 85 % es opcional.",
+          "Los resúmenes concisos, la abreviación de lecturas repetidas y la recuperación de recuerdos relevantes del espacio etiquetados con `recall` se activan por separado. El historial original permanece intacto."
+        ]
+      }
+    },
+    {
+      "id": "models",
+      "title": { "en": "Models and performance", "es": "Modelos y rendimiento" },
+      "items": {
+        "en": [
+          "Discover reasoning capabilities and effort levels from compatible providers. For previously configured models, check the Reasoning switch in the provider editor, save and start a new session.",
+          "The usage panel opens on all accounts. Nabla asks its embedded Pi to refresh expiring Codex and Anthropic credentials without switching to external CLI accounts.",
+          "The agent is encouraged to handle focused tasks directly and run independent work in parallel. Explicit delegation and independent reviews remain available.",
+          "Nabla batches streaming updates, avoids layout work in hidden browser tabs and refreshes usage counters incrementally. A local analysis script can compare saved session baselines without calling a model."
+        ],
+        "es": [
+          "Detecta el razonamiento y los niveles de esfuerzo que anuncian los proveedores compatibles. Para modelos ya configurados, revisa el interruptor de razonamiento en el editor del proveedor, guarda y abre una sesión nueva.",
+          "El panel de consumo abre con todas las cuentas. Nabla pide a su Pi integrado que renueve las credenciales de Codex y Anthropic próximas a caducar sin cambiar a cuentas de otras aplicaciones.",
+          "El agente recibe instrucciones para resolver directamente tareas concretas y paralelizar trabajos independientes. La delegación explícita y las revisiones independientes siguen disponibles.",
+          "Nabla agrupa las actualizaciones de texto, evita recalcular las pestañas ocultas del navegador y actualiza el consumo de forma incremental. Un analizador local permite comparar sesiones guardadas sin llamar a un modelo."
+        ]
+      }
+    },
+    {
+      "id": "terminal",
+      "title": { "en": "Terminal and administrator approval", "es": "Terminal y permisos de administrador" },
+      "items": {
+        "en": [
+          "Terminal writes target the selected pane in the active workspace, or open a visible terminal when none is selected. Stale IDs no longer redirect input to another shell.",
+          "Review administrator requests before approving them, even in YOLO. Supported actions use system authentication. On Arch, standalone sudo requests through Pi require `x11-ssh-askpass` and a local X11 or XWayland display. Never enter a password in chat.",
+          "Arch updates verify the package SHA-256 digest and can request graphical authorization through Polkit. A manual pacman handoff remains available on systems without the packaged helper."
+        ],
+        "es": [
+          "El agente escribe en el terminal seleccionado del espacio activo o abre uno visible si no hay ninguno seleccionado. Un identificador obsoleto ya no redirige el texto a otra terminal.",
+          "Revisa las solicitudes de administrador antes de autorizarlas, incluso en YOLO. Las operaciones compatibles usan la autenticación del sistema. En Arch, las solicitudes directas de sudo desde Pi requieren `x11-ssh-askpass` y una pantalla local X11 o XWayland. Nunca escribas la contraseña en el chat.",
+          "Las actualizaciones de Arch verifican el SHA-256 del paquete y pueden solicitar autorización gráfica mediante Polkit. Si falta el auxiliar de instalación, sigue disponible la instalación manual con pacman."
+        ]
+      }
+    }
+  ]
+}

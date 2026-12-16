@@ -10,7 +10,7 @@ import {
   validateReleaseNotes,
 } from "../scripts/release-notes.mjs";
 
-const version = "0.4.15";
+const { version } = JSON.parse(readFileSync("package.json", "utf8"));
 const notes = JSON.parse(
   readFileSync(`src/locales/release-notes/${version}.json`, "utf8"),
 );
@@ -18,9 +18,9 @@ const notes = JSON.parse(
 test("renders the same release notes in English and Spanish", () => {
   const en = releaseNotesMarkdown(notes, "en");
   const es = releaseNotesMarkdown(notes, "es");
-  assert.match(en, /^# Nabla 0\.4\.15$/m);
-  assert.match(es, /^## Rendimiento y memoria$/m);
-  assert.match(en, /^## Performance & memory$/m);
+  assert.ok(en.startsWith(`# Nabla ${version}\n`));
+  assert.match(es, /^## Contexto y memoria del espacio de trabajo$/m);
+  assert.match(en, /^## Context and workspace memory$/m);
   assert.match(es, /sudo pacman -U/);
   assert.match(en, /sha256|SHA-256/);
   assert.ok(en.includes(notes.sections[0].items.en[0]));
@@ -46,8 +46,8 @@ test("the CLI writes a validated Markdown release body", () => {
     ], { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     const body = readFileSync(out, "utf8");
-    assert.match(body, /^# Nabla 0\.4\.15$/m);
-    assert.match(body, /## Updates & Arch Linux/);
+    assert.ok(body.startsWith(`# Nabla ${version}\n`));
+    assert.match(body, /## Terminal and administrator approval/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

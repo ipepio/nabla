@@ -48,7 +48,11 @@ export function releaseNotesMarkdown(notes, locale = "en") {
     lines.push("");
   }
   lines.push(
-    "Standalone installers with embedded Node 22 and the pi runtime — no external pi installation required. Assets: macOS Apple silicon (.dmg, unsigned: right-click → Open the first time) built locally on the tag, plus Windows (.exe, NSIS) and Linux (.deb, .AppImage & Arch .pkg.tar.zst, amd64) built by this tag's workflow. Arch native installs use `sudo pacman -U` on the verified package.",
+    locale === "es" ? "## Instaladores" : "## Installers",
+    "",
+    locale === "es"
+      ? "Los paquetes incluyen Node 22 y Pi. El flujo de publicación genera instaladores para Windows (.exe) y Linux x86_64 (.deb, .AppImage y Arch .pkg.tar.zst). En Arch, la instalación manual utiliza `sudo pacman -U` con el paquete verificado. El DMG para macOS Apple silicon se genera por separado y solo está disponible si aparece entre los archivos adjuntos."
+      : "Standalone packages include Node 22 and Pi. The release workflow builds Windows (.exe) and Linux x86_64 (.deb, .AppImage and Arch .pkg.tar.zst) installers. Manual Arch installs use `sudo pacman -U` on the verified package. The macOS Apple silicon DMG is built separately and is only available if listed in the assets.",
     "",
   );
   return lines.join("\n");

@@ -91,6 +91,22 @@ test("a release shows once per version and missing storage never crashes", () =>
   }
 });
 
+test("the release version agrees across npm, Tauri, Cargo, AppStream and the bundled catalogue", () => {
+  const read = (file: string) => readFileSync(path.join(root, file), "utf8");
+  const { version } = JSON.parse(read("package.json"));
+  assert.equal(JSON.parse(read("src-tauri/tauri.conf.json")).version, version);
+  for (const manifest of ["Cargo.toml", "Cargo.lock"]) {
+    assert.equal(read(`src-tauri/${manifest}`).match(/name = "nabla"\nversion = "([^"]+)"/)?.[1], version);
+  }
+  assert.equal(read("src-tauri/linux/com.ipepio.nabla.metainfo.xml").match(/<release version="([^"]+)"/)?.[1], version);
+  const notes = whatsNewToShow(version, "0.4.15");
+  assert.equal(notes?.version, version);
+  assert.equal(whatsNewToShow(version, version), null);
+  for (const section of notes!.sections) {
+    assert.ok(section.items.en.length && section.items.en.length === section.items.es.length);
+  }
+});
+
 test("the bundled 0.4.15 changelog is complete, localized and has no network copy", () => {
   const notes = releaseNotesFor("0.4.15");
   assert.ok(notes);
