@@ -32,7 +32,8 @@ test("PKGBUILD carries Arch metadata and repacks the deb payload with its runtim
   assert.match(pkgbuild, /^conflicts=\('nabla'\)$/m);
   assert.match(pkgbuild, /^options=\('!strip' '!debug'\)$/m);
   assert.match(pkgbuild, /^PKGEXT='\.pkg\.tar\.zst'$/m);
-  assert.match(pkgbuild, /source=\('nabla\.deb'\)/);
+  assert.ok(pkgbuild.includes("source=('nabla.deb' 'install-arch-update')"));
+  assert.ok(pkgbuild.includes('install -Dm755 "$srcdir/install-arch-update" "$pkgdir/usr/lib/nabla/install-arch-update"'));
   assert.match(pkgbuild, /bsdtar -xf "\$srcdir\/nabla\.deb"/);
   assert.match(
     pkgbuild,

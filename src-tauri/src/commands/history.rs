@@ -1,9 +1,7 @@
 //! Reverse JSONL pages: read from a verified message boundary, never from a
 //! webview-supplied path. Appends leave earlier pages addressable.
-use super::{
-    AppState, TranscriptMessage, display_err, session_row_by_id, transcript_message,
-    transcript_tail::{anchor, identity},
-};
+use super::{AppState, TranscriptMessage, display_err, session_row_by_id, transcript_message};
+use crate::file_revision::{anchor, identity};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 

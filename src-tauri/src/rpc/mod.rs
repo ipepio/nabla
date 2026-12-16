@@ -18,6 +18,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod compaction;
+pub use compaction::CompactionStatus;
+
 /// Correlated id of the startup readiness probe. Fixed rather than incremental
 /// so it can never collide with a request id and a crash-restart attempt cannot
 /// confuse the previous attempt's answer with its own.
@@ -149,6 +152,8 @@ pub struct AssistantMessageEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    /// A bounded, session-local update from Nabla's compaction extension.
+    CompactionStatus { status: CompactionStatus },
     /// A turn of work started. Mirror: `ipc-contracts.ts:461`.
     AgentStart,
     /// A turn of work finished, with the messages it produced.
@@ -508,15 +513,19 @@ impl FrameCodec {
     /// Feeds a chunk of the child's stdout and returns every frame it completed.
     /// Bytes that do not yet end a line stay buffered.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Frame> {
+        // The buffered prefix was already searched. Scanning it again on each
+        // read makes a large tool result or compaction summary quadratic.
+        let mut search_from = self.buffer.len();
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
         let mut cursor = 0usize;
-        while let Some(rel) = self.buffer[cursor..].iter().position(|b| *b == b'\n') {
-            let line_end = cursor + rel;
+        while let Some(rel) = self.buffer[search_from..].iter().position(|b| *b == b'\n') {
+            let line_end = search_from + rel;
             if let Some(frame) = self.decode_line(&self.buffer[cursor..line_end]) {
                 frames.push(frame);
             }
             cursor = line_end + 1;
+            search_from = cursor;
         }
         if cursor > 0 {
             if cursor >= self.buffer.len() {
@@ -583,6 +592,11 @@ impl FrameCodec {
                     reason: err.to_string(),
                 }),
             };
+        }
+        if kind == "extension_ui_request"
+            && let Some(status) = compaction::project(&value)
+        {
+            return Some(Frame::Event(AgentEvent::CompactionStatus { status }));
         }
         omit_tool_images(&kind, &mut value);
         // `pi` echoes the entire growing `message.content` array on every
@@ -785,6 +799,32 @@ mod tests {
         let frames = codec.push_bytes(&line.as_bytes()[10..]);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0], Frame::Event(AgentEvent::AgentStart));
+    }
+
+    #[test]
+    fn fragmented_large_frame_preserves_adjacent_frames_and_partial_tail() {
+        let mut codec = FrameCodec::new();
+        let body = format!(
+            r#"{{"type":"compaction_end","result":{{"summary":"{}"}}}}"#,
+            "x".repeat(1024 * 1024)
+        );
+        for chunk in body.as_bytes().chunks(4096) {
+            assert!(codec.push_bytes(chunk).is_empty());
+        }
+        let frames = codec.push_bytes(b"\n{\"type\":\"agent_start\"}\n{\"type\":\"turn_");
+        assert_eq!(
+            frames,
+            vec![
+                Frame::Event(AgentEvent::Other {
+                    kind: "compaction_end".into()
+                }),
+                Frame::Event(AgentEvent::AgentStart),
+            ]
+        );
+        assert_eq!(
+            codec.push_bytes(b"start\"}\n"),
+            vec![Frame::Event(AgentEvent::TurnStart)]
+        );
     }
 
     #[test]

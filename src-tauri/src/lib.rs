@@ -22,6 +22,7 @@ mod pdf_input;
 // embedded webview (`webview-control.md`).
 mod mcp_server;
 mod pi_runtime;
+mod privilege;
 mod process;
 mod providers;
 mod rpc;
@@ -117,6 +118,10 @@ pub fn run() {
             if let Err(err) = commands::sync_permission_projection(&config_dir, &data_dir) {
                 eprintln!("could not write the permission projection: {err}");
             }
+            commands::clear_stale_recall(&data_dir);
+            if let Err(err) = commands::sync_compaction_projection(&config_dir, &data_dir) {
+                eprintln!("could not write the compaction-model projection: {err}");
+            }
             let store = Store::open(&data_dir.join("nabla.db"))?;
             // S9: the first launch seeds the user's home directory as the default
             // workspace. `app.path()` is Tauri's resolver; `std::env::home_dir`
@@ -172,6 +177,13 @@ pub fn run() {
                 Ok(path) => runtime.with_tool_image_context_extension(path),
                 Err(err) => {
                     eprintln!("could not materialize the tool image context extension: {err}");
+                    runtime
+                }
+            };
+            let runtime = match process::materialize_compaction_extension(&data_dir) {
+                Ok(path) => runtime.with_compaction_extension(path),
+                Err(err) => {
+                    eprintln!("could not materialize the compaction extension: {err}");
                     runtime
                 }
             };
@@ -471,6 +483,7 @@ pub fn run() {
             // tab, streaming on the `shell-output` channel. Opt-in through
             // `enabledTools` and never exposed to the agent.
             commands::shell_open,
+            commands::shell_target_reply,
             commands::shell_write,
             commands::shell_resize,
             commands::shell_close,

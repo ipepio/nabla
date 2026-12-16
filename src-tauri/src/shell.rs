@@ -7,8 +7,10 @@
 //
 // Frozen contract: `ShellSession` is what `shell_open` answers, `ShellOutputEvent` is
 // the `shell-output` payload, both camelCase so the TS contracts mirror them
-// field by field. The terminal is **not** exposed to the agent: pi already has
-// its own shell tool, and a second one here would only widen the surface.
+// field by field. The MCP adapter resolves a visible pane through `target`;
+// it must not treat PTY registration order as the user's selection.
+
+pub(crate) mod target;
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -103,6 +105,8 @@ pub enum ShellOutputStream {
 #[serde(rename_all = "camelCase")]
 pub struct ShellOutputEvent {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_auth: Option<bool>,
     pub stream: ShellOutputStream,
     /// Present on `data`: what the child wrote, lossily decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +187,7 @@ fn resolve_shell_with(configured: Option<String>, exists: impl Fn(&Path) -> bool
 /// Registry of live terminals. Owned by `AppState` and shared with the MCP driver.
 #[derive(Default, Clone)]
 pub struct ShellSessions {
+    pub(crate) targets: Arc<target::Requests>,
     sessions: Arc<Mutex<HashMap<String, Arc<ShellHandle>>>>,
     next_id: Arc<AtomicUsize>,
 }
@@ -277,6 +282,7 @@ impl ShellSessions {
             let _ = wait_flag(&reader_done, KILL_GRACE);
             sink(&ShellOutputEvent {
                 session_id: exit_id,
+                awaiting_auth: None,
                 stream: ShellOutputStream::Exit,
                 data: None,
                 exit_code: code,
@@ -500,22 +506,25 @@ fn stream_pty(
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(filled) => {
-                    {
+                    let awaiting_auth = {
                         let mut buf = lock(&output_buf);
                         let slice = &chunk[..filled];
                         if slice.len() >= OUTPUT_RING_CAP {
                             buf.clear();
                             buf.extend(&slice[slice.len() - OUTPUT_RING_CAP..]);
                         } else {
-                            let overflow = (buf.len() + slice.len()).saturating_sub(OUTPUT_RING_CAP);
+                            let overflow =
+                                (buf.len() + slice.len()).saturating_sub(OUTPUT_RING_CAP);
                             if overflow > 0 {
                                 buf.drain(..overflow);
                             }
                             buf.extend(slice);
                         }
-                    }
+                        target::awaiting_auth(&buf).then_some(true)
+                    };
                     sink(&ShellOutputEvent {
                         session_id: session_id.clone(),
+                        awaiting_auth,
                         stream: ShellOutputStream::Data,
                         data: Some(String::from_utf8_lossy(&chunk[..filled]).into_owned()),
                         exit_code: None,
@@ -909,6 +918,7 @@ exit 0
     #[test]
     fn serialized_payloads_are_camel_case() {
         let data = serde_json::to_value(ShellOutputEvent {
+            awaiting_auth: None,
             session_id: "shell-1".to_string(),
             stream: ShellOutputStream::Data,
             data: Some("$ ".to_string()),
@@ -921,6 +931,7 @@ exit 0
         );
 
         let exit = serde_json::to_value(ShellOutputEvent {
+            awaiting_auth: None,
             session_id: "shell-1".to_string(),
             stream: ShellOutputStream::Exit,
             data: None,

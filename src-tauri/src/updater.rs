@@ -727,6 +727,22 @@ pub async fn install_update(
     let dest_clone = dest_file.clone();
     let tmp_clone = tmp_dir.clone();
     tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        if detect_arch_native() && is_arch_package_path(&dest_clone) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let package = File::options().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&dest_clone).map_err(|e| format!("Cannot open Arch package: {e}"))?;
+            if !package.metadata().is_ok_and(|m| m.is_file() && m.len() == downloaded) {
+                return Err("Arch package changed after download.".into());
+            }
+            if crate::privilege::install_arch(&app_clone, package, &actual)? {
+                let _ = fs::remove_dir_all(&tmp_clone);
+                emit_progress(&app_clone, "relaunching", 0, None, None);
+                app_clone.request_restart();
+                return Ok(UpdateInstallResult::default());
+            }
+        }
         apply_platform_installer(&app_clone, &dest_clone, &tmp_clone)
     })
     .await

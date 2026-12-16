@@ -131,6 +131,19 @@ pub struct Settings {
     /// Allow a separate summary call before a prompt at 85% occupancy.
     #[serde(default)]
     pub preventive_compaction: bool,
+    /// Optional `"provider/modelId"` used only to generate compaction summaries.
+    /// `None` keeps Pi's default: the session's current model. The extension
+    /// reads the host projection on every compaction, so a change reaches live
+    /// sessions without a restart.
+    #[serde(default)]
+    pub compaction_model: Option<String>,
+    /// Independent opt-ins. Never shorten history or recall memories on upgrade.
+    #[serde(default)]
+    pub compact_summaries: bool,
+    #[serde(default)]
+    pub deduplicate_reads: bool,
+    #[serde(default)]
+    pub recall_workspace_memory: bool,
     /// S1/S2 of `permission-modes.md`: what the agent may do without asking,
     /// `"read"` | `"write"` | `"yolo"`. Kept as the raw string the file holds,
     /// like `language`: an unrecognized value is never rewritten here and reads
@@ -214,6 +227,9 @@ pub struct Settings {
     /// command checks this field server-side on every call.
     #[serde(default)]
     pub suggest_next_prompt: bool,
+    /// Offline completions while typing are independent of AI follow-ups.
+    #[serde(default = "default_true")]
+    pub predictive_text: bool,
     /// Behavior controls for external ACP CLI sessions.
     #[serde(default)]
     pub acp: AcpPreferences,
@@ -302,6 +318,10 @@ impl Default for Settings {
             show_reasoning: default_true(),
             queue_messages: default_true(),
             preventive_compaction: false,
+            compaction_model: None,
+            compact_summaries: false,
+            deduplicate_reads: false,
+            recall_workspace_memory: false,
             permission_mode: default_permission_mode(),
             enabled_tools: default_tools(),
             thinking_level: default_thinking_level(),
@@ -319,6 +339,7 @@ impl Default for Settings {
             show_response_metrics: false,
             show_chat_previews: default_true(),
             suggest_next_prompt: false,
+            predictive_text: true,
             acp: AcpPreferences::default(),
         }
     }
@@ -413,7 +434,12 @@ pub const FREE_TOOLS: &[&str] = &["read", "grep", "find", "ls"];
 
 /// L3: the tools that run a command: blocked in `read`, asked in `write`.
 #[allow(dead_code)] // contract mirror
-pub const SHELL_TOOLS: &[&str] = &["bash", "powershell"];
+pub const SHELL_TOOLS: &[&str] = &[
+    "bash",
+    "powershell",
+    "mcp__nabla_browser__terminal_write",
+    "mcp__nabla-browser__terminal_write",
+];
 
 /// L3: the tools that write a file: blocked in `read`, allowed in `write`.
 #[allow(dead_code)] // contract mirror
@@ -514,15 +540,53 @@ pub(crate) fn write_atomic(path: &Path, body: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// S2/L4: writes `{"mode":"<mode>"}` for the extension to read on its next tool
+/// S2/L4: project the mode and a bounded palette name for the next tool
 /// call. Called at boot and on every change, which is what makes a mode switch
 /// affect the very next call without restarting the session.
 ///
 /// Atomic like the settings file: temp file, then rename, so a reader never sees
 /// a half-written projection (and falls back to `write` for no reason).
-pub fn write_permission_projection(data_dir: &Path, mode: PermissionMode) -> SettingsResult<()> {
+pub fn write_permission_projection(
+    data_dir: &Path,
+    mode: PermissionMode,
+    theme: &str,
+) -> SettingsResult<()> {
     let path = permissions_projection_path(data_dir);
-    let body = serde_json::json!({ "mode": mode.as_str() });
+    let theme = match theme {
+        "dark" | "light" => theme,
+        _ => "system",
+    };
+    let body = serde_json::json!({ "mode": mode.as_str(), "theme": theme });
+    let json = serde_json::to_string(&body).map_err(|e| SettingsError::Parse(e.to_string()))?;
+    write_atomic(&path, &json).map_err(|e| SettingsError::Io(e.to_string()))
+}
+
+/// Where the loaded compaction extension reads the optional summary model.
+/// `<data_dir>` is the same directory the spawn forwards as `NABLA_DATA_DIR`.
+pub fn compaction_projection_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("compaction.json")
+}
+
+/// Accepts only a `provider/modelId` pair with both halves non-empty. The
+/// provider never contains a slash, while a model id may contain more, so the
+/// first separator is the boundary. Anything else means "inherit the session's
+/// model", never a guessed model id.
+pub fn normalize_compaction_model(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    let (provider, model) = raw.split_once('/')?;
+    let (provider, model) = (provider.trim(), model.trim());
+    (!provider.is_empty() && !model.is_empty()).then(|| format!("{provider}/{model}"))
+}
+
+/// One atomic snapshot for Pi. Never expose the full settings file to a hook.
+pub fn write_compaction_projection(data_dir: &Path, settings: &Settings) -> SettingsResult<()> {
+    let path = compaction_projection_path(data_dir);
+    let body = serde_json::json!({
+        "model": normalize_compaction_model(settings.compaction_model.as_deref()),
+        "compactSummaries": settings.compact_summaries,
+        "deduplicateReads": settings.deduplicate_reads,
+        "recallWorkspaceMemory": settings.recall_workspace_memory,
+    });
     let json = serde_json::to_string(&body).map_err(|e| SettingsError::Parse(e.to_string()))?;
     write_atomic(&path, &json).map_err(|e| SettingsError::Io(e.to_string()))
 }
@@ -536,6 +600,13 @@ pub fn load(path: &Path) -> SettingsResult<Settings> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(SettingsError::Io(e.to_string())),
     }
+}
+
+/// Serialize read-modify-write transactions across IPC calls. An atomic rename
+/// alone protects readers, not two writers sharing a temp path or a stale snapshot.
+pub(crate) fn write_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Saves settings atomically: write temp file, then rename over the target.
@@ -578,6 +649,7 @@ pub fn set_hidden_model(
     }
     let key = hidden_model_key(provider, model_id);
 
+    let _writer = write_guard();
     let mut settings = load(path)?;
     let changed = if hidden {
         if settings.hidden_models.iter().any(|entry| entry == &key) {
@@ -1177,7 +1249,7 @@ mod tests {
         // Deliberately missing: the writer creates it, like the data dir.
         assert!(!dir.exists());
 
-        write_permission_projection(&dir, PermissionMode::Read).expect("write projection");
+        write_permission_projection(&dir, PermissionMode::Read, "light").expect("write projection");
         let path = permissions_projection_path(&dir);
         assert_eq!(
             path.file_name().and_then(|name| name.to_str()),
@@ -1186,15 +1258,15 @@ mod tests {
         let raw = std::fs::read_to_string(&path).expect("read projection");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&raw).expect("json"),
-            serde_json::json!({ "mode": "read" })
+            serde_json::json!({ "mode": "read", "theme": "light" })
         );
 
         // A change overwrites the same file: the extension reads it per call.
-        write_permission_projection(&dir, PermissionMode::Yolo).expect("rewrite projection");
+        write_permission_projection(&dir, PermissionMode::Yolo, "invalid").expect("rewrite projection");
         let raw = std::fs::read_to_string(&path).expect("read projection");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&raw).expect("json"),
-            serde_json::json!({ "mode": "yolo" })
+            serde_json::json!({ "mode": "yolo", "theme": "system" })
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1487,6 +1559,25 @@ mod tests {
     }
 
     #[test]
+    fn predictive_text_defaults_on_and_round_trips_independently_of_ai() {
+        let cfg = TempCfg::new("predictive_text");
+        assert!(Settings::default().predictive_text);
+        std::fs::write(
+            &cfg.0,
+            r#"{"theme":"light","piBinary":"pi","provider":"nan","model":"glm5.3"}"#,
+        )
+        .unwrap();
+        let mut settings = load(&cfg.0).unwrap();
+        assert!(settings.predictive_text);
+        settings.predictive_text = false;
+        settings.suggest_next_prompt = true;
+        save(&cfg.0, &settings).unwrap();
+        let saved = load(&cfg.0).unwrap();
+        assert!(!saved.predictive_text && saved.suggest_next_prompt);
+        assert_eq!(serde_json::to_value(saved).unwrap()["predictiveText"], false);
+    }
+
+    #[test]
     fn suggest_next_prompt_defaults_off_and_serializes_camel_case() {
         let s = Settings::default();
         assert!(!s.suggest_next_prompt, "AI suggestions are opt-in");
@@ -1517,6 +1608,104 @@ mod tests {
             !legacy.suggest_next_prompt,
             "an absent preference keeps AI suggestions off"
         );
+    }
+
+    #[test]
+    fn compaction_model_defaults_to_inherit_and_round_trips_camel_case() {
+        let default = Settings::default();
+        assert_eq!(default.compaction_model, None);
+        let json = serde_json::to_value(&default).expect("serialize");
+        assert_eq!(json["compactionModel"], serde_json::Value::Null);
+
+        let cfg = TempCfg::new("compaction_model");
+        let saved = Settings {
+            compaction_model: Some("nan/deepseek-v4-flash".to_string()),
+            ..Settings::default()
+        };
+        save(&cfg.0, &saved).expect("save");
+        let loaded = load(&cfg.0).expect("load");
+        assert_eq!(
+            loaded.compaction_model.as_deref(),
+            Some("nan/deepseek-v4-flash")
+        );
+
+        std::fs::write(
+            &cfg.0,
+            r#"{"theme":"light","piBinary":"pi","provider":"nan","model":"glm5.3"}"#,
+        )
+        .expect("write fixture");
+        assert_eq!(
+            load(&cfg.0)
+                .expect("an older settings file must load")
+                .compaction_model,
+            None,
+            "an absent compactionModel inherits the session model"
+        );
+    }
+
+    #[test]
+    fn normalize_compaction_model_requires_both_halves() {
+        assert_eq!(
+            normalize_compaction_model(Some("  nan / deepseek-v4-flash  ")).as_deref(),
+            Some("nan/deepseek-v4-flash")
+        );
+        // A model id may contain slashes; only the provider separator splits.
+        assert_eq!(
+            normalize_compaction_model(Some("openrouter/meta/llama")).as_deref(),
+            Some("openrouter/meta/llama")
+        );
+        for invalid in [
+            None,
+            Some(""),
+            Some("no-slash"),
+            Some("provider/"),
+            Some("/model"),
+        ] {
+            assert_eq!(normalize_compaction_model(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn compaction_projection_is_normalized_and_cleared_to_null() {
+        let root = std::env::temp_dir().join(format!(
+            "nabla_compaction_projection_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = |settings: &Settings| {
+            write_compaction_projection(&root, settings).expect("write");
+            let raw = std::fs::read(compaction_projection_path(&root)).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap()
+        };
+        let enabled = Settings {
+            compaction_model: Some(" nan / deepseek-v4-flash ".into()),
+            compact_summaries: true,
+            deduplicate_reads: true,
+            recall_workspace_memory: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            project(&enabled),
+            serde_json::json!({
+                "model": "nan/deepseek-v4-flash", "compactSummaries": true,
+                "deduplicateReads": true, "recallWorkspaceMemory": true
+            })
+        );
+        let old: Settings = serde_json::from_str(
+            r#"{"theme":"dark","piBinary":"pi","provider":"p","model":"m","compactionModel":"malformed"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            project(&old),
+            serde_json::json!({
+                "model": null, "compactSummaries": false,
+                "deduplicateReads": false, "recallWorkspaceMemory": false
+            })
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
