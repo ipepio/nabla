@@ -46,6 +46,13 @@ export const showToolDetails = ref(false);
 export const nextPromptEnabled = ref(false);
 
 /**
+ * Local inline predictive text in the composer (offline phrases and recent
+ * prompts). Default `true`, matching Rust; AI follow-ups have their own
+ * `nextPromptEnabled` opt-in toggle.
+ */
+export const predictiveTextEnabled = ref(true);
+
+/**
  * Opt-in per-response metrics strip under assistant replies (duration, tokens,
  * tokens/sec, and cost). Default `false` until enabled in Settings.
  */
@@ -86,9 +93,25 @@ function normalizeAcpPreferences(
 export const queueMessages = ref(true);
 export const preventiveCompaction = ref(false);
 
+/** Optional `provider/model` used only for Pi compaction summaries. */
+export const compactionModel = ref<string | null>(null);
+
+export const contextOptions = {
+  compactSummaries: ref(false),
+  deduplicateReads: ref(false),
+  recallWorkspaceMemory: ref(false),
+};
+
 export async function setPreventiveCompaction(next: boolean): Promise<void> {
   preventiveCompaction.value = next;
   await persist({ preventiveCompaction: next });
+}
+
+export async function setCompactionModel(next: string | null): Promise<void> {
+  const value = next === null || next.trim() === "" ? null : next.trim();
+  if (value === compactionModel.value) return;
+  compactionModel.value = value;
+  await persist({ compactionModel: value });
 }
 
 /**
@@ -247,10 +270,15 @@ export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
   showToolDetails.value = settings?.showToolDetails ?? false;
   nextPromptEnabled.value = settings?.suggestNextPrompt ?? false;
+  predictiveTextEnabled.value = settings?.predictiveText ?? true;
   showResponseMetrics.value = settings?.showResponseMetrics ?? false;
   showChatPreviews.value = settings?.showChatPreviews ?? true;
   queueMessages.value = settings?.queueMessages ?? true;
   preventiveCompaction.value = settings?.preventiveCompaction ?? false;
+  compactionModel.value = settings?.compactionModel?.trim() || null;
+  for (const key of Object.keys(contextOptions) as (keyof typeof contextOptions)[]) {
+    contextOptions[key].value = settings?.[key] === true;
+  }
   acpPreferences.value = normalizeAcpPreferences(settings?.acp);
   enabledTools.value = normalizeEnabledTools(settings?.enabledTools);
   // S2 of `composer-inputs.md`: an absent field reads as the documented default;
@@ -294,6 +322,12 @@ export async function setShowReasoning(next: boolean): Promise<void> {
 export async function setShowToolDetails(next: boolean): Promise<void> {
   showToolDetails.value = next;
   await persist({ showToolDetails: next });
+}
+
+/** Turns local inline predictive text on or off and persists the choice. */
+export async function setPredictiveText(next: boolean): Promise<void> {
+  predictiveTextEnabled.value = next;
+  await persist({ predictiveText: next });
 }
 
 /** Shows or hides per-response telemetry (duration, tokens, tok/s, cost). */

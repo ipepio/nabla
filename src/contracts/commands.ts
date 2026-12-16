@@ -61,6 +61,8 @@ import type {
   SessionSummary,
   ShellOutputEvent,
   ShellSession,
+  TerminalTargetRequest,
+  TerminalTargetReply,
   SkillEntry,
   SubagentParentGroup,
   SubagentSession,
@@ -697,6 +699,14 @@ export function resizeShell(
  */
 export function closeShell(sessionId: string): Promise<boolean> {
   return invoke<boolean>("shell_close", { sessionId });
+}
+
+export function subscribeTerminalTarget(handler: (request: TerminalTargetRequest) => void) {
+  return listen<TerminalTargetRequest>("terminal-target", ({ payload }) => handler(payload), { target: "main" });
+}
+
+export function replyTerminalTarget(requestId: string, reply: TerminalTargetReply | null) {
+  return invoke<boolean>("shell_target_reply", { requestId, reply });
 }
 
 /**

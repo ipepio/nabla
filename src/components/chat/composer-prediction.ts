@@ -23,6 +23,8 @@ export interface PredictionInput {
   disabled: boolean;
   composing: boolean;
   menuOpen: boolean;
+  /** Local inline completions while typing; `false` turns them off. Defaults on. */
+  predictiveText?: boolean;
   /** Inline completions are only painted while the input has focus. */
   focused?: boolean;
 }
@@ -41,6 +43,7 @@ export function composerPrediction(input: PredictionInput): ComposerPrediction |
       ? null
       : { kind: "empty", text: input.emptySuggestion, suffix: input.emptySuggestion };
   }
+  if (input.predictiveText === false) return null;
   if (input.focused === false) return null;
   const end = input.text.length;
   if ((input.caret ?? end) !== end || (input.selectionEnd ?? end) !== end) return null;

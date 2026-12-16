@@ -13,11 +13,12 @@ import {
 } from "@/components/ui/select";
 import {
   commandErrorMessage,
+  listWorkspaces,
   memoryDelete,
   memoryList,
   memorySave,
 } from "@/contracts/commands";
-import type { MemoryEntry } from "@/contracts/types";
+import type { MemoryEntry, WorkspaceInfo } from "@/contracts/types";
 import { t, type MessageKey } from "@/lib/i18n";
 
 const MEMORY_KINDS: { value: string; labelKey: MessageKey }[] = [
@@ -37,6 +38,8 @@ const error = ref<string | null>(null);
 const showForm = ref(false);
 const draftTitle = ref("");
 const draftKind = ref("preference");
+const workspaces = ref<WorkspaceInfo[]>([]);
+const draftScope = ref("global");
 const draftTags = ref("");
 const draftContent = ref("");
 
@@ -75,8 +78,9 @@ async function handleAddMemory(): Promise<void> {
       content,
       kind: draftKind.value,
       tags: draftTags.value.trim() || null,
-      scope: "global",
+      scope: draftScope.value,
     });
+    draftScope.value = "global";
     draftTitle.value = "";
     draftTags.value = "";
     draftContent.value = "";
@@ -115,6 +119,9 @@ function formatDate(unixSecs: number): string {
 
 onMounted(() => {
   void loadMemories();
+  void listWorkspaces().then(rows => { workspaces.value = rows; }).catch(cause => {
+    error.value = commandErrorMessage(cause);
+  });
 });
 
 onBeforeUnmount(() => {
@@ -185,6 +192,20 @@ onBeforeUnmount(() => {
           </Select>
         </div>
       </div>
+
+      <label class="block space-y-1 text-[11px] font-medium text-foreground">
+        <span>{{ t("settings.memory.field.scope") }}</span>
+        <select
+          v-model="draftScope"
+          class="h-8 w-full truncate rounded-lg border border-input bg-card px-2 text-xs"
+        >
+          <option value="global">{{ t("settings.memory.field.global") }}</option>
+          <option v-for="workspace in workspaces" :key="workspace.id" :value="`workspace:${workspace.path}`">
+            {{ workspace.name }} · {{ workspace.path }}
+          </option>
+        </select>
+        <span class="block text-muted-foreground">{{ t("settings.memory.field.recallHint") }}</span>
+      </label>
 
       <div class="space-y-1">
         <label class="text-[11px] font-medium text-foreground">

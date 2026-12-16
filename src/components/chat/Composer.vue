@@ -75,6 +75,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/lib/i18n";
 import { COMPOSER_MAX_WIDTH } from "@/lib/layout";
+import { predictiveTextEnabled } from "@/lib/preferences";
 import type { FsEntry, ProviderModels, SkillEntry } from "@/contracts/types";
 import {
   debugLog,
@@ -544,6 +545,7 @@ const prediction = computed<ComposerPrediction | null>(() =>
     disabled: props.disabled,
     composing: composing.value,
     menuOpen: suggestionsOpen.value,
+    predictiveText: predictiveTextEnabled.value,
     focused: focused.value,
   }),
 );
@@ -1400,7 +1402,7 @@ watch(() => props.workspaceId, prewarmCommands);
              the controls that shape the turn it will run in. It belongs with the
              composer — the row where the human decides what happens next — not
              in the header, which only names the conversation. -->
-        <PermissionModeChip />
+        <PermissionModeChip :provider="providerId" />
 
         <!-- S2 of `composer-inputs.md`: the effort of the session, beside the
              permission chip — the two controls that shape the next turn. It

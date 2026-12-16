@@ -72,6 +72,8 @@ export interface ModelOption {
   inputCost?: number | null;
   outputCost?: number | null;
   modalities?: string[];
+  reasoning?: boolean;
+  reasoningEffortLevels?: string[];
 }
 
 /**
@@ -130,6 +132,8 @@ export interface ProviderModel {
   outputCost: number | null;
   /** Input modalities, pi's `input` array: `"text"` and `"image"`. */
   modalities: string[];
+  /** A missing Pi declaration is not an explicit opt-out. */
+  reasoning: boolean | null;
   /** L3: the model is offered by the selector and usable by a session. */
   enabled: boolean;
   /**
@@ -180,6 +184,9 @@ export interface ProviderModelDraft {
   outputCost: number | null;
   /** `"text"` and/or `"image"`; the two the editor offers. */
   modalities: string[];
+  reasoning: boolean | null;
+  /** Advertised efforts only; Rust preserves any existing Pi map. */
+  reasoningEffortLevels?: string[];
   enabled: boolean;
 }
 
@@ -243,6 +250,15 @@ export interface AppSettings {
    */
   queueMessages: boolean;
   preventiveCompaction?: boolean;
+  /**
+   * Mirrors `Settings.compaction_model`: optional `provider/model` used only for
+   * Pi compaction summaries. `null` or absent inherits the session's model.
+   * Rust writes it to `<data_dir>/compaction.json` for the loaded extension.
+   */
+  compactionModel?: string | null;
+  compactSummaries?: boolean;
+  deduplicateReads?: boolean;
+  recallWorkspaceMemory?: boolean;
   /**
    * S5 of `odd/tasks/tool-drawer-and-mcp.md`: which drawer tools are offered,
    * by id (`files`, `changes`, `terminal`, `browser`). Rust defaults the field to
@@ -308,6 +324,11 @@ export interface AppSettings {
    * absent or false value must never trigger a model call.
    */
   suggestNextPrompt: boolean;
+  /**
+   * Mirrors `Settings.predictiveText`: local inline composer completions while
+   * typing. Rust defaults it to `true`, so an absent field keeps the feature on.
+   */
+  predictiveText?: boolean;
   /** Model ids hidden from the composer picker (`Settings.hidden_models`). */
   hiddenModels?: string[];
   /** Behavior controls for external ACP CLI sessions. */
@@ -872,9 +893,22 @@ export type ShellOutputStream = "data" | "exit";
  */
 export interface ShellOutputEvent {
   sessionId: string;
+  awaitingAuth?: boolean;
   stream: ShellOutputStream;
   data?: string;
   exitCode?: number;
+}
+
+/** Mirrors shell/target.rs. Never carries terminal input or output. */
+export interface TerminalTargetRequest {
+  requestId: string;
+  intent: "list" | "read" | "open" | "write";
+  sessionId: string | null;
+}
+
+export interface TerminalTargetReply {
+  sessionId: string | null;
+  workspaceSessions: string[];
 }
 
 // ── workspace files (F1 of `odd/tasks/tool-drawer-and-mcp.md`) ───────────────
