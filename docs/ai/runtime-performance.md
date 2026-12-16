@@ -40,3 +40,20 @@ old EOF anchor, reparse a partial last line after growth, and rebuild after repl
 or same-size edits. Recompute rolling totals even without appends. A request-scoped Tauri
 channel streams the local snapshot and individual quotas; the final response determines tab
 order and membership. Account changes invalidate partial and final results alike.
+
+## Embedded browser
+
+Hiding the host document, switching away from Browser or collapsing the drawer parks the
+pane: disconnect layout and modal observers, cancel pending frame/settle work and stop the
+one-second reconciliation timer. A modal alone leaves its dismissal observer running. On wake,
+check for a covering dialog before remeasuring and showing the selected child. Visibility IPC
+is serialized per view; already hidden siblings do not receive another hide.
+
+Native hide allows the engine to suspend rendering. It does **not** forcibly evict memory, stop
+JavaScript, clear cookies or replace a document. In a standalone WebKitGTK 2.54.4 probe with
+an ephemeral profile, a two-second hidden interval produced zero animation frames and three
+20 ms timer ticks, compared with 128 frames and 84 ticks before hiding. The test form value
+survived show/hide/show. This measures the engine, not total application RAM.
+
+Desktop QA: enter unsaved text, open a popup, switch tabs and minimize. Restore under a modal,
+dismiss it and check placement, text, history, popup opener and MCP access to the page tab.
