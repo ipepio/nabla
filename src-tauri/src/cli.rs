@@ -8,8 +8,8 @@
 //! - the allowlist is enforced in Rust before anything is spawned: the FIRST
 //!   argument must be one of `ALLOWED_SUBCOMMANDS` (S2). `install`/`update` are
 //!   outside it because they run third-party code, `auth print-api-key` /
-//!   `auth print-bearer-token` are never called from here because they would hand
-//!   secrets to the webview, and `mcp` is inside it because F0 of
+//!   `auth print-bearer-token` are forbidden in both webview paths. The private
+//!   quota refresh discards both streams at spawn. `mcp` is inside because F0 of
 //!   `tool-drawer-and-mcp.md` configures MCP servers through pi's own CLI.
 // - the child inherits the same environment allowlist the pi runtime forwards
 //   (`process::forwarded_env`): this bridge can never leak the host environment.
@@ -79,8 +79,7 @@ pub const PTY_COLS: u16 = 200;
 
 /// The subcommands this bridge is allowed to run (S2). The first argument of
 /// every call must be exactly one of these: nothing is matched by prefix, so
-/// `auth print-api-key` can only ever run if `auth` is allowed — and Nabla never
-/// asks for it.
+/// credential-printing subcommands are excluded separately below.
 pub const ALLOWED_SUBCOMMANDS: &[&str] =
     &["auth", "models", "config", "mcp", "--version", "--help"];
 
@@ -230,11 +229,47 @@ impl std::error::Error for CliError {}
 /// means. `Err` is reserved for a call that could not run at all.
 pub fn run(args: &[String], timeout: Duration, binary: &str) -> Result<PiCliResult, CliError> {
     check_allowlist(args)?;
+    let pi = crate::pi_runtime::resolve_pi(binary);
+    run_command(build_command(&pi, args), timeout)
+}
+
+/// Pi refreshes under its own credential lock. Do not pipe its printed secret
+/// into a result: the usage reader reopens the isolated profile after success.
+pub(crate) fn refresh_embedded_oauth(provider: &str, timeout: Duration) -> bool {
+    let pi = crate::pi_runtime::resolve_pi("pi");
+    if pi.prefix_args.is_empty()
+        || crate::pi_runtime::agent_dir().is_none()
+        || !matches!(provider, "openai-codex" | "anthropic")
+    {
+        return false;
+    }
+    let args = [
+        "auth",
+        "print-bearer-token",
+        "--provider",
+        provider,
+        "--min-expiry",
+        "5m",
+    ]
+    .map(str::to_owned);
+    let mut command = build_command(&pi, &args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    run_command(command, timeout)
+        .is_ok_and(|result| result.exit_code == Some(0) && !result.timed_out)
+}
+
+fn run_command(mut command: Command, timeout: Duration) -> Result<PiCliResult, CliError> {
     // A zero deadline would kill the child before it could even read its argv.
     let timeout = timeout.max(Duration::from_millis(1));
-    let mut child = build_command(binary, args)
-        .spawn()
-        .map_err(|err| CliError::Spawn(format!("failed to spawn {binary}: {err}")))?;
+    let mut child = command.spawn().map_err(|err| {
+        CliError::Spawn(format!(
+            "failed to spawn {}: {err}",
+            command.get_program().to_string_lossy()
+        ))
+    })?;
     let pid = child.id();
     let stdout_reader = child
         .stdout
@@ -846,6 +881,13 @@ fn check_allowlist(args: &[String]) -> Result<(), CliError> {
     let Some(first) = args.first() else {
         return Err(CliError::EmptyArgs);
     };
+    if first == "auth"
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "print-api-key" | "print-bearer-token"))
+    {
+        return Err(CliError::NotAllowed("credential output".into()));
+    }
     if ALLOWED_SUBCOMMANDS.contains(&first.as_str()) {
         Ok(())
     } else {
@@ -879,8 +921,7 @@ fn pty_command(binary: &str, args: &[String]) -> CommandBuilder {
 /// Builds the non-interactive child: piped stdio, allowlisted env, own process
 /// group on Unix (so a kill reaches the whole tree). Every mainstream OS is
 /// covered by the shared branches; only the platform extras are conditional.
-fn build_command(binary: &str, args: &[String]) -> Command {
-    let resolved = crate::pi_runtime::resolve_pi(binary);
+fn build_command(resolved: &crate::pi_runtime::ResolvedPi, args: &[String]) -> Command {
     let mut command = Command::new(&resolved.program);
     command.args(&resolved.prefix_args);
     command.args(args);
@@ -891,7 +932,7 @@ fn build_command(binary: &str, args: &[String]) -> Command {
     for (name, value) in crate::process::forwarded_env(std::env::vars()) {
         command.env(name, value);
     }
-    if let Some(node_path) = resolved.node_path {
+    if let Some(node_path) = &resolved.node_path {
         command.env("NODE_PATH", node_path);
     }
     if let Some(agent_dir) = crate::pi_runtime::agent_dir() {
@@ -1197,6 +1238,9 @@ exit 0
     // `pi mcp` call and nothing here edits `mcp.json`.
     #[test]
     fn allowlist_matches_the_frozen_contract() {
+        for action in ["print-bearer-token", "print-api-key"] {
+            assert!(check_allowlist(&args(&["auth", action, "--provider", "example"])).is_err());
+        }
         assert_eq!(
             ALLOWED_SUBCOMMANDS,
             &["auth", "models", "config", "mcp", "--version", "--help"]

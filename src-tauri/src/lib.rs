@@ -8,6 +8,7 @@ mod embed;
 mod event_bridge;
 // Universal composer file input & shared document/archive inspection helpers.
 mod file_input;
+mod file_revision;
 // The composer's image input: format sniffing, base64 and the per-turn bounds
 // (`odd/tasks/composer-image-input.md`).
 mod image_input;

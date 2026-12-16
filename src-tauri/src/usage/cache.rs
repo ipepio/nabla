@@ -1,6 +1,6 @@
 //! In-memory counters only. No raw lines, messages, credentials or open files.
-use super::{entry_epoch_secs, now_secs};
-use crate::commands::transcript_tail::{anchor, identity};
+use super::now_secs;
+use crate::file_revision::{anchor, identity};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -26,6 +26,18 @@ struct Counters {
     anchor: String,
     samples: Vec<Sample>,
     tail: Option<Sample>,
+}
+
+fn entry_epoch_secs(entry: &Value, msg: &Value) -> Option<u64> {
+    if let Some(ms) = msg.get("timestamp").and_then(Value::as_u64) {
+        return Some(if ms > 10_000_000_000 { ms / 1000 } else { ms });
+    }
+    if let Some(s) = entry.get("timestamp").and_then(Value::as_str)
+        && let Ok(n) = s.parse::<u64>()
+    {
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    None
 }
 
 fn sample(line: &str) -> Option<Sample> {

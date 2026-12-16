@@ -1,7 +1,7 @@
 // Shared provider-quota and local-usage snapshot (CodexBar-style usage popover).
 //
 // The snapshot is expensive to produce: Rust scans every recent session JSONL
-// file and queries each configured/subscription provider over HTTP. Re-running
+// file and queries providers via HTTP or the enabled ACP CLIs. Re-running
 // that scan every time the popover opens made opening it slow and repeated the
 // same work across the header and the empty-state corner control. So the state
 // lives here at module scope, like `provider-models.ts` and `mcp-servers.ts`:
@@ -31,6 +31,15 @@ export const USAGE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
 /** The last good snapshot, or `null` before the first successful answer. */
 export const usageSnapshot = ref<UsageSnapshot | null>(null);
+
+/** Runtime ids, not model families, identify the source of a quota. A ChatGPT
+ * plan, Codex, and an ACP login can all belong to different accounts. */
+export function usageForProvider(snapshot: UsageSnapshot | null, id: string | null | undefined) {
+  return {
+    quota: snapshot?.quotas.find((quota) => quota.providerId === id) ?? null,
+    local: snapshot?.local.filter((row) => row.provider === id) ?? [],
+  };
+}
 
 /** A read is on its way; surfaces show progress without blanking the snapshot. */
 export const usageLoading = ref(false);

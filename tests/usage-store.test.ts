@@ -45,6 +45,7 @@ const {
   startUsagePolling,
   stopUsagePolling,
   usageError,
+  usageForProvider,
   usageLoading,
   usageSettled,
   usageSnapshot,
@@ -97,6 +98,29 @@ function resetStore(): void {
   usageSettled.value = false;
   usageStale.value = true;
 }
+
+test("usage tabs and header scope local tokens and plan limits to exact runtime ids", () => {
+  const data = snapshot(1_700_000_000);
+  for (const id of ["openai", "openai-codex", "acp:codex", "anthropic", "acp:claude-code", "acp:antigravity", "gemini"]) {
+    data.local.push({
+      provider: id, model: "shared", todayTokens: 10, weekTokens: 20, monthTokens: 30,
+      todayCost: 0, weekCost: 0, monthCost: 0, turns: 1,
+    });
+    const direct = id === "openai";
+    data.quotas.push({
+      providerId: id, name: id, plan: null, status: direct ? "local_only" : "ok", error: null,
+      windows: direct ? [] : [{ label: "5h", usedPercent: 70, resetAt: null, resetInSecs: 60 }],
+    });
+  }
+  for (const { providerId } of data.quotas) {
+    const scoped = usageForProvider(data, providerId);
+    assert.deepEqual(scoped.local.map((row) => row.provider), [providerId]);
+    assert.equal(scoped.quota?.providerId, providerId);
+  }
+  assert.deepEqual(usageForProvider(data, "openai").quota?.windows, []);
+  assert.equal(usageForProvider(data, "other-openai").quota, null);
+  assert.deepEqual(usageForProvider(null, "openai").local, []);
+});
 
 test("local and provider progress arrive independently and cannot outlive a read", async () => {
   resetStore();

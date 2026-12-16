@@ -968,11 +968,14 @@ impl AcpManager {
                 .lock()
                 .map(|b| b.clone())
                 .unwrap_or_default();
+            let usage = outcome
+                .as_ref()
+                .ok()
+                .and_then(transcript::PiUsage::from_prompt_result);
             let (mut stop_reason, mut error_message) = match outcome {
                 Ok(res) => {
-                    let sr = protocol::map_stop_reason(
-                        res.get("stopReason").and_then(Value::as_str),
-                    );
+                    let sr =
+                        protocol::map_stop_reason(res.get("stopReason").and_then(Value::as_str));
                     (sr, None)
                 }
                 Err(err) => (StopReason::Error, Some(err)),
@@ -982,10 +985,13 @@ impl AcpManager {
                 if let Err(error) = handle.transcript_writer.append_assistant(
                     &handle.transcript_path,
                     &handle.cwd,
-                    &final_text,
-                    &provider_key,
-                    &model_id,
-                    stop_reason.as_wire(),
+                    transcript::AssistantTurn {
+                        text: &final_text,
+                        provider: &provider_key,
+                        model: &model_id,
+                        stop_reason: stop_reason.as_wire(),
+                        usage: usage.as_ref().unwrap_or(&transcript::PiUsage::default()),
+                    },
                 ) {
                     stop_reason = StopReason::Error;
                     error_message.get_or_insert_with(|| format!("cannot save ACP reply: {error}"));
@@ -997,6 +1003,9 @@ impl AcpManager {
             let assistant_msg = json!({
                 "role": "assistant",
                 "content": [{ "type": "text", "text": final_text }],
+                "usage": usage,
+                "provider": provider_key,
+                "model": model_id,
                 "stopReason": stop_reason.as_wire(),
             });
 
