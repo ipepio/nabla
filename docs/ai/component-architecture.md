@@ -1,23 +1,23 @@
 # Component architecture — Vue layer
 
-Rules for new or modified code in `src/`. The current layer is deliberately small: one shell view and
-one contracts module. Do not add layers that the current screens do not need.
+Rules for new or modified code in `src/`. Start with [module ownership](module-ownership.md).
+Do not add layers that the current screens do not need.
 
 ## Responsibility boundaries
 
 | Kind | Example / path | Owns | Must not own |
 | --- | --- | --- | --- |
 | Shell view | `src/App.vue` | Screen composition and the user flow of the shell | Transport details, DTO mapping, process lifecycle |
-| Domain component | `src/<domain>/components/` (when created) | One coherent interaction | Unrelated domains, hidden global side effects |
+| Domain component | `src/components/<domain>/` | One coherent interaction | Unrelated domains, hidden global side effects |
 | Shared UI | shadcn-vue (`src/components/ui/*`, Tailwind v4) | Presentation and interaction contract | Domain state, command calls |
-| Composable | `src/<domain>/` (when created) | A cohesive reactive responsibility and its cleanup | A grab bag of helpers |
+| Composable | `src/components/<domain>/use-*.ts` | A cohesive reactive responsibility and its cleanup | A grab bag of helpers |
 | Contracts module | `src/contracts/commands.ts` | The only IPC channel and error normalization | Navigation, dialogs, form state |
 | Contracts types | `src/contracts/types.ts` | Mirrors of Rust DTOs | Logic, defaults, derived values |
 
 ## The IPC channel
 
-- `src/contracts/commands.ts` is the **only** place that imports `@tauri-apps/api/core` and calls
-  `invoke()`. Components import functions from it and nothing else.
+- Keep `@tauri-apps/api/core` and `invoke()` inside `src/contracts/`. Domain operations go through
+  `commands.ts`; native window operations live in `window.ts`. Views consume typed functions.
 - `src/contracts/types.ts` mirrors the Rust structs field by field in camelCase. When a payload
   changes, the Rust DTO changes first and this file follows in the same change.
 - Bridge rejections are plain strings today: always render them through `commandErrorMessage()` so
@@ -49,8 +49,8 @@ one contracts module. Do not add layers that the current screens do not need.
 
 ## State ownership
 
-- Local `ref` first. Use a store only when state must be shared or must survive a screen change; no
-  store exists today, and adding one (Pinia or otherwise) needs a concrete need and approval.
+- Local `ref` first. Use the existing `src/lib/` stores when state must be shared or survive a screen
+  change. Introducing a state management library needs a concrete need and approval.
 - Keep one loading flag per operation (`workspacesLoading`, `adding`, `savingSettings`) so independent
   actions never block each other.
 - Model absent, loading, failed and successful states explicitly. Errors are `string | null` rendered
@@ -58,6 +58,24 @@ one contracts module. Do not add layers that the current screens do not need.
 - Never mutate a prop or a caller-owned object; emit the intent to the owner instead.
 - After a successful write, reload or patch the affected data deliberately — do not assume the
   database changed the UI state.
+
+## Settings and chat lifetimes
+
+- `settings/SettingsDialog.vue` owns the navigation and creates `useSettingsForm` and
+  `useProviderSettings` once. The general, chat, notification, tool and provider sections consume
+  those controllers. Switching sections may unmount a view, but not the draft. Reopen reloads the
+  file; Save merges against fresh settings. See `tests/settings-form.test.ts`.
+- Use `settings/SettingsSwitch.vue` for binary preferences, including inline agent and model
+  controls. The parent supplies the localized label, checked and disabled states and handles
+  `update:checked`. The switch never assumes that saving succeeded. Keep checkboxes for selecting
+  multiple items, such as model modalities or a profile's tool list.
+- `ChatPanel.vue` composes the active view. Keep the question-versus-submit choice there; put
+  draft ownership, submission and stop continuations in `chat/use-chat-submission.ts`. The other
+  `chat/use-chat-*.ts` composables own their listeners, template refs and asynchronous cleanup.
+- Import the shared session API through `src/lib/session-store.ts`. Its `session/` leaves own state,
+  history, messages, questions, tools, queue and events. They must not import the facade. The FIFO
+  queue uses monotonic in-memory message IDs, not text or object identity, to ignore replayed entries.
+  A failed entry returns to the front without advancing the delivery watermark.
 
 ## The update check — one retryable action
 
@@ -75,8 +93,9 @@ A network failure is a state to retry from, never a terminal one (issue #6):
 - **Arch native packages are handed off, never passed to `xdg-open`.** When Nabla runs from
   `/usr/bin/nabla` on an Arch-like system (not an AppImage), the updater selects only the matching
   `nabla-bin-<version>-1-<arch>.pkg.tar.zst` asset, requires its published SHA-256 digest, keeps the
-  verified file in a private update directory, and returns the exact safely quoted `sudo pacman -U`
-  command to the dialog. A missing compatible package or digest leaves the GitHub release link as the
+  verified file in a private directory and asks for native approval to install and restart. Without
+  the packaged helper or pkexec the dialog still offers a quoted `sudo pacman -U` command. A missing
+  compatible package or digest leaves the GitHub release link as the
   actionable fallback. AppImage, `.deb`, macOS and Windows paths are unchanged. The release workflow
   builds that package from the `.deb` in an Arch container with an unprivileged `makepkg`, preserving
   the bundled Node + pi runtime and Arch metadata (`scripts/build-arch-package.mjs`).
@@ -154,7 +173,7 @@ be stated once:
   resolved model for routing and dispatch rather than listing all sessions or validating twice.
 
 See `tests/session-refresh.test.ts`, `tests/subagent-batch.test.ts` and the Rust manifest scan and
-workspace guard tests in `src-tauri/src/commands.rs`.
+workspace guard tests in `src-tauri/src/commands/tests/`.
 
 ## Usage snapshot — one shared cache, one timer
 
@@ -164,6 +183,13 @@ a copy or calls the command on mount/open. `main.ts` prefetches once after the f
 popover only calls `ensureUsageLoaded()` so a fresh snapshot costs no scan, a cold cache fills, and an
 in-flight prefetch is joined.
 
+- **Open on All.** The header still reflects the active provider. Opening the popover resets to
+  all accounts and arriving data never selects a different provider on the user's behalf.
+- **Match exact runtime IDs.** `usageForProvider()` scopes both the header badge and local rows to the
+  same provider as the quota tab. `openai`, `openai-codex`, `anthropic`, `acp:claude-code` and
+  `acp:antigravity` are independent. Local numbers describe turns recorded in Nabla for that runtime,
+  not all devices or a remaining balance. A direct OpenAI login shows local 24-hour tokens instead of
+  a percentage. A provider with no token reports shows an empty state, not a fabricated zero.
 - **One timer, every five minutes, only while visible.** `startUsagePolling()` is idempotent and owns the
   single timer and visibility listener. A hidden document cancels its timer and a tick that slips through
   does no work; returning visible resumes when due. `stopUsagePolling()` exists for HMR disposal and tests.
@@ -258,6 +284,22 @@ that make it safe to have a live auth window sitting next to the agent's page ar
   popup tab's close button is the end of its life — stated in [browser-popups.md](browser-popups.md) and
   in the component's own notes, instead of pretending the tab ends itself.
 
+## Chat navigation during prompt acceptance
+
+`ChatPanel.vue` survives session switches. Submission state, late send errors and attachment reads
+belong to the originating draft key, not the panel. `use-prompt-draft.ts` flushes pending keystrokes
+before restoring the destination (including a blank draft); restoration is not an edit. A first send
+moves the workspace draft to the new session, but selects it only if the originating chat is still
+visible. Direct submission clears the matching text and attachments immediately, before the Pi
+acknowledgement. On rejection, restore the original draft in its own empty composer; if another
+message is being written, keep one separate in-memory recovery snapshot until explicit restoration
+or the next submission. Never merge its attachments into the newer draft.
+
+`session-store.ts` tracks compaction separately from a running turn. Both prevent queue draining.
+Ending preflight compaction is not a turn end. The panel shows the phase for its own session only.
+`tests/chat-panel-switch.test.ts` runs the real panel setup with a stub bridge and a DOM-free renderer;
+`tests/session-switch-send.test.ts` covers queue and phase transitions.
+
 ## Composer images — three seams
 
 Attaching, previewing and sending an image (`odd/tasks/composer-image-input.md`, S1-S2) is split the
@@ -300,7 +342,9 @@ memory and ignored after navigation. When the draft becomes empty, the composer 
 skipped suggestion. An unavailable suggestion offers explicit retry instead of failing silently.
 A plain `ArrowRight` inserts it for editing. Bundles use the embedded SDK; unbundled debug builds
 can also resolve `dist/index.js` beside the configured npm Pi CLI, never from a chat workspace.
-While typing, `composer-prediction.ts` works offline. An in-memory index of recent plain user
+While typing, `composer-prediction.ts` works offline. The Predictive text switch in Settings →
+General → Chat defaults on (`predictiveText`). Turning it off leaves empty-draft AI suggestions
+under their separate opt-in. An in-memory index of recent plain user
 prompts and common phrases matches the last one to three words, including after a space, and
 suggests a short continuation. No draft is sent. Accept with `Tab` or `ArrowRight`. IME composition, disabled input, an open `/` or `@` menu, a
 selection, or a caret away from the end suppresses prediction, so normal navigation and menus keep

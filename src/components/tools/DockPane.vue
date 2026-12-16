@@ -121,7 +121,7 @@ const binding = computed(() => {
           setFilePreviewPath(props.tabId, instance.id, path),
       };
     case "terminal":
-      return { cwd: instance.context.cwd };
+      return { cwd: instance.context.cwd, paneId: instance.id, selected: focused.value && props.visible };
     case "changes":
       return { workspace: props.workspace };
     case "document":

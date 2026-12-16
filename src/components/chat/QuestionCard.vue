@@ -20,7 +20,9 @@
 // (`src/locales/`) is out of this feature's edit surface, and inventing keys the
 // catalogue does not carry would break `vue-tsc` (a missing key is a build error).
 import { computed } from "vue";
-import { CheckIcon, MessageCircleQuestionIcon } from "@lucide/vue";
+import { CheckIcon, MessageCircleQuestionIcon, ShieldCheckIcon } from "@lucide/vue";
+import { t } from "@/lib/i18n";
+import { adminCommand } from "./admin-command";
 import type { UiAnswer } from "@/contracts/types";
 import type { PendingQuestion, SettledQuestion } from "@/lib/session-store";
 
@@ -35,6 +37,11 @@ const props = defineProps<{
 
 /** The agent is still blocked on this one: there is no answer to show yet. */
 const pending = computed(() => !("answer" in props.question));
+const command = computed(() => adminCommand(props.question));
+const approved = computed(() => {
+  const value = "answer" in props.question ? props.question.answer : null;
+  return value !== null && "confirmed" in value && value.confirmed;
+});
 
 /** The question itself, falling back to what it was asking about. */
 const headline = computed(() => {
@@ -88,7 +95,18 @@ const choices = computed<string[]>(() => {
 </script>
 
 <template>
+  <div v-if="command" class="nabla-enter flex items-start gap-2.5 rounded-xl border border-border bg-card px-3.5 py-3">
+    <ShieldCheckIcon class="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
+    <div class="min-w-0 flex-1">
+      <p class="text-xs font-medium text-foreground">{{ t("chat.admin.title") }}</p>
+      <code v-if="!pending" dir="ltr" class="mt-1 block text-xs whitespace-pre-wrap text-muted-foreground [overflow-wrap:anywhere]">{{ command }}</code>
+    </div>
+    <span class="shrink-0 rounded-md bg-muted px-2 py-0.5 text-xs" :class="approved ? 'text-primary' : 'text-muted-foreground'">
+      {{ t(pending ? 'chat.admin.pending' : approved ? 'chat.admin.approved' : 'chat.admin.cancelled') }}
+    </span>
+  </div>
   <div
+    v-else
     class="nabla-enter rounded-xl border bg-card p-3.5"
     :class="pending ? 'border-dashed border-primary/40' : 'border-border'"
   >
