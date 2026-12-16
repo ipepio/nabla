@@ -61,6 +61,7 @@ export interface AssistantMessageEvent {
  */
 export type AgentEvent =
   | { type: "agent_start" }
+  /** Boundary only: the IPC projection omits already delivered message bodies. */
   | { type: "agent_end"; messages: unknown[] }
   | {
       type: "message_update";
@@ -97,6 +98,7 @@ export type AgentEvent =
   | {
       type: "turn_end";
       message: unknown;
+      /** One lightweight tool id per result. Bodies arrive via tool_execution_end. */
       toolResults: unknown[];
       /**
        * Why the turn ended, lifted out of `message.stopReason` by the codec (S3

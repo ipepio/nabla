@@ -667,9 +667,9 @@ const SESSIONS_DIR: &str = "sessions";
 /// The TS contract (R4) mirrors this shape: `{ sessionId: string, event }`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentEventEnvelope {
-    pub session_id: String,
-    pub event: AgentEvent,
+pub struct AgentEventEnvelope<'a> {
+    pub session_id: &'a str,
+    pub event: &'a AgentEvent,
 }
 
 /// What `start_session` returns: the registered session, the pi session file it

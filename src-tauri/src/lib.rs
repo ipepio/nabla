@@ -5,6 +5,7 @@ mod commands;
 mod docx_export;
 // The embedded browser: one child webview per view, added to the main window.
 mod embed;
+mod event_bridge;
 // Universal composer file input & shared document/archive inspection helpers.
 mod file_input;
 // The composer's image input: format sniffing, base64 and the per-turn bounds
@@ -132,8 +133,7 @@ pub fn run() {
             // as `agent-event` with the camelCase `{ sessionId, event }`
             // envelope the TS contracts mirror (R4).
             let handle = app.handle().clone();
-            let runtime =
-                ProcessManager::new(Arc::new(move |session_id: &str, event: &AgentEvent| {
+            let bridge = event_bridge::batched(Arc::new(move |session_id: &str, event: &AgentEvent| {
                     // The on-demand command probe is a child, not a session (its
                     // runtime key carries the reserved `probe:` prefix). Its
                     // lifecycle frames would reach the store as an unknown id and
@@ -141,12 +141,10 @@ pub fn run() {
                     if commands::is_probe_key(session_id) {
                         return;
                     }
-                    let envelope = AgentEventEnvelope {
-                        session_id: session_id.to_string(),
-                        event: event.clone(),
-                    };
+                    let envelope = AgentEventEnvelope { session_id, event };
                     let _ = handle.emit("agent-event", envelope);
                 }));
+            let runtime = ProcessManager::new(bridge.clone());
             // Every child this app spawns is loaded with that extension (S2).
             let runtime = match ask_extension {
                 Some(path) => runtime.with_ask_extension(path),
@@ -198,15 +196,8 @@ pub fn run() {
                 Arc::new(std::sync::Mutex::new(None));
             let active_document_path: Arc<std::sync::Mutex<Option<String>>> =
                 Arc::new(std::sync::Mutex::new(None));
-            let acp_handle = app.handle().clone();
             let acp = acp::AcpManager::new(
-                Arc::new(move |session_id: &str, event: &AgentEvent| {
-                    let envelope = AgentEventEnvelope {
-                        session_id: session_id.to_string(),
-                        event: event.clone(),
-                    };
-                    let _ = acp_handle.emit("agent-event", envelope);
-                }),
+                bridge,
                 config_dir.clone(),
                 data_dir.clone(),
             );
