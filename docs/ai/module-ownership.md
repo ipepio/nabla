@@ -1,0 +1,32 @@
+# Module ownership and dependency direction
+
+Find the existing owner first. Paths below are relative to the repository root. Read
+[architecture](architecture.md), [Vue conventions](component-architecture.md) and
+[runtime invariants](runtime-performance.md) for the corresponding surface.
+
+| Entry | Owns | Keep elsewhere |
+| --- | --- | --- |
+| `src-tauri/src/single_instance.rs` | Exclusive desktop profile ownership and presentation of the existing main window | `lib.rs` checks admission before Tauri setup. Headless `--mcp-stdio-bridge` in `main.rs` must stay outside the gate. |
+| `src-tauri/src/commands.rs` + `commands/` | Tauri adapters by domain, shared state and validation | Pi supervision in `process/`; persistence in the store or settings. Register in `lib.rs`; mirror in `src/contracts/` only. |
+| `src/components/settings/SettingsDialog.vue` | Navigation, shared load and save/discard coordination | Section UI, local drafts and field validation in `settings/`; shared preferences in `src/lib/preferences.ts`. |
+| `src-tauri/src/providers.rs` + `providers/reasoning.rs` | Discover model capabilities and merge Pi configuration. Explicit flags and custom `thinkingLevelMap` entries survive discovery. | `ProviderModelsEditor.vue` stages opt-in edits for existing models. `ComposerEffort.vue` asks the live Pi session for available levels; discovery never invents runtime choices. |
+| `src-tauri/src/usage.rs` + `usage/` | Assemble a snapshot and coordinate providers | Local samples, provider-specific requests, parsing and progress transport each have one owner. Never mix embedded Pi, external Pi and ACP credentials. |
+| `src/components/ChatPanel.vue` | Compose the conversation UI for the selected session | DOM effects, drafts, attachments and context in `chat/` composables. Do not implement queue rules in the view. |
+| `src/lib/session-store.ts` | Stable UI API, session selection and per-session event routing | Isolate transcript reconciliation, turn transitions and queue admission. Background sessions must work without a mounted panel. |
+| `src/components/tools/terminal-target.ts` | Resolve the active dock pane to a mounted terminal, cancel stale targets. | `shell/target.rs` owns bounded request correlation and prompt recognition. `mcp_server/terminal.rs` validates the target, never chooses a PTY by registry order. |
+| `src-tauri/src/privilege.rs` | Fixed native admin plans, user consent, OS authorization and bounded caller wait | Never accept shell text or credentials. Only the updater supplies verified Arch package bytes. |
+| `src-tauri/src/mcp_server.rs` | Authenticated local tool dispatch | `mcp_server/transport.rs` owns HTTP, `host.rs` declares separate capabilities. Preserve `catalog.rs` tool schemas and the registration gate. |
+| `resources/nabla-compaction.ts`, `resources/nabla-context.ts` | Pi summary policy and ephemeral request projections. `commands/recall.rs` owns scoped host lookup; `rpc/compaction.rs` validates live status. | Keep settings in the Rust preferences owner and historical measurement in `scripts/context-baseline.ts`. Do not rewrite transcripts. |
+| `resources/nabla-subagents.ts` | Embedded Pi extension entry and per-parent lifetime | `resources/subagents/` owns child execution, tools, profiles and manifests. Ship every imported resource via `src-tauri/src/process/extensions.rs`; no global child list. |
+| `src-tauri/src/process/mod.rs` | Supervised child registry and public manager API | `launch.rs` builds arguments, `startup.rs` owns attempts, `transport.rs` routes frames, `lifecycle.rs` owns shutdown. Worker threads must not retain the session itself: idle retirement counts outstanding users. |
+
+## Cross-boundary changes
+
+- **New setting:** Rust default + serialization → TS mirror → preference owner → section → translations
+  and tests. Preserve older files, save/discard behavior and secret redaction.
+- **New event:** decode in Rust → project only necessary IPC data → TS union → session transition →
+  presentation. Exercise out-of-order, duplicate, terminal and background frames.
+- **New agent tool:** define the capability and permission policy, handler and catalog together.
+  Test disabled/unavailable capabilities, registration and teardown without real profiles.
+- **New module:** add it to this map only if it changes where an agent starts. Keep details near
+  the code; avoid a second index of every private helper.

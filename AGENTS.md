@@ -7,7 +7,9 @@ and kills with the app. This file is the entry point for any agent working here.
 ## Start here
 
 1. Read this file, then [CONTENTS.md](CONTENTS.md) to pick the deep-dives your task needs.
-2. Read [maintainer preferences](docs/ai/preferences.md) — language, tone, autonomy, git habits.
+2. Read [maintainer preferences](docs/ai/preferences.md) and [maintainability rules](docs/ai/maintainability.md).
+   Check [module ownership](docs/ai/module-ownership.md) before choosing files. For structural changes
+   follow [refactor review](docs/ai/refactor-review.md), including the 100/500/800/1,000-line triggers.
 3. If the task belongs to an ODD feature, read `odd/tasks/<feature>.md` in full before editing.
    Its `## Specs` are authoritative; quoted user statements are exact and must not be paraphrased.
 4. Inspect source and configuration before trusting documentation. If they disagree, the code is
@@ -21,7 +23,7 @@ and kills with the app. This file is the entry point for any agent working here.
 | `src/contracts/commands.ts` | The only IPC channel: typed wrappers over Tauri commands |
 | `src/contracts/types.ts` | TypeScript mirrors of the Rust DTOs (camelCase) |
 | `src-tauri/src/lib.rs` | Tauri builder, state wiring, command registration |
-| `src-tauri/src/commands.rs` | Command layer — the only seam between webview and Rust |
+| `src-tauri/src/commands.rs`, `src-tauri/src/commands/` | Command layer — the only seam between webview and Rust |
 | `src-tauri/src/store.rs` | SQLite store (`nabla.db`): workspaces + session index, metadata only |
 | `src-tauri/src/settings.rs` | `settings.json`: human-editable preferences, atomic write |
 | `src/lib/theme.ts` | Semantic color tokens: reads `VITE_COLOR_*`/`VITE_RADIUS` from `.env` and applies the CSS variables at boot |
@@ -33,14 +35,14 @@ and kills with the app. This file is the entry point for any agent working here.
 ## Non-negotiable rules
 
 1. **The contracts seam.** Vue never talks to pi, the filesystem or SQLite directly. Every read and
-   write crosses a command in `src-tauri/src/commands.rs`, exposed through `src/contracts/commands.ts`.
+   write crosses the Rust `commands` module, exposed through `src/contracts/commands.ts`.
    No `invoke()` call and no `@tauri-apps/api/core` import outside `src/contracts/`.
 2. **pi owns sessions; the app owns an index.** Transcripts live in pi's JSONL files (`nabla.db` only
    stores `pi_session_path` and metadata). Never copy conversation content into the database.
 3. **The app database is a rebuildable projection.** On conflict with pi's files, the files win; the
    index must be reconstructable by scanning them.
 4. **Storage ownership.** Files for what the human configures (`settings.json`), SQLite for what the
-   app accumulates. Agent memory is a future capability with its own store behind the contracts seam
+   app accumulates. Agent memory has its own store behind the contracts seam
    (Engram is the pattern reference). A shared database is never the integration point.
 5. **Contract shape flows Rust → TS, never back.** Payloads serialize camelCase
    (`#[serde(rename_all = "camelCase")]`) and are mirrored field by field in `src/contracts/types.ts`.
@@ -60,10 +62,11 @@ Exact commands; report observed output, never an intention.
 
 | Purpose | Command | Notes |
 | --- | --- | --- |
+| Frontend tests | `node --test tests/` | Node's built-in runner |
 | Frontend gate | `npm run build` | `vue-tsc --noEmit` + `vite build` |
 | Desktop app | `npm run tauri dev` | Opens a window; GUI acceptance stays manual |
 | Rust tests | `cargo test` | Run inside `src-tauri`; in-module `#[cfg(test)]` tests |
-| Rust lint | `cargo clippy` | Run inside `src-tauri`; `--all-targets` currently adds one test-only warning |
+| Rust lint | `cargo clippy` | Run inside `src-tauri`; CI adds `--all-targets`. Compare warnings with baseline. |
 
 If `cargo` is not found, load the toolchain first: `source "$HOME/.cargo/env"`.
 
@@ -83,7 +86,8 @@ a `## Tasks` table with IDs, specs and commit per task, and a `## Log` of `L#` e
 decisions and corrections. Keep them current; never rewrite a spec to match what you built.
 
 Runtime shipped: [odd/tasks/pi-runtime.md](odd/tasks/pi-runtime.md) — headless pi spawn, NDJSON RPC,
-event bridge. Each session owns one supervised `pi` child, killed with the app; the binary is
-resolved by name from `PATH` (`piBinary` in `settings.json`). Features layered on it live in
+event bridge. Live core sessions use supervised Pi children. Check `src-tauri/src/pi_runtime.rs`
+for embedded runtime resolution; never assume the agent running this task shares Nabla's profile.
+Features layered on it live in
 `odd/tasks/`: browser control over MCP, permission modes, subagent profiles.
 Foundation work shipped in [odd/tasks/nabla-foundation.md](odd/tasks/nabla-foundation.md).
