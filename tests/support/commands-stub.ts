@@ -165,6 +165,10 @@ export async function saveSessionPreview(): Promise<boolean> {
 
 export async function sessionContext() { return null; }
 
+export async function sessionHistoryPage() {
+  return { messages: await sessionTranscript(), before: null };
+}
+
 export async function sessionTranscript(): Promise<unknown[]> {
   transcriptReads += 1;
   return [...nextTranscript];

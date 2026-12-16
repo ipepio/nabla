@@ -378,6 +378,7 @@ pub fn run() {
             commands::open_session,
             commands::session_transcript,
             commands::context::session_context,
+            commands::history::session_history_page,
             commands::subagent_transcript_delta,
             // H3 of `subagent-helpers.md`: the subagent children a chat's manifest
             // links to it, so the sidebar can nest them under the turn that

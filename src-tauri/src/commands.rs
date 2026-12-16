@@ -3762,6 +3762,7 @@ pub async fn session_transcript(
 }
 
 pub(crate) mod context;
+pub(crate) mod history;
 mod transcript_tail;
 pub use transcript_tail::{TranscriptCursor, TranscriptDelta};
 

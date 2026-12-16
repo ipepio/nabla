@@ -24,3 +24,11 @@ known active children renew the lease. Rust also requires a positive idle `get_s
 in flight and the same process and activity revision. Missing information vetoes retirement.
 The buffer and JSONL survive; selection and sending join a pending retirement before reopening.
 ACP sessions stay alive because provider-side state may not be resumable.
+
+## History pages
+
+The main chat reads 96 normalized messages from the end of the indexed JSONL in reverse
+64 KiB blocks. The cursor points before the oldest returned line and validates file identity
+and an anchor; appending does not move earlier boundaries. Only preview matching uses the
+larger 400-message tail. Full text-only previews defer even that read until the first request
+for older history. Verified non-overlapping pages preserve repeated messages and live IDs.

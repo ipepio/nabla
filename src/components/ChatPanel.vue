@@ -130,6 +130,8 @@ import {
   enqueuePrompt,
   isSessionSpawning,
   isTranscriptLoading,
+  hasEarlierPage,
+  prependEarlierPage,
   liveIds,
   newSession,
   pendingQuestions,
@@ -745,10 +747,15 @@ function handleTranscriptResize(): void {
  * (`TranscriptFollow.restore`). The control only exists at the top of the mounted
  * window, which is where a reader who walks back through history already is.
  */
-function handleShowOlderTurns(): void {
+async function handleShowOlderTurns(): Promise<void> {
+  const id = currentSession.value?.sessionId;
   const anchor = follow.snapshot();
-  revealOlderTurns();
-  void nextTick(() => follow.restore(anchor));
+  const previous = visibleTurnGroups.value.length;
+  if (!hasOlderTurns.value && id) await prependEarlierPage(id);
+  if (currentSession.value?.sessionId !== id) return;
+  revealOlderTurns(previous);
+  await nextTick();
+  if (currentSession.value?.sessionId === id) follow.restore(anchor);
 }
 
 watch(
@@ -2327,7 +2334,7 @@ onUnmounted(() => {
                Only the newest page is mounted (`turn-window.ts`); the control
                above reveals the rest, one page at a time. -->
           <OlderTurnsControl
-            v-if="hasOlderTurns"
+            v-if="hasOlderTurns || hasEarlierPage(activeSessionId)"
             :count="hiddenTurnCount"
             @reveal="handleShowOlderTurns"
           />

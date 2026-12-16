@@ -432,6 +432,17 @@ export interface TranscriptCursor {
 }
 
 /** A bounded JSONL append, or a new snapshot when the cursor no longer matches. */
+export interface HistoryCursor {
+  identity: string;
+  offset: number;
+  anchor: string;
+}
+
+export interface HistoryPage {
+  messages: TranscriptMessage[];
+  before: HistoryCursor | null;
+}
+
 export interface TranscriptDelta {
   reset: boolean;
   cursor: TranscriptCursor | null;

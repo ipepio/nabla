@@ -387,6 +387,8 @@
   "chat.queue.list": "Mensajes en cola",
   "chat.queue.remove": "Quitar el mensaje en cola {index}",
   "chat.transcript.showOlder": "Mostrar turnos anteriores ({count})",
+  "chat.transcript.loadOlder": "Cargar turnos anteriores",
+  "chat.transcript.historyChanged": "No se pudo verificar la vista previa con el historial. No se añadieron mensajes.",
   "message.copy": "Copiar mensaje",
   "chat.permissionMode.read": "Lectura",
   "chat.permissionMode.write": "Escritura",

@@ -21,7 +21,7 @@ const emit = defineEmits<{ (e: "reveal"): void }>();
 const { t } = useI18n();
 
 const label = computed(() =>
-  t("chat.transcript.showOlder", { count: props.count }),
+  props.count > 0 ? t("chat.transcript.showOlder", { count: props.count }) : t("chat.transcript.loadOlder"),
 );
 </script>
 

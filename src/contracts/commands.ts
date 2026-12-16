@@ -65,6 +65,8 @@ import type {
   SubagentParentGroup,
   SubagentSession,
   ThinkingLevel,
+  HistoryCursor,
+  HistoryPage,
   TranscriptCursor,
   TranscriptDelta,
   TranscriptMessage,
@@ -1079,6 +1081,12 @@ export function sessionTranscript(
 }
 
 /** Read only the new part of an indexed child's JSONL. Null starts a new view. */
+export function sessionHistoryPage(
+  sessionId: string, before: HistoryCursor | null, preview = false,
+): Promise<HistoryPage> {
+  return invoke("session_history_page", { sessionId, before, preview });
+}
+
 export function subagentTranscriptDelta(
   sessionId: string,
   cursor: TranscriptCursor | null,

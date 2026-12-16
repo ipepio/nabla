@@ -24,7 +24,7 @@ import {
   openSession,
   saveSessionPreview,
   sendPrompt,
-  sessionTranscript,
+  sessionHistoryPage,
   startSession,
   subscribeAgentEvents,
 } from "../contracts/commands";
@@ -34,6 +34,7 @@ import type {
   PromptImage,
   SessionDto,
   SessionSummary,
+  HistoryCursor,
   TranscriptMessage,
   TranscriptRole,
   UiAnswer,
@@ -56,6 +57,7 @@ import {
 } from "./session-refresh";
 import {
   hydratePreviewWithTranscript,
+  previewIndices,
   previewNeedsHydration,
   type HydratedPreviewMessage,
 } from "./preview-hydration";
@@ -512,6 +514,50 @@ watch(activeSessionId, (current, previous) => {
  * read back.)
  */
 const transcriptSeeded = new Set<string>();
+
+// A full SQLite preview is itself a tail. Locate its boundary only on demand;
+// subsequent pages are strictly disjoint, even for identical repeated turns.
+const earlier = reactive(new Map<string, { before: HistoryCursor | null; preview?: PreviewMessage[] }>());
+const readingEarlier = new Set<string>();
+
+export function hasEarlierPage(id: string | null): boolean {
+  return id !== null && earlier.has(id);
+}
+
+async function firstPage(id: string, buffer: SessionBuffer, preview = false) {
+  const page = await sessionHistoryPage(id, null, preview);
+  if (sessions.get(id) === buffer && page.before) earlier.set(id, { before: page.before });
+  return page.messages;
+}
+
+export async function prependEarlierPage(id: string): Promise<void> {
+  const cursor = earlier.get(id);
+  const buffer = sessions.get(id);
+  if (!cursor || !buffer || readingEarlier.has(id)) return;
+  readingEarlier.add(id);
+  try {
+    const page = await sessionHistoryPage(id, cursor.before, !!cursor.preview);
+    if (sessions.get(id) !== buffer || earlier.get(id) !== cursor) return;
+    let rows = page.messages;
+    if (cursor.preview) {
+      const start = previewIndices(cursor.preview, rows)?.[0];
+      if (start === undefined) {
+        // Never prepend an unverified slice over a live transcript.
+        buffer.error = t("chat.transcript.historyChanged");
+        return;
+      }
+      rows = rows.slice(0, start);
+    }
+    if (page.before) earlier.set(id, { before: page.before });
+    else earlier.delete(id);
+    buffer.transcript.unshift(...rows.map((row, i) => chatMessageFromTranscript(id, row, i, rows)));
+    compactInactiveImages(id);
+  } catch (error) {
+    buffer.error = commandErrorMessage(error);
+  } finally {
+    readingEarlier.delete(id);
+  }
+}
 
 /**
  * Bumped when a session is created or the selection is dropped: the index gained
@@ -2061,13 +2107,16 @@ async function paintPreview(
     return { painted: false, history: null };
   }
   if (!previewNeedsHydration(preview)) {
+    if (preview.length >= PREVIEW_MESSAGE_LIMIT && sessions.get(sessionId) === buffer) {
+      earlier.set(sessionId, { before: null, preview });
+    }
     paintPreviewTurns(sessionId, buffer, withoutImages(preview));
     return { painted: true, history: null };
   }
 
   let history: TranscriptMessage[] = [];
   try {
-    history = await sessionTranscript(sessionId);
+    history = await firstPage(sessionId, buffer, true);
   } catch {
     // No file to read: the snapshot's text and reasoning are still better than
     // an empty conversation, so paint them without the unavailable images.
@@ -2081,6 +2130,9 @@ async function paintPreview(
     // Reliable hydration is impossible; the file is the safe fallback and it
     // already carries the images. The caller seeds it without a second read.
     return { painted: false, history };
+  }
+  if (preview.length >= PREVIEW_MESSAGE_LIMIT && sessions.get(sessionId) === buffer) {
+    earlier.set(sessionId, { before: null, preview });
   }
   paintPreviewTurns(sessionId, buffer, hydrated);
   return { painted: true, history: null };
@@ -2165,7 +2217,7 @@ export async function selectSession(session: SessionSummary): Promise<void> {
       // are not duplicated and the live message (id, reasoning, metrics) stays.
       const preview = await paintPreview(sessionId, buffer);
       if (!preview.painted) {
-        const history = preview.history ?? (await sessionTranscript(sessionId));
+        const history = preview.history ?? (await firstPage(sessionId, buffer));
         reconcileTranscript(sessionId, buffer, history);
       }
       transcriptSeeded.add(sessionId);
@@ -2304,6 +2356,7 @@ export function removeSession(sessionId: string | number): void {
     if (messageId.startsWith(`${key}:`)) reasoningExpanded.delete(messageId);
   }
   transcriptSeeded.delete(key);
+  earlier.delete(key);
   transcriptLoading.delete(key);
   liveTimings.delete(key);
   // A row that no longer exists can never be snapshotted again, so its stored
