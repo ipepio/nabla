@@ -36,6 +36,8 @@
   "settings.general.showChatPreviews": "Show chat previews",
   "settings.general.showChatPreviews.description": "Preview the local images, PDFs and Mermaid diagrams an answer mentions, and open any of them in the Files tab of the drawer.",
   "settings.general.queueMessages": "Queue messages",
+  "settings.general.preventiveCompaction": "Summarize before sending at 85% context usage (uses model tokens).",
+  "chat.contextWarning": "Context nearly full · compaction may delay your next message",
   "settings.general.queueMessages.description": "While the agent is working, sending keeps the prompt in a queue for this session and it is sent when the current turn ends.",
   "settings.general.configurationFile.open": "Open configuration file",
   "settings.general.language": "Language",

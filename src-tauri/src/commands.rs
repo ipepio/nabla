@@ -1804,6 +1804,12 @@ fn send_core_prompt(
             serde_json::Value::Array(image_input::wire_images(&images)),
         );
     }
+    if fields.get("message").and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim_start().starts_with('/'))
+        && settings::load(&settings_file(paths.config_dir)).is_ok_and(|s| s.preventive_compaction)
+    {
+        context::preflight(runtime, &session_id.to_string())?;
+    }
     let response = runtime
         .send(&session_id.to_string(), "prompt", fields)
         .map_err(display_err)?;
@@ -3755,6 +3761,7 @@ pub async fn session_transcript(
         .map_err(|err| format!("transcript task failed: {err}"))?
 }
 
+pub(crate) mod context;
 mod transcript_tail;
 pub use transcript_tail::{TranscriptCursor, TranscriptDelta};
 

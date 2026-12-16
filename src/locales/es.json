@@ -36,6 +36,8 @@
   "settings.general.showChatPreviews": "Mostrar previews en el chat",
   "settings.general.showChatPreviews.description": "Previsualiza las imágenes locales, los PDF y los diagramas Mermaid que menciona una respuesta, y ábrelos en la pestaña Files del drawer.",
   "settings.general.queueMessages": "Encolar mensajes",
+  "settings.general.preventiveCompaction": "Resumir antes de enviar al alcanzar el 85 % de contexto (consume tokens del modelo).",
+  "chat.contextWarning": "Contexto casi lleno · la compactación puede retrasar el siguiente mensaje",
   "settings.general.queueMessages.description": "Mientras el agente trabaja, lo que envías queda en una cola de esta sesión y se envía al terminar el turno actual.",
   "settings.general.configurationFile.open": "Abrir archivo de configuración",
   "settings.general.language": "Idioma",

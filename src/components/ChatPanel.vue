@@ -53,7 +53,8 @@ import type { ComposerToolIntent } from "@/components/chat/composer-tools";
 import { composeTurnDisplay, composeTurnPrompt } from "@/components/chat/composer-turn";
 import { recentPromptCandidates } from "@/components/chat/composer-prediction";
 import { useNextPrompt } from "@/components/chat/next-prompt";
-import { suggestNextPrompt } from "@/contracts/commands";
+import { sessionContext, suggestNextPrompt } from "@/contracts/commands";
+import type { SessionContext } from "@/contracts/types";
 import { nextPromptEnabled } from "@/lib/preferences";
 import { draftKeyFor, usePromptDraft } from "@/components/chat/use-prompt-draft";
 import { useThrottledText, type LiveTail } from "@/components/chat/use-throttled-text";
@@ -948,25 +949,52 @@ const selectedModelContextWindow = computed<number | null>(() => {
   return model?.contextWindow ?? null;
 });
 
+// Sample only at idle boundaries, including a confirmed model switch. Invalidate
+// old reads before a session change or new turn can paint a stale projection.
+const projection = ref<SessionContext | null>(null);
+let projectionKey = "";
+watch(
+  [() => currentSession.value?.sessionId, activeModelPair, () => buffer.value?.status,
+    () => buffer.value?.busy,
+    () => buffer.value && "compacting" in buffer.value && buffer.value.compacting, modelSaving],
+  ([id, pair, status, busy, compacting, saving], _, cleanup) => {
+    const key = `${id}:${pair}`;
+    if (projectionKey !== key || status === "stopped" || status === "crashed") {
+      projection.value = null;
+      projectionKey = key;
+    }
+    const session = currentSession.value;
+    if (!session || !id || busy || compacting || saving || pair.startsWith("acp:") ||
+        (status !== "ready" && status !== "running")) return;
+    let current = true;
+    cleanup(() => { current = false; });
+    void sessionContext(session.workspaceId, Number(id)).then((stats) => {
+      if (current) projection.value = stats;
+    }).catch(() => { if (current) projection.value = null; });
+  },
+  { immediate: true },
+);
+
 const committedChars = computed(() =>
   transcript.value.reduce((sum, message) => sum + message.text.length, 0),
 );
 const estimatedContextTokens = computed(() =>
-  estimateContextTokens(committedChars.value, liveText.value),
+  projection.value ? projection.value.tokens : estimateContextTokens(committedChars.value, liveText.value),
 );
 
 const contextRatio = computed(() =>
   contextUsageRatio(
-    estimatedContextTokens.value,
-    selectedModelContextWindow.value,
+    estimatedContextTokens.value ?? 0,
+    projection.value?.contextWindow ?? selectedModelContextWindow.value,
   ),
 );
 
 const contextLabel = computed<string | null>(() => {
   if (transcript.value.length === 0 && liveText.value === "") return null;
-  const used = formatCompactTokens(estimatedContextTokens.value);
-  const limit = selectedModelContextWindow.value;
-  return limit ? `~${used} / ${formatCompactTokens(limit)}` : `~${used} tok`;
+  const tokens = estimatedContextTokens.value;
+  const used = tokens === null ? "—" : `${projection.value ? "" : "~"}${formatCompactTokens(tokens)}`;
+  const limit = projection.value?.contextWindow ?? selectedModelContextWindow.value;
+  return limit ? `${used} / ${formatCompactTokens(limit)}` : `${used} tok`;
 });
 
 const contextHigh = computed(

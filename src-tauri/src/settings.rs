@@ -128,6 +128,9 @@ pub struct Settings {
     /// instead of being rejected. An absent field means `true`.
     #[serde(default = "default_true")]
     pub queue_messages: bool,
+    /// Allow a separate summary call before a prompt at 85% occupancy.
+    #[serde(default)]
+    pub preventive_compaction: bool,
     /// S1/S2 of `permission-modes.md`: what the agent may do without asking,
     /// `"read"` | `"write"` | `"yolo"`. Kept as the raw string the file holds,
     /// like `language`: an unrecognized value is never rewritten here and reads
@@ -298,6 +301,7 @@ impl Default for Settings {
             hidden_models: Vec::new(),
             show_reasoning: default_true(),
             queue_messages: default_true(),
+            preventive_compaction: false,
             permission_mode: default_permission_mode(),
             enabled_tools: default_tools(),
             thinking_level: default_thinking_level(),

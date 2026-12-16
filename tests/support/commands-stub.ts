@@ -161,6 +161,8 @@ export async function saveSessionPreview(): Promise<boolean> {
   return false;
 }
 
+export async function sessionContext() { return null; }
+
 export async function sessionTranscript(): Promise<unknown[]> {
   transcriptReads += 1;
   return [...nextTranscript];

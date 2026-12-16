@@ -1180,19 +1180,20 @@ impl ProcessManager {
         let encoded = lock(&session.codec).encode_request(command, fields);
         let (waiter, response) = mpsc::sync_channel::<RpcResponse>(1);
         lock(&session.pending).insert(encoded.id.clone(), waiter);
-        // The first request is what turns a ready session into a working one.
-        set_status(
-            &self.sink,
-            key,
-            &session.status,
-            RuntimeStatus::Running,
-            None,
-        );
+        // Reading occupancy must not make an idle session look busy.
+        if command != "get_session_stats" {
+            set_status(&self.sink, key, &session.status, RuntimeStatus::Running, None);
+        }
         if let Err(err) = session.stdin.send(StdinMsg::Line(encoded.line)) {
             lock(&session.pending).remove(&encoded.id);
             return Err(ProcessError::Transport(err.to_string()));
         }
-        match response.recv_timeout(self.timeouts.response) {
+        let timeout = match command {
+            "compact" => Duration::from_secs(660),
+            "get_session_stats" => Duration::from_secs(3),
+            _ => self.timeouts.response,
+        };
+        match response.recv_timeout(timeout) {
             Ok(response) => Ok(response),
             Err(_) => {
                 lock(&session.pending).remove(&encoded.id);

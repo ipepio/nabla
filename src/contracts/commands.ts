@@ -50,6 +50,7 @@ import type {
   ProviderUsageConfigSummary,
   SessionDto,
   SessionCommand,
+  SessionContext,
   SessionModelInfo,
   SessionSearchHit,
   SessionStatusDto,
@@ -915,6 +916,10 @@ export function setSessionThinkingLevel(
  * catalogues give it. A pair those catalogues do not know keeps its id as the
  * name instead of being replaced by another model.
  */
+export function sessionContext(workspaceId: number, sessionId: number): Promise<SessionContext | null> {
+  return invoke("session_context", { workspaceId, sessionId });
+}
+
 export function getSessionModel(
   workspaceId: number,
   sessionId: number,

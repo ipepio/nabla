@@ -84,6 +84,12 @@ function normalizeAcpPreferences(
  * Default `true`, like pi.
  */
 export const queueMessages = ref(true);
+export const preventiveCompaction = ref(false);
+
+export async function setPreventiveCompaction(next: boolean): Promise<void> {
+  preventiveCompaction.value = next;
+  await persist({ preventiveCompaction: next });
+}
 
 /**
  * S2 of `odd/tasks/composer-inputs.md`: the levels pi documents for `--thinking`
@@ -244,6 +250,7 @@ export function applyPreferences(settings: AppSettings | null): void {
   showResponseMetrics.value = settings?.showResponseMetrics ?? false;
   showChatPreviews.value = settings?.showChatPreviews ?? true;
   queueMessages.value = settings?.queueMessages ?? true;
+  preventiveCompaction.value = settings?.preventiveCompaction ?? false;
   acpPreferences.value = normalizeAcpPreferences(settings?.acp);
   enabledTools.value = normalizeEnabledTools(settings?.enabledTools);
   // S2 of `composer-inputs.md`: an absent field reads as the documented default;

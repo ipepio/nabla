@@ -140,6 +140,8 @@ import {
   isToolEnabled,
   notificationPreferences,
   preferenceDraftCommit,
+  preventiveCompaction,
+  setPreventiveCompaction,
   queueMessages,
   setBrowserSearchEngine,
   setNotificationPreferences,
@@ -1028,6 +1030,7 @@ async function handleSaveAll(): Promise<void> {
       showResponseMetrics: showResponseMetrics.value,
       showChatPreviews: showChatPreviews.value,
       queueMessages: queueMessages.value,
+      preventiveCompaction: preventiveCompaction.value,
       acp: { ...acpPreferences.value },
       enabledTools: [...enabledTools.value],
       webSearchEnabled: webSearchEnabled.value,
@@ -1522,6 +1525,11 @@ watch(open, (isOpen) => {
                     />
                   </button>
                 </div>
+                <label class="flex items-center justify-between gap-3 text-xs">
+                  <span>{{ t('settings.general.preventiveCompaction') }}</span>
+                  <input type="checkbox" :checked="preventiveCompaction"
+                    @change="setPreventiveCompaction(!preventiveCompaction)" />
+                </label>
               </div>
             </section>
 

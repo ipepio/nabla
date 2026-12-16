@@ -242,6 +242,7 @@ export interface AppSettings {
    * preference existed behaves like a fresh install.
    */
   queueMessages: boolean;
+  preventiveCompaction?: boolean;
   /**
    * S5 of `odd/tasks/tool-drawer-and-mcp.md`: which drawer tools are offered,
    * by id (`files`, `changes`, `terminal`, `browser`). Rust defaults the field to
@@ -563,6 +564,11 @@ export interface SessionStatusDto {
  * composer can trust the engine instead of its own echo. Mirrors
  * `SessionModelInfo` in `src-tauri/src/commands.rs`.
  */
+export interface SessionContext {
+  tokens: number | null;
+  contextWindow: number;
+}
+
 export interface SessionModelInfo {
   /** Provider the model belongs to: model ids are provider-scoped. */
   provider: string;
