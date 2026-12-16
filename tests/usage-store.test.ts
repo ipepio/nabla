@@ -98,6 +98,28 @@ function resetStore(): void {
   usageStale.value = true;
 }
 
+test("local and provider progress arrive independently and cannot outlive a read", async () => {
+  resetStore();
+  const stub = await import("./support/commands-stub.ts");
+  const pending = deferred<UsageSnapshot>();
+  setUsageSnapshotHandler(() => pending.promise);
+  const read = refreshUsage();
+  const publish = stub.usageProgress!;
+  const quota = { providerId: "p", status: "ok", windows: [] };
+  publish({ kind: "quota", data: quota });
+  publish({ kind: "local", data: SNAP_A });
+  assert.equal(usageSnapshot.value?.totalTodayTokens, 100);
+  assert.equal(usageSnapshot.value?.quotas[0]?.providerId, "p");
+  assert.equal(usageLoading.value, true);
+  publish({ kind: "quota", data: { ...quota, providerId: "other" } });
+  assert.equal(usageSnapshot.value?.quotas.length, 2);
+  invalidateUsageSnapshot();
+  publish({ kind: "local", data: SNAP_B });
+  pending.resolve(SNAP_A);
+  await read;
+  assert.equal(usageSnapshot.value, null);
+});
+
 test("a successful refresh stores the shared snapshot and marks it fresh", async () => {
   resetStore();
   setUsageSnapshot(SNAP_A);

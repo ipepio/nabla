@@ -32,3 +32,11 @@ The main chat reads 96 normalized messages from the end of the indexed JSONL in 
 and an anchor; appending does not move earlier boundaries. Only preview matching uses the
 larger 400-message tail. Full text-only previews defer even that read until the first request
 for older history. Verified non-overlapping pages preserve repeated messages and live IDs.
+
+## Usage
+
+A process-local cache holds numeric samples by file identity, not transcript text. Validate the
+old EOF anchor, reparse a partial last line after growth, and rebuild after replacement, shrink
+or same-size edits. Recompute rolling totals even without appends. A request-scoped Tauri
+channel streams the local snapshot and individual quotas; the final response determines tab
+order and membership. Account changes invalidate partial and final results alike.

@@ -1,7 +1,7 @@
 // Typed wrappers around the Tauri commands (spec S4).
 // Vue never talks to pi directly: every read and write goes through Rust.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   open as openDialog,
@@ -77,6 +77,7 @@ import type {
   UpdateInfo,
   UpdateInstallResult,
   UpdateProgressEvent,
+  UsageProgress,
   UsageSnapshot,
   WorkspaceInfo,
 } from "./types";
@@ -763,8 +764,10 @@ export function acpStartLogin(
   });
 }
 
-export function getUsageSnapshot(): Promise<UsageSnapshot> {
-  return invoke<UsageSnapshot>("get_usage_snapshot");
+export function getUsageSnapshot(onProgress?: (update: UsageProgress) => void): Promise<UsageSnapshot> {
+  const progress = new Channel<UsageProgress>();
+  if (onProgress) progress.onmessage = onProgress;
+  return invoke<UsageSnapshot>("get_usage_snapshot", { progress });
 }
 
 export function listProviderUsageConfigs(): Promise<ProviderUsageConfigSummary[]> {

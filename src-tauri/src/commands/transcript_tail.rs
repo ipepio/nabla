@@ -29,7 +29,7 @@ pub struct TranscriptDelta {
     limit: usize,
 }
 
-pub(super) fn identity(meta: &Metadata, session_id: i64) -> String {
+pub(crate) fn identity(meta: &Metadata, session_id: i64) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -43,7 +43,7 @@ pub(super) fn identity(meta: &Metadata, session_id: i64) -> String {
 
 // A truncate followed by rapid regrowth can look like an append. Check a small
 // window at the old EOF before trusting the cursor. No file bytes travel in it.
-pub(super) fn anchor(file: &mut File, end: u64) -> io::Result<String> {
+pub(crate) fn anchor(file: &mut File, end: u64) -> io::Result<String> {
     let mut bytes = [0; 128];
     let n = end.min(bytes.len() as u64);
     file.seek(SeekFrom::Start(end - n))?;

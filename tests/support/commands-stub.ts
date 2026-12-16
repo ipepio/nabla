@@ -276,7 +276,9 @@ export function resetUsageSnapshotCalls(): void {
   usageSnapshotCalls = 0;
 }
 
-export async function getUsageSnapshot(): Promise<unknown> {
+export let usageProgress: ((update: unknown) => void) | undefined;
+export async function getUsageSnapshot(onProgress?: (update: unknown) => void): Promise<unknown> {
+  usageProgress = onProgress;
   usageSnapshotCalls += 1;
   if (usageSnapshotHandler !== null) return usageSnapshotHandler();
   if (usageSnapshotError !== null) throw new Error(usageSnapshotError);

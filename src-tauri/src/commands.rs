@@ -3763,7 +3763,7 @@ pub async fn session_transcript(
 
 pub(crate) mod context;
 pub(crate) mod history;
-mod transcript_tail;
+pub(crate) mod transcript_tail;
 pub use transcript_tail::{TranscriptCursor, TranscriptDelta};
 
 /// Follow only an indexed child's own file. The cursor is a position hint, never
@@ -4484,13 +4484,15 @@ pub fn acp_start_login(
 #[tauri::command]
 pub async fn get_usage_snapshot(
     state: State<'_, AppState>,
+    progress: tauri::ipc::Channel<crate::usage::UsageProgress>,
 ) -> Result<crate::usage::UsageSnapshot, String> {
-    Ok(crate::usage::collect_usage_snapshot(
+    crate::usage::collect_usage_snapshot(
         &state.data_dir,
         &state.pi_agent_dir,
         &state.home_dir,
+        Some(progress),
     )
-    .await)
+    .await
 }
 
 #[tauri::command]

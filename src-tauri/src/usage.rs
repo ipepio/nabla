@@ -14,7 +14,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader};
+mod cache;
+mod progress;
+pub use progress::{Progress, UsageProgress};
+use progress::report;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1574,100 +1577,35 @@ pub fn aggregate_local_usage(dirs: &[PathBuf], now: u64) -> Vec<LocalUsageRow> {
 
     let mut by_key: HashMap<(String, String), LocalUsageRow> = HashMap::new();
 
-    for path in files {
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        let file_mtime = fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(now);
-        if file_mtime < cutoff_month {
-            continue;
+    cache::visit(files, cutoff_month, |s, ts| {
+        if ts < cutoff_month {
+            return;
         }
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || !trimmed.contains("\"usage\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let msg = if val.get("type").and_then(Value::as_str) == Some("message") {
-                match val.get("message") {
-                    Some(m) => m,
-                    None => continue,
-                }
-            } else {
-                &val
-            };
-            if msg.get("role").and_then(Value::as_str) != Some("assistant") {
-                continue;
-            }
-            let Some(usage) = msg.get("usage").and_then(Value::as_object) else {
-                continue;
-            };
-            let tokens = usage
-                .get("totalTokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| {
-                    usage.get("input").and_then(Value::as_u64).unwrap_or(0)
-                        + usage.get("output").and_then(Value::as_u64).unwrap_or(0)
-                        + usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
-                        + usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0)
-                });
-            let cost = usage
-                .get("cost")
-                .and_then(|c| c.get("total"))
-                .and_then(Value::as_f64)
-                .filter(|c| c.is_finite() && *c >= 0.0)
-                .unwrap_or(0.0);
-            if tokens == 0 && cost == 0.0 {
-                continue;
-            }
-            let ts = entry_epoch_secs(&val, msg).unwrap_or(file_mtime);
-            if ts < cutoff_month {
-                continue;
-            }
-            let provider = msg
-                .get("provider")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let model = msg
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-
-            let row = by_key
-                .entry((provider.clone(), model.clone()))
-                .or_insert_with(|| LocalUsageRow {
-                    provider,
-                    model,
-                    today_tokens: 0,
-                    week_tokens: 0,
-                    month_tokens: 0,
-                    today_cost: 0.0,
-                    week_cost: 0.0,
-                    month_cost: 0.0,
-                    turns: 0,
-                });
-            row.turns += 1;
-            row.month_tokens += tokens;
-            row.month_cost += cost;
-            if ts >= cutoff_week {
-                row.week_tokens += tokens;
-                row.week_cost += cost;
-            }
-            if ts >= cutoff_day {
-                row.today_tokens += tokens;
-                row.today_cost += cost;
-            }
+        let row = by_key
+            .entry((s.provider.clone(), s.model.clone()))
+            .or_insert_with(|| LocalUsageRow {
+                provider: s.provider.clone(),
+                model: s.model.clone(),
+                today_tokens: 0,
+                week_tokens: 0,
+                month_tokens: 0,
+                today_cost: 0.0,
+                week_cost: 0.0,
+                month_cost: 0.0,
+                turns: 0,
+            });
+        row.turns += 1;
+        row.month_tokens = row.month_tokens.saturating_add(s.tokens);
+        row.month_cost += s.cost;
+        if ts >= cutoff_week {
+            row.week_tokens = row.week_tokens.saturating_add(s.tokens);
+            row.week_cost += s.cost;
         }
-    }
+        if ts >= cutoff_day {
+            row.today_tokens = row.today_tokens.saturating_add(s.tokens);
+            row.today_cost += s.cost;
+        }
+    });
 
     let mut rows: Vec<LocalUsageRow> = by_key.into_values().collect();
     rows.sort_by(|a, b| {
@@ -1683,51 +1621,26 @@ pub async fn collect_usage_snapshot(
     data_dir: &Path,
     pi_agent_dir: &Path,
     home_dir: &Path,
-) -> UsageSnapshot {
-    let now = now_secs();
-    let local_dirs = vec![data_dir.join("sessions"), pi_agent_dir.join("sessions")];
-    let local = aggregate_local_usage(&local_dirs, now);
-    let total_today_tokens: u64 = local.iter().map(|r| r.today_tokens).sum();
-    let total_week_tokens: u64 = local.iter().map(|r| r.week_tokens).sum();
-    let total_today_cost: f64 = local.iter().map(|r| r.today_cost).sum();
-    let total_week_cost: f64 = local.iter().map(|r| r.week_cost).sum();
-
-    let mut quotas = Vec::new();
-    let custom_configs: Vec<ProviderUsageConfig> = load_configs_map(data_dir)
-        .into_values()
-        .filter(|c| c.enabled)
-        .collect();
-
-    if let Ok(client) = reqwest::Client::builder().timeout(QUOTA_TIMEOUT).build() {
-        let (claude, openai, agy) = tokio::join!(
-            fetch_claude_quota(&client, pi_agent_dir, home_dir),
-            fetch_openai_quota(&client, pi_agent_dir, home_dir),
-            fetch_antigravity_quota(home_dir),
-        );
-        if let Some(q) = openai {
-            quotas.push(q);
-        }
-        if let Some(q) = claude {
-            quotas.push(q);
-        }
-        if let Some(q) = agy {
-            quotas.push(q);
-        }
-
-        for cfg in &custom_configs {
-            quotas.push(fetch_custom_provider_quota(&client, pi_agent_dir, cfg).await);
-        }
-    }
-
-    UsageSnapshot {
-        quotas,
-        local,
-        total_today_tokens,
-        total_week_tokens,
-        total_today_cost,
-        total_week_cost,
-        fetched_at: now,
-    }
+    progress: Progress,
+) -> Result<UsageSnapshot, String> {
+    let local_dirs = [data_dir.join("sessions"), pi_agent_dir.join("sessions")];
+    let local = progress::local(local_dirs, now_secs(), Vec::new(), &progress);
+    let builtin = async {
+        let client = reqwest::Client::builder().timeout(QUOTA_TIMEOUT).build().ok()?;
+        Some(tokio::join!(
+            report(&progress, fetch_openai_quota(&client, pi_agent_dir, home_dir)),
+            report(&progress, fetch_claude_quota(&client, pi_agent_dir, home_dir)),
+            report(&progress, fetch_antigravity_quota(home_dir)),
+        ))
+    };
+    let (local, builtin, custom) = tokio::join!(
+        local, builtin, progress::custom(data_dir, pi_agent_dir, &progress),
+    );
+    let (openai, claude, agy) = builtin.unwrap_or_default();
+    let mut snapshot = local?;
+    snapshot.quotas.extend([openai, claude, agy].into_iter().flatten());
+    snapshot.quotas.extend(custom);
+    Ok(snapshot)
 }
 
 #[cfg(test)]

@@ -1271,6 +1271,10 @@ export interface LocalUsageRow {
   turns: number;
 }
 
+export type UsageProgress =
+  | { kind: "local"; data: UsageSnapshot }
+  | { kind: "quota"; data: ProviderQuotaSnapshot };
+
 export interface UsageSnapshot {
   quotas: ProviderQuotaSnapshot[];
   local: LocalUsageRow[];
