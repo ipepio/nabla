@@ -193,6 +193,14 @@ export function clearAttachments(key: string | null): void {
   pendingIntents.delete(key);
 }
 
+/** Everything one submission took out of the composer, for failure recovery. */
+export interface RestorableAttachments {
+  images: readonly ComposerImage[];
+  pdfs: readonly ComposerPdf[];
+  files: readonly ComposerFile[];
+  intents: readonly ComposerToolIntent[];
+}
+
 /**
  * Carries a draft's attachments and requests to another key.
  *
@@ -216,6 +224,34 @@ function moveMap<T>(map: Map<string, T[]>, from: string, to: string): void {
   map.delete(from);
   if (map.has(to)) return;
   map.set(to, list);
+}
+
+/** Whether a draft has no pending attachments or tool requests. */
+export function attachmentsEmpty(key: string | null): boolean {
+  return (
+    attachmentsFor(key).length === 0 &&
+    pdfsFor(key).length === 0 &&
+    filesFor(key).length === 0 &&
+    intentsFor(key).length === 0
+  );
+}
+
+/**
+ * Restores a failed submission's attachments and tool requests into an empty
+ * draft as one unit. Never merges into a newer draft: a non-empty target is
+ * rejected so an unrelated prompt cannot inherit them.
+ */
+export function restoreAttachments(
+  key: string | null,
+  saved: RestorableAttachments,
+): boolean {
+  if (key === null || !attachmentsEmpty(key)) return false;
+  clearAttachments(key);
+  if (saved.images.length > 0) pending.set(key, [...saved.images]);
+  if (saved.pdfs.length > 0) pendingPdfs.set(key, [...saved.pdfs]);
+  if (saved.files.length > 0) pendingFiles.set(key, [...saved.files]);
+  if (saved.intents.length > 0) pendingIntents.set(key, [...saved.intents]);
+  return true;
 }
 
 /** What one draft's images become on the wire. */

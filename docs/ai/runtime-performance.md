@@ -8,6 +8,45 @@ Until Pi can report stats (including ACP), the header marks its visible-text est
 The header warns at 75%. The opt-in `preventiveCompaction` setting asks Pi for a summary at
 85% of the current window before a core prompt, never a slash command. This can spend tokens.
 Cancellation or refusal leaves the prompt unsent; without stats Pi retains its own policy.
+The optional `compactionModel` (`provider/model`) reaches Pi through
+`<data_dir>/compaction.json`. The loaded `nabla-compaction` extension intercepts
+`session_before_compact`, calls Pi's own `compact()` with that model and no extra reasoning,
+and returns to Pi's default session model when it is unavailable or fails. It applies to the
+next compaction in open sessions; ACP sessions manage their own context.
+
+### Context safeguards
+
+The host projects three independent Chat switches to the same snapshot. All default to **off**.
+The child must have loaded the updated extensions at spawn. Changes apply at subsequent hook
+boundaries. There is no global reasoning downgrade, hard context cap or automatic model switch.
+
+- `compactSummaries` passes a soft 12,000-character consolidation target (4,000 for split-turn
+  prefixes) through Pi's custom focus, alongside any user focus. It does not truncate previous
+  checkpoints, enforce a hard output ceiling or change the native cut. The session-model path
+  keeps the selected effort; only an explicit alternate model uses `off`. Virtual or unavailable
+  models, insufficient estimated alternate capacity or errors fall back to Pi. Cancellation does not.
+- `deduplicateReads` affects only projected, successful, single-text `read` replies of at least
+  8,192 UTF-16 units. Protect the current and two preceding user turns and the latest 12 tool
+  results. Keep at least 1,024 units at each end. Replace at most one repeated passage per old
+  read, pointing to its exact position inside a **protected, intact copy in the same request**.
+  Partial overlaps require the same file path and a 4,096-unit verbatim match. No filesystem
+  reread or active-session lookup is required for recovery. No unique text, errors, images,
+  assistant messages or stored JSONL are shortened. Distinct results may produce no savings.
+- `recallWorkspaceMemory` permits sending at most two short notes to the selected provider in
+  a request-only reference block before the matching prompt. No automatic extraction or saving.
+  Choose a workspace in Settings → Memory, add the `recall` tag, and use a durable kind other
+  than `note`. Only the newest 48 in that exact `workspace:<path>` scope are considered. Require
+  two matching terms, age ≤90 days, ≤480 characters including title and basic sensitive-data
+  filtering. Never store secrets: filtering is not a guarantee. Global notes are not injected.
+  Rust publishes the selected hints, not the query, under `<data_dir>/recall` for the duration
+  of core prompt preflight (0600 on Unix). The lease is removed on return/error and stale files
+  are cleaned at boot. Pi validates session, cwd and freshness, clears in-memory hints on end
+  and never elevates notes to system instructions. This is not an access boundary for MCP tools.
+
+The routing prompt prefers direct, targeted work and independent parallel tasks over blocking
+handoffs for routine lookups. Keep high-risk review and explicit delegation. These are instructions,
+not execution quotas. Compare matched workloads using the [offline baseline](context-baseline.md)
+and check recall, correctness and rework before enabling any opt-in more broadly.
 
 ## Event bridge
 
@@ -15,6 +54,17 @@ Cancellation or refusal leaves the prompt unsent; without stats Pi retains its o
 keyed by session and content block. It flushes synchronously before every boundary. The Pi and
 ACP supervisors still receive raw frames. Only IPC omits repeated terminal bodies: `turn_end`
 keeps usage, stop/error and tool IDs; `agent_end` is a boundary with an empty messages array.
+
+A reserved `setStatus` key (`nabla.compaction`) carries only a bounded phase, reason, model,
+fallback flag, elapsed hook time and summary length. The codec rejects unknown fields. The UI
+keeps the latest status in the owning session only, separate from queue/turn lifecycle events.
+Failures and fallback stay visible even without response metrics. Successful details use the
+existing response metrics switch. Pi calls both explicit and host-requested compaction `manual`;
+this is shown as requested, not proof of a human click. Timing excludes pre-hook preparation.
+No external telemetry or checkpoint content enters this channel.
+
+The transcript keeps assistant text outside tool disclosures, including intermediate updates.
+Only consecutive internal steps between updates are folded; failure badges stay on each header.
 
 ## Idle core sessions
 

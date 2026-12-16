@@ -33,6 +33,28 @@ function wait(ms = 10): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+test("switching before debounce keeps each draft, including a blank one, under its own key", async () => {
+  const data = installStorage();
+  const key = ref("a");
+  data.set("b", "B");
+  const scope = effectScope();
+  const draft = scope.run(() => usePromptDraft(() => key.value))!;
+  draft.text.value = "A";
+  key.value = "b";
+  await nextTick();
+  assert.equal(draft.text.value, "B");
+  assert.equal(data.get("a"), "A");
+  key.value = "c";
+  await nextTick();
+  assert.equal(draft.text.value, "");
+  draft.clear();
+  assert.equal(data.get("b"), "B");
+  key.value = "a";
+  await nextTick();
+  assert.equal(draft.text.value, "A");
+  scope.stop();
+});
+
 test("forget clears sent draft keys without touching the visible draft", async () => {
   const data = installStorage();
   const sentKey = draftKeyFor("a", 1);

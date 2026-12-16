@@ -1,12 +1,6 @@
 <script setup lang="ts">
-// One human turn's work, folded into a single row (S1 of
-// `chat-turn-groups.md`: "debería de estar todo junto y desplegarse. y que fuera
-// un desplegable por turno").
-//
-// The row is the disclosure, not a second way to render anything: opening it
-// reveals what the turn passed through — each step's reasoning block, its text
-// and its tool chips — through the default slot. One turn, one box, however many
-// steps pi took.
+// One uninterrupted stretch of internal work. Human-facing messages are
+// siblings of the disclosure, never part of its slot.
 //
 // The row is never silent about failures: the per-name breakdown disappears
 // behind the disclosure, but the failure count stays on the collapsed line in
