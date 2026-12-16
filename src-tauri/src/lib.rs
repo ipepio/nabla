@@ -26,6 +26,8 @@ mod providers;
 mod rpc;
 mod settings;
 mod shell;
+#[cfg(desktop)]
+mod single_instance;
 mod skills;
 mod store;
 mod suggest_next_prompt;
@@ -56,7 +58,7 @@ pub use mcp_server::run_stdio_bridge as run_mcp_stdio_bridge;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         // Native folder picker for the workspace add flow (S9).
         .plugin(tauri_plugin_dialog::init())
@@ -541,26 +543,39 @@ pub fn run() {
             commands::install_update
         ])
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            // Every child webview is closed when the app exits, so nothing of
-            // the embedded browser outlives the window that hosts it. This is
-            // the `close_all` of the registry: a `Drop` cannot do it, because a
-            // dropping registry has no app handle to close a webview with.
-            if matches!(event, tauri::RunEvent::Exit) {
-                let state = app.state::<AppState>();
-                // S4 of `webview-control.md` (T3): the registration names this
-                // run's ephemeral port, so it is taken out as the process that
-                // owns that port goes away. One short `pi mcp remove`, run here
-                // synchronously because a thread would not outlive the exit; a
-                // failure leaves an entry that can never connect again, which is
-                // the only trace it leaves.
-                let _ = commands::unregister_mcp_server(&state);
-                state.runtime.stop_all();
-                state.acp.stop_all();
-                state.shells.close_all();
-                state.cli.stop_all();
-                state.embeds.close_all(app);
-            }
-        });
+        .expect("error while building tauri application");
+
+    // Tauri creates configured windows and runs setup on Ready, not build.
+    // A second launch must return before either setup or its MCP teardown.
+    #[cfg(desktop)]
+    let mut instance = match single_instance::Instance::acquire(
+        &app.path().app_data_dir().expect("cannot resolve the Nabla profile"),
+    ) {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("cannot secure exclusive access to the Nabla profile: {error}");
+            return;
+        }
+    };
+
+    app.run(move |app, event| {
+        #[cfg(desktop)]
+        instance.on_event(app, &event);
+        // Every child webview is closed when the app exits, so nothing of
+        // the embedded browser outlives the window that hosts it. This is
+        // the `close_all` of the registry: a `Drop` cannot do it, because a
+        // dropping registry has no app handle to close a webview with.
+        if matches!(event, tauri::RunEvent::Exit) {
+            let state = app.state::<AppState>();
+            // Keep exclusive ownership until this run's MCP registration and
+            // supervised children are gone, even during a simultaneous restart.
+            let _ = commands::unregister_mcp_server(&state);
+            state.runtime.stop_all();
+            state.acp.stop_all();
+            state.shells.close_all();
+            state.cli.stop_all();
+            state.embeds.close_all(app);
+        }
+    });
 }
