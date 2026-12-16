@@ -391,6 +391,7 @@ pub fn run() {
             commands::save_session_preview,
             commands::load_session_preview,
             commands::live_session_ids,
+            commands::hibernate_session,
             commands::send_prompt,
             // S1 of `composer-image-input.md`: the composer reads a picked or
             // dropped image through Rust (sniffed format, bounded size).

@@ -1183,6 +1183,10 @@ export function saveSessionPreview(
  * without claiming anything it cannot verify. An empty list means nothing is
  * running (S2: startup spawns nothing).
  */
+export function hibernateSession(sessionId: number): Promise<boolean> {
+  return invoke("hibernate_session", { sessionId });
+}
+
 export function liveSessionIds(): Promise<string[]> {
   return invoke<string[]>("live_session_ids");
 }

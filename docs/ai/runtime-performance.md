@@ -15,3 +15,12 @@ Cancellation or refusal leaves the prompt unsent; without stats Pi retains its o
 keyed by session and content block. It flushes synchronously before every boundary. The Pi and
 ACP supervisors still receive raw frames. Only IPC omits repeated terminal bodies: `turn_end`
 keeps usage, stop/error and tool IDs; `agent_end` is a boundary with an empty messages array.
+
+## Idle core sessions
+
+The existing visible sidebar tick keeps three hot sessions and may retire one older Pi child
+per tick after 15 minutes idle. Selection, work, compaction, questions, queued prompts and
+known active children renew the lease. Rust also requires a positive idle `get_state`, no RPCs
+in flight and the same process and activity revision. Missing information vetoes retirement.
+The buffer and JSONL survive; selection and sending join a pending retirement before reopening.
+ACP sessions stay alive because provider-side state may not be resumable.

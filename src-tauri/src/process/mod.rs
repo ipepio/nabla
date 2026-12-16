@@ -28,7 +28,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -550,9 +550,25 @@ impl PendingSpawn {
     }
 }
 
-/// A process status that still counts as one live child for duplicate checks
-/// and `live_ids`. `Running` is a live session just as much as `Ready` and
-/// `Spawning`.
+/// The lifecycle status does not distinguish an idle child from a running turn.
+fn idle_state(state: &Value) -> bool {
+    state["isStreaming"] == false && state["isCompacting"] == false
+        && state["pendingMessageCount"].as_u64() == Some(0)
+        && state["isRetrying"] != true
+}
+
+#[test]
+fn hibernation_requires_positive_idle_evidence() {
+    let idle = serde_json::json!({"isStreaming":false,"isCompacting":false,"pendingMessageCount":0});
+    assert!(idle_state(&idle));
+    assert!(!idle_state(&Value::Null));
+    for key in ["isStreaming", "isCompacting", "isRetrying", "pendingMessageCount"] {
+        let mut active = idle.clone();
+        active[key] = if key == "pendingMessageCount" { Value::from(1) } else { Value::Bool(true) };
+        assert!(!idle_state(&active));
+    }
+}
+
 fn is_live_status(status: RuntimeStatus) -> bool {
     matches!(
         status,
@@ -1013,6 +1029,7 @@ impl ProcessManager {
         match outcome {
             StartupOutcome::Ready => {
                 let session = Arc::new(SessionProcess {
+                    activity: AtomicU64::new(0),
                     pid,
                     stdin: stdin_tx,
                     codec: Mutex::new(FrameCodec::new()),
@@ -1177,11 +1194,14 @@ impl ProcessManager {
                 _ => return Err(ProcessError::NotRunning(key.to_string())),
             }
         };
+        if command != "get_state" && command != "get_session_stats" {
+            session.activity.fetch_add(1, Ordering::SeqCst);
+        }
         let encoded = lock(&session.codec).encode_request(command, fields);
         let (waiter, response) = mpsc::sync_channel::<RpcResponse>(1);
         lock(&session.pending).insert(encoded.id.clone(), waiter);
         // Reading occupancy must not make an idle session look busy.
-        if command != "get_session_stats" {
+        if !matches!(command, "get_session_stats" | "get_state") {
             set_status(&self.sink, key, &session.status, RuntimeStatus::Running, None);
         }
         if let Err(err) = session.stdin.send(StdinMsg::Line(encoded.line)) {
@@ -1232,6 +1252,34 @@ impl ProcessManager {
             .map_err(|err| ProcessError::Transport(err.to_string()))
     }
 
+    /// Unlike an explicit stop this cannot cancel a spawn or interrupt work.
+    /// A concurrent command holds an Arc during its send and advances activity
+    /// even if it completes while the idle probe is still on the wire.
+    pub fn hibernate_idle(&self, key: &str) -> bool {
+        let session = {
+            let sessions = lock(&self.sessions);
+            let Some(RegistryEntry::Live(session)) = sessions.get(key) else { return false };
+            if !lock(&session.pending).is_empty() { return false; }
+            session.clone()
+        };
+        let revision = session.activity.load(Ordering::SeqCst);
+        let Ok(reply) = self.send(key, "get_state", Map::new()) else { return false };
+        if !reply.success || !reply.data.as_ref().is_some_and(idle_state) { return false; }
+        {
+            let mut sessions = lock(&self.sessions);
+            let Some(RegistryEntry::Live(current)) = sessions.get(key) else { return false };
+            if !Arc::ptr_eq(current, &session) || Arc::strong_count(current) != 2
+                || session.activity.load(Ordering::SeqCst) != revision
+                || !lock(&session.pending).is_empty() || is_terminal_status(*lock(&session.status))
+            {
+                return false;
+            }
+            sessions.remove(key);
+        }
+        self.close_live(key, &session);
+        true
+    }
+
     /// Stops the session's child: stdin EOF, then signal the whole process tree
     /// after the grace periods. Idempotent, like `stopAndWait` for a dead child.
     pub fn stop_and_wait(&self, key: &str) -> Result<(), ProcessError> {
@@ -1268,6 +1316,11 @@ impl ProcessManager {
             }
             Target::Live(session) => session,
         };
+        self.close_live(key, &session);
+        Ok(())
+    }
+
+    fn close_live(&self, key: &str, session: &SessionProcess) {
         // Set before closing stdin: the exit watcher reads it to tell a deliberate
         // stop (Stopped) from an unexpected exit (Crashed).
         session.stopping.store(true, Ordering::SeqCst);
@@ -1285,7 +1338,6 @@ impl ProcessManager {
                 None,
             );
         }
-        Ok(())
     }
 
     /// S2 of `turn-continuity.md`: stops the current turn through pi's own
@@ -1451,6 +1503,7 @@ impl Drop for ProcessManager {
 
 /// One managed child process and the channels into its threads.
 struct SessionProcess {
+    activity: AtomicU64,
     pid: u32,
     stdin: mpsc::Sender<StdinMsg>,
     codec: Mutex<FrameCodec>,
@@ -3156,6 +3209,29 @@ printf 'exited\n' >> '@MARKER@'
                 "4242".to_string()
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_vetoes_streaming_then_releases_only_the_idle_child() {
+        let scratch = Scratch::new("hibernate");
+        let script = write_script(&scratch, "idle.sh", &scratch.path("tries"), &scratch.path("done"), r#"#!/bin/sh
+printf '%s\n' '{"type":"response","id":"__startup_probe__","success":true}'
+active=true
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([0-9]*\)".*/\1/p')
+  [ -n "$id" ] || continue
+  printf '{"type":"response","id":"%s","success":true,"data":{"isStreaming":%s,"isCompacting":false,"pendingMessageCount":0}}\n' "$id" "$active"
+  active=false
+done
+"#);
+        let manager = ProcessManager::with_timeouts(Arc::new(|_, _| {}), test_timeouts());
+        let model = SessionModel { provider: TEST_PROVIDER, model: TEST_MODEL, thinking: None };
+        let report = manager.spawn("1", script.to_str().unwrap(), &scratch.path("one.jsonl"), model, &scratch.dir).unwrap();
+        assert_eq!(report.status, RuntimeStatus::Ready);
+        assert!(!manager.hibernate_idle("1"));
+        assert!(manager.hibernate_idle("1"));
+        assert!(manager.live_ids().is_empty());
     }
 
     #[cfg(unix)]

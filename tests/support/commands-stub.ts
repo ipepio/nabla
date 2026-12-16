@@ -149,6 +149,8 @@ export function resetSubagentCalls(): void {
   subagentSingleCalls = 0;
 }
 
+export async function hibernateSession() { return false; }
+
 export async function liveSessionIds(): Promise<string[]> {
   return [...nextLiveIds];
 }

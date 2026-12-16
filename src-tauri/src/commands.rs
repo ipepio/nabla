@@ -4361,6 +4361,17 @@ pub fn load_session_preview(
     load_session_preview_for(&state.store, session_id)
 }
 
+/// Best effort and core-only. ACP adapters may keep non-restorable state.
+#[tauri::command]
+pub async fn hibernate_session(state: State<'_, AppState>, session_id: i64) -> Result<bool, String> {
+    let runtime = state.runtime.clone();
+    let row = session_row_by_id(&state.store, &session_id.to_string())?;
+    if row.parent_session_id.is_some() { return Ok(false); }
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.hibernate_idle(&session_id.to_string())
+    }).await.map_err(display_err)
+}
+
 /// S5: ids with a live pi process, read from the runtime registry only. The
 /// list paints per-session state; it never opens anything (S2).
 ///

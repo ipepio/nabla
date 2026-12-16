@@ -19,6 +19,7 @@ import {
   commandErrorMessage,
   debugLog,
   liveSessionIds,
+  hibernateSession,
   loadSessionPreview,
   openSession,
   saveSessionPreview,
@@ -47,6 +48,7 @@ import {
   mergeToolName,
 } from "./tool-details";
 import { indexedTool } from "./tool-index";
+import { IdleSessions } from "./session-idle";
 import {
   forgetSavedPreview,
   savePreviewOnce,
@@ -431,6 +433,29 @@ export const activeSessionId = computed<string | null>(
  */
 export const liveIds = ref<string[]>([]);
 
+const idle = new IdleSessions();
+const sleeping = new Map<string, Promise<void>>();
+
+// One candidate per existing sidebar tick. The active conversation is protected
+// even if no prompt has ever been typed. A return during retirement joins it.
+export async function hibernateIdleSession(hasActiveChildren: (id: string) => boolean): Promise<void> {
+  if (sleeping.size) return;
+  const id = idle.candidate(liveIds.value, (key) => {
+    const buffer = sessions.get(key);
+    return !buffer || key === activeSessionId.value || buffer.busy ||
+      ("compacting" in buffer && buffer.compacting === true) || buffer.queue.length > 0 ||
+      buffer.questions.length > 0 || buffer.status === "spawning" || draining.has(key) ||
+      awaitingRunStart.has(key) || transcriptLoading.has(key) || hasActiveChildren(key);
+  });
+  if (!id) return;
+  idle.touch(id);
+  const job = hibernateSession(Number(id)).then((closed) => {
+    if (closed) liveIds.value = liveIds.value.filter((key) => key !== id);
+  }).catch(() => { /* An uncertain session stays warm. */ }).finally(() => sleeping.delete(id));
+  sleeping.set(id, job);
+  await job;
+}
+
 /**
  * Ids whose agent is currently doing work. Derived from the buffers, so the
  * drawer shows a spinner on the row that is actually producing output.
@@ -471,8 +496,12 @@ const compactInactiveImages = createImageCompactor(
   },
 );
 
-watch(activeSessionId, (_, previous) => {
-  if (previous !== null) compactInactiveImages(previous);
+watch(activeSessionId, (current, previous) => {
+  if (current !== null) idle.touch(current);
+  if (previous !== null) {
+    idle.touch(previous);
+    compactInactiveImages(previous);
+  }
 });
 
 /**
@@ -2153,6 +2182,8 @@ export async function selectSession(session: SessionSummary): Promise<void> {
   // it in parallel and let the runtime's status arrive through agent-events and
   // the snapshot we replace here once it resolves.
   const open = (async () => {
+    const retirement = sleeping.get(sessionId);
+    if (retirement) await retirement;
     const live = await refreshLiveSessions();
     if (live.includes(sessionId)) return;
     // A session this app has only just created is still booting: its spawn is
@@ -2324,6 +2355,9 @@ export async function sendUserTurn(
   // transcript; a re-opened child answers `spawning`, and the prompt waits in
   // the queue until it reports live — the same drain that carries a prompt
   // typed while a session spawns. Stop is a pause, not a dead end.
+  idle.touch(sessionId);
+  const retirement = sleeping.get(sessionId);
+  if (retirement) await retirement;
   if (!liveIds.value.includes(sessionId)) {
     const revision = statusRevisionOf(sessionId);
     const opened = await openSession(sessionId);
