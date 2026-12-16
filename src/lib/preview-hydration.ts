@@ -47,19 +47,8 @@ export function hydratePreviewWithTranscript(
   preview: readonly PreviewMessage[],
   history: readonly TranscriptMessage[],
 ): HydratedPreviewMessage[] | null {
-  if (preview.length === 0) return [];
-  const matches = new Array<number>(preview.length).fill(-1);
-  let cursor = history.length - 1;
-  for (let index = preview.length - 1; index >= 0; index -= 1) {
-    const wanted = preview[index]!;
-    while (cursor >= 0 && !sameTurn(wanted, history[cursor]!)) {
-      cursor -= 1;
-    }
-    if (cursor < 0) return null;
-    matches[index] = cursor;
-    cursor -= 1;
-  }
-
+  const matches = previewIndices(preview, history);
+  if (!matches) return null;
   return preview.map((message, index) => {
     const source = history[matches[index]!]!;
     const hydrated: HydratedPreviewMessage = {
@@ -73,6 +62,22 @@ export function hydratePreviewWithTranscript(
     }
     return hydrated;
   });
+}
+
+/** Also locates the first snapshot turn when loading earlier pages on demand. */
+export function previewIndices(preview: readonly PreviewMessage[], history: readonly TranscriptMessage[]): number[] | null {
+  const matches = new Array<number>(preview.length).fill(-1);
+  let cursor = history.length - 1;
+  for (let index = preview.length - 1; index >= 0; index -= 1) {
+    const wanted = preview[index]!;
+    while (cursor >= 0 && !sameTurn(wanted, history[cursor]!)) {
+      cursor -= 1;
+    }
+    if (cursor < 0) return null;
+    matches[index] = cursor;
+    cursor -= 1;
+  }
+  return matches;
 }
 
 function sameTurn(preview: PreviewMessage, history: TranscriptMessage): boolean {

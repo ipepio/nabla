@@ -164,6 +164,38 @@ test("a drained queued prompt is visible before the bridge answers and survives 
   assert.equal(calls[0]?.text, "second");
 });
 
+test("compaction is session-local and its end is not a turn boundary during prompt preflight", async () => {
+  const id = "912";
+  stub.setLiveSessionIds([id, "913"]);
+  stub.resetSentPrompts();
+  stub.setSendPromptHandler(async () => {});
+  await selectSession(summary(912, 21));
+  await sendUserTurn(id, 21, "first");
+  const buffer = sessionBuffer(id);
+  const phase = (kind: string) => stub.emitAgentEvent(id, { type: "other", kind });
+  phase("compaction_start");
+  assert.equal(buffer?.compacting, true);
+  const status = { phase: "complete", reason: "threshold", model: "p/m", fallback: true, durationMs: 200, chars: 100 };
+  stub.emitAgentEvent(id, { type: "compaction_status", status });
+  assert.deepEqual(buffer?.compactionStatus, status);
+  await selectSession(summary(913, 22));
+  assert.equal(sessionBuffer("913")?.compactionStatus, undefined);
+  assert.equal(sessionBuffer("913")?.compacting, false);
+  enqueuePrompt(id, "next", 21);
+  phase("compaction_end");
+  assert.equal(buffer?.compacting, false);
+  assert.equal(buffer?.busy, true);
+  assert.equal(queuedCount(id), 1);
+  stub.emitAgentEvent(id, { type: "agent_start" });
+  stub.emitAgentEvent(id, { type: "agent_end", messages: [] });
+  assert.equal(queuedCount(id), 0);
+  phase("auto_compaction_start");
+  assert.equal(buffer?.compacting, true);
+  stub.emitAgentEvent(id, { type: "process_exit", code: 1 });
+  assert.equal(buffer?.compacting, false);
+  assert.equal(buffer?.busy, false);
+});
+
 test("a legitimate final agent_end is not ignored after a direct send", async () => {
   const id = 903;
   const workspaceId = 12;
@@ -439,6 +471,28 @@ test("a terminal during a pending queue send drains the next prompt after unlock
   assert.equal(queuedCount(String(id)), 0);
 });
 
+test("a replayed queue ID is ignored even on a copy, but equal text with a new ID is valid", async () => {
+  const id = "948";
+  stub.setSessionPreview(null);
+  stub.setSessionTranscript([]);
+  stub.setLiveSessionIds([id]);
+  stub.resetSentPrompts();
+  stub.setSendPromptHandler(async () => {});
+  await selectSession(summary(Number(id), 11));
+  enqueuePrompt(id, "repeat", 11);
+  const buffer = sessionBuffer(id)!;
+  const replay = { ...buffer.queue[0] };
+  enqueuePrompt(id, "repeat", 11);
+  buffer.queue.push(replay);
+  for (let turn = 0; turn < 3; turn++) {
+    stub.emitAgentEvent(id, { type: "agent_start" });
+    stub.emitAgentEvent(id, { type: "agent_end", messages: [] });
+    await flush();
+  }
+  assert.equal(queuedCount(id), 0);
+  assert.deepEqual(stub.sentPrompts().map((entry) => entry.text), ["repeat", "repeat"]);
+});
+
 test("a failed queue send does not recheck the queue", async () => {
   const id = 911;
   const workspaceId = 20;
@@ -483,4 +537,13 @@ test("a failed queue send does not recheck the queue", async () => {
   );
   assert.equal(buffer?.error, "boom");
   assert.equal(buffer?.busy, false);
+
+  // A later boundary may retry the exact same entry, without double echoing it.
+  const retryId = buffer?.queue[0]?.id;
+  stub.setSendPromptHandler(async () => {});
+  stub.emitAgentEvent(String(id), { type: "agent_end", messages: [] });
+  await flush();
+  assert.deepEqual(stub.sentPrompts().map((call) => call.text), ["first", "first"]);
+  assert.equal(buffer?.transcript.filter((row) => row.id === retryId).length, 1);
+  assert.deepEqual(buffer?.queue.map((entry) => entry.text), ["second"]);
 });

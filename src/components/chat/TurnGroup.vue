@@ -1,27 +1,16 @@
 <script setup lang="ts">
-// One human turn, everything pi did for it, inside one frame (S1 of
-// `chat-turn-groups.md`). Top to bottom:
-//
-//   1. the human's bubble (or the settled question card that opened the turn);
-//   2. one disclosure holding the turn's finished steps — each step's reasoning,
-//      its text and its tool chips, in the order they happened — with the step
-//      count and the failure count on the collapsed line (S4);
-//   3. the turn's final answer, visible without opening anything (S2).
-//
-// A turn still running (S3) keeps its finished steps inside that disclosure and
-// renders the step in progress outside it: the reasoning streaming right now,
-// the chips of that step, and the answer as it is written. When the turn ends and
-// the next one starts, everything folds except the answer.
+// One human turn. Progress updates and answers stay visible; consecutive
+// internal steps between them share a disclosure, with failures on its header.
 import { computed } from "vue";
 import { WrenchIcon } from "@lucide/vue";
-import AssistantText from "@/components/chat/AssistantText.vue";
+import { turnSections } from "./turn-sections";
 import MessageBubble from "@/components/chat/MessageBubble.vue";
 import QuestionCard from "@/components/chat/QuestionCard.vue";
 import ReasoningBlock from "@/components/chat/ReasoningBlock.vue";
 import SubagentCard from "@/components/chat/SubagentCard.vue";
 import ToolChips from "@/components/chat/ToolChips.vue";
 import ToolSummary from "@/components/chat/ToolSummary.vue";
-import type { TurnStep } from "@/components/chat/turn-groups";
+import type { TurnStep } from "./turn-groups";
 import type { LiveTail } from "./use-throttled-text";
 import { Button } from "@/components/ui/button";
 import { t } from "@/lib/i18n";
@@ -89,35 +78,12 @@ const props = defineProps<{
 /** S5: the human decided to continue the turn that was cut short. */
 const emit = defineEmits<{ (e: "continue"): void }>();
 
-/** What the collapsed line counts: the step it opens to (S1, S4). */
-const stepsLabel = computed(() =>
-  t("chat.turn.steps", { count: props.steps.length }),
-);
-
-/** The disclosure exists when the turn did any work at all. */
-const hasWork = computed(
-  () => props.steps.length > 0 || props.tools.length > 0,
-);
+const sections = computed(() => turnSections(props.steps, props.answer, props.showReasoning));
 
 /** A step's reasoning, or `null` when it streamed none: also the `v-if` test. */
 function reasoningOf(step: TurnStep): string | null {
   const reasoning = step.message?.reasoning;
   return reasoning === undefined || reasoning === "" ? null : reasoning;
-}
-
-/**
- * The text a step wrote, or `null` when it belongs outside the fold.
- *
- * The turn's answer is rendered below the disclosure (S2), so its own copy inside
- * would be the same paragraph twice. Every other step's words are part of the
- * "how" — they say what pi was doing between two tool calls — so they stay inside,
- * in order, above that step's chips.
- */
-function intermediateTextOf(step: TurnStep): string | null {
-  const message = step.message;
-  if (message === null || message.text === "") return null;
-  if (props.answer !== null && props.answer.id === message.id) return null;
-  return message.text;
 }
 
 /** The live step's reasoning / chips, only while the turn is running. */
@@ -179,30 +145,32 @@ const notice = computed<string | null>(() => {
       :at="at"
     />
 
-    <!-- S1: one disclosure for the turn's work, collapsed by default. S4: the
-         failure count stays on the collapsed line, in the destructive colour. -->
-    <ToolSummary
-      v-if="hasWork"
-      :turn-id="turnId"
-      :label="stepsLabel"
-      :tools="tools"
-      :initial-expanded="initialExpanded === true"
-    >
-      <div class="flex flex-col gap-3">
+    <template v-for="section in sections" :key="section.id">
+      <MessageBubble
+        v-if="section.message"
+        role="assistant"
+        :text="section.message.text"
+        :streaming="false"
+        :metrics="section.message.metrics"
+        :show-metrics="showResponseMetrics === true && section.message.id === answer?.id"
+      />
+      <ToolSummary
+        v-else
+        :turn-id="`${turnId}-${section.id}`"
+        :label="t('chat.turn.steps', { count: section.steps.length })"
+        :tools="section.tools"
+        :initial-expanded="initialExpanded === true"
+      >
         <div
-          v-for="step in steps"
+          v-for="step in section.steps"
           :key="step.id"
-          class="flex flex-col gap-2"
+          class="mb-3 flex flex-col gap-2 last:mb-0"
         >
           <!-- Reasoning first: it is what led to the chips under it. -->
           <ReasoningBlock
             v-if="showReasoning && reasoningOf(step) !== null"
             :message-id="step.id"
             :text="reasoningOf(step) ?? ''"
-          />
-          <AssistantText
-            v-if="intermediateTextOf(step) !== null"
-            :text="intermediateTextOf(step) ?? ''"
           />
           <ToolChips
             v-if="step.tools.length > 0"
@@ -222,8 +190,8 @@ const notice = computed<string | null>(() => {
             <span class="min-w-0 whitespace-pre-wrap">{{ note.text }}</span>
           </div>
         </div>
-      </div>
-    </ToolSummary>
+      </ToolSummary>
+    </template>
 
     <!-- S3: the step running right now stays outside the fold — its reasoning and
          its chips are the informative moment, not folded context. All subagents
@@ -269,14 +237,6 @@ const notice = computed<string | null>(() => {
       role="assistant"
       :text="liveAnswerText"
       :streaming="true"
-    />
-    <MessageBubble
-      v-else-if="answer !== null"
-      role="assistant"
-      :text="answer.text"
-      :streaming="false"
-      :metrics="answer.metrics"
-      :show-metrics="showResponseMetrics === true"
     />
 
     <!-- S3/S4 of `turn-continuity.md`: the turn did not end on its own, so it

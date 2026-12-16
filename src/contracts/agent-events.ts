@@ -60,7 +60,9 @@ export interface AssistantMessageEvent {
  * pi's, not ours, so they are passed through and narrowed at the use site.
  */
 export type AgentEvent =
+  | { type: "compaction_status"; status: CompactionStatus }
   | { type: "agent_start" }
+  /** Boundary only: the IPC projection omits already delivered message bodies. */
   | { type: "agent_end"; messages: unknown[] }
   | {
       type: "message_update";
@@ -97,6 +99,7 @@ export type AgentEvent =
   | {
       type: "turn_end";
       message: unknown;
+      /** One lightweight tool id per result. Bodies arrive via tool_execution_end. */
       toolResults: unknown[];
       /**
        * Why the turn ended, lifted out of `message.stopReason` by the codec (S3
@@ -157,6 +160,16 @@ export type AgentEvent =
       stderrTail: string[];
     }
   | { type: "other"; kind: string };
+
+/** Ephemeral metadata only, never the checkpoint or provider errors. */
+export interface CompactionStatus {
+  phase: "running" | "complete" | "failed" | "aborted";
+  reason: "manual" | "threshold" | "overflow";
+  model: string | null;
+  fallback: boolean;
+  chars: number | null;
+  durationMs: number;
+}
 
 /**
  * Payload of the `agent-event` Tauri event. Mirrors `AgentEventEnvelope` in

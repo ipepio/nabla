@@ -41,6 +41,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { bindTerminal } from "./terminal-target";
 import "@xterm/xterm/css/xterm.css";
 import type { ShellOutputEvent } from "@/contracts/types";
 import {
@@ -61,6 +62,8 @@ const props = defineProps<{
    * yet", the same face this pane had before the dock existed.
    */
   cwd: string;
+  paneId: string;
+  selected: boolean;
 }>();
 
 /** Rows kept above the viewport. Generous, but bounded: a chatty build log ends. */
@@ -77,6 +80,8 @@ const exitCode = ref<number | null>(null);
 const error = ref<string | null>(null);
 
 let term: Terminal | null = null;
+const awaitingAuth = ref(false);
+const binding = bindTerminal(props.paneId, () => term?.focus());
 let fitAddon: FitAddon | null = null;
 let observer: ResizeObserver | null = null;
 let resizeTimer: number | null = null;
@@ -154,6 +159,7 @@ function writeChunk(data: string): void {
 function applyEvent(event: ShellOutputEvent): void {
   if (sessionId === null || event.sessionId !== sessionId) return;
   if (event.stream === "data") {
+    awaitingAuth.value = event.awaitingAuth === true;
     if (typeof event.data === "string") writeChunk(event.data);
     return;
   }
@@ -161,6 +167,8 @@ function applyEvent(event: ShellOutputEvent): void {
   ended.value = true;
   exitCode.value = event.exitCode ?? null;
   sessionId = null;
+  awaitingAuth.value = false;
+  binding.set(null);
 }
 
 /**
@@ -230,7 +238,7 @@ function mountTerminal(): void {
     });
   });
   fit();
-  term.focus();
+  if (props.selected) term.focus();
 }
 
 /** Opens the PTY for this pane's folder and adopts its id. */
@@ -241,6 +249,8 @@ async function startSession(): Promise<void> {
   ended.value = false;
   exitCode.value = null;
   starting.value = true;
+  binding.set(undefined);
+  awaitingAuth.value = false;
   awaitingSession = true;
   earlyOutput = [];
   try {
@@ -257,13 +267,15 @@ async function startSession(): Promise<void> {
     for (const event of buffered) applyEvent(event);
     // The initial geometry, in case `fit()` landed on exactly the emulator's
     // default size and `onResize` therefore never fired.
-    if (term !== null) {
+    binding.set(sessionId);
+    if (term !== null && sessionId !== null) {
       void resizeShell(sessionId, term.cols, term.rows).catch(() => {});
     }
-    term?.focus();
+    if (props.selected) term?.focus();
   } catch (cause) {
     if (disposed) return;
     error.value = commandErrorMessage(cause);
+    binding.set(null);
     awaitingSession = false;
     earlyOutput = [];
   } finally {
@@ -291,9 +303,13 @@ onMounted(async () => {
   // Subscribe before spawning: the first prompt is output too.
   try {
     unsubscribe = await subscribeShellOutput(handleEvent);
-  } catch {
-    // Without the stream the tab cannot work; `startSession` still reports why.
-    unsubscribe = null;
+  } catch (cause) {
+    // Never let an agent write to a shell the human cannot see.
+    if (!disposed) {
+      error.value = commandErrorMessage(cause);
+      binding.set(null);
+    }
+    return;
   }
   if (disposed) {
     unsubscribe?.();
@@ -301,6 +317,7 @@ onMounted(async () => {
     return;
   }
   await startSession();
+  if (disposed) return;
   const element = container.value;
   if (element !== null && typeof ResizeObserver !== "undefined") {
     observer = new ResizeObserver(() => scheduleFit());
@@ -316,6 +333,7 @@ watch(isDark, () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  binding.dispose();
   if (resizeTimer !== null) {
     window.clearTimeout(resizeTimer);
     resizeTimer = null;
@@ -362,6 +380,12 @@ onBeforeUnmount(() => {
         class="min-h-0 flex-1 overflow-hidden px-1.5 py-1"
       />
 
+      <div v-if="awaitingAuth" role="alert" class="flex items-center gap-2 border-t border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
+        <span class="min-w-0 flex-1">{{ t("tools.terminal.privateInput") }}</span>
+        <Button size="xs" variant="outline" @click="term?.focus()">
+          {{ t("tools.terminal.focus") }}
+        </Button>
+      </div>
       <p
         v-if="starting && !ended && error === null"
         class="shrink-0 border-t px-2 py-1 text-xs text-muted-foreground"

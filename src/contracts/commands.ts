@@ -1,7 +1,7 @@
 // Typed wrappers around the Tauri commands (spec S4).
 // Vue never talks to pi directly: every read and write goes through Rust.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   open as openDialog,
@@ -50,6 +50,7 @@ import type {
   ProviderUsageConfigSummary,
   SessionDto,
   SessionCommand,
+  SessionContext,
   SessionModelInfo,
   SessionSearchHit,
   SessionStatusDto,
@@ -60,10 +61,14 @@ import type {
   SessionSummary,
   ShellOutputEvent,
   ShellSession,
+  TerminalTargetRequest,
+  TerminalTargetReply,
   SkillEntry,
   SubagentParentGroup,
   SubagentSession,
   ThinkingLevel,
+  HistoryCursor,
+  HistoryPage,
   TranscriptCursor,
   TranscriptDelta,
   TranscriptMessage,
@@ -74,6 +79,7 @@ import type {
   UpdateInfo,
   UpdateInstallResult,
   UpdateProgressEvent,
+  UsageProgress,
   UsageSnapshot,
   WorkspaceInfo,
 } from "./types";
@@ -695,6 +701,14 @@ export function closeShell(sessionId: string): Promise<boolean> {
   return invoke<boolean>("shell_close", { sessionId });
 }
 
+export function subscribeTerminalTarget(handler: (request: TerminalTargetRequest) => void) {
+  return listen<TerminalTargetRequest>("terminal-target", ({ payload }) => handler(payload), { target: "main" });
+}
+
+export function replyTerminalTarget(requestId: string, reply: TerminalTargetReply | null) {
+  return invoke<boolean>("shell_target_reply", { requestId, reply });
+}
+
 /**
  * F2: subscribes to the `shell-output` stream. One listener serves every session,
  * so the caller filters by its own `sessionId`; the listener lives here because
@@ -760,8 +774,10 @@ export function acpStartLogin(
   });
 }
 
-export function getUsageSnapshot(): Promise<UsageSnapshot> {
-  return invoke<UsageSnapshot>("get_usage_snapshot");
+export function getUsageSnapshot(onProgress?: (update: UsageProgress) => void): Promise<UsageSnapshot> {
+  const progress = new Channel<UsageProgress>();
+  if (onProgress) progress.onmessage = onProgress;
+  return invoke<UsageSnapshot>("get_usage_snapshot", { progress });
 }
 
 export function listProviderUsageConfigs(): Promise<ProviderUsageConfigSummary[]> {
@@ -915,6 +931,10 @@ export function setSessionThinkingLevel(
  * catalogues give it. A pair those catalogues do not know keeps its id as the
  * name instead of being replaced by another model.
  */
+export function sessionContext(workspaceId: number, sessionId: number): Promise<SessionContext | null> {
+  return invoke("session_context", { workspaceId, sessionId });
+}
+
 export function getSessionModel(
   workspaceId: number,
   sessionId: number,
@@ -1074,6 +1094,12 @@ export function sessionTranscript(
 }
 
 /** Read only the new part of an indexed child's JSONL. Null starts a new view. */
+export function sessionHistoryPage(
+  sessionId: string, before: HistoryCursor | null, preview = false,
+): Promise<HistoryPage> {
+  return invoke("session_history_page", { sessionId, before, preview });
+}
+
 export function subagentTranscriptDelta(
   sessionId: string,
   cursor: TranscriptCursor | null,
@@ -1178,6 +1204,10 @@ export function saveSessionPreview(
  * without claiming anything it cannot verify. An empty list means nothing is
  * running (S2: startup spawns nothing).
  */
+export function hibernateSession(sessionId: number): Promise<boolean> {
+  return invoke("hibernate_session", { sessionId });
+}
+
 export function liveSessionIds(): Promise<string[]> {
   return invoke<string[]>("live_session_ids");
 }

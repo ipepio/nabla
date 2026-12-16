@@ -37,6 +37,11 @@
   </supports>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.5.0" date="2026-12-16">
+      <description>
+        <p>Visible agent progress, on-demand chat history, configurable context summaries, scoped workspace recall, reasoning controls, selected-terminal routing and graphical administrator approval.</p>
+      </description>
+    </release>
     <release version="0.4.15" date="2026-12-15">
       <description>
         <p>Session-switch message fixes, native Arch updates with pacman handoff, local composer predictions, opt-in AI next-prompt suggestions, cached usage snapshots, runtime and tool-index performance improvements, and a per-version What's New modal.</p>

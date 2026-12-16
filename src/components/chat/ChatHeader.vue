@@ -118,6 +118,9 @@ const emit = defineEmits<{
           : 'border-border bg-card text-muted-foreground'
       "
     >
+      <span v-if="contextHigh" :title="t('chat.contextWarning')" role="status" class="mr-1">
+        ⚠<span class="sr-only">{{ t('chat.contextWarning') }}</span>
+      </span>
       {{ contextLabel }}
     </span>
 

@@ -225,7 +225,7 @@ enum UserContent<'a> {
     },
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 struct PiCost {
     input: u64,
     output: u64,
@@ -236,36 +236,52 @@ struct PiCost {
     total: u64,
 }
 
-#[derive(serde::Serialize)]
-struct PiUsage {
+#[derive(Default, serde::Serialize)]
+pub(super) struct PiUsage {
     input: u64,
     output: u64,
     #[serde(rename = "cacheRead")]
     cache_read: u64,
     #[serde(rename = "cacheWrite")]
     cache_write: u64,
+    reasoning: u64,
     #[serde(rename = "totalTokens")]
     total_tokens: u64,
     cost: PiCost,
 }
 
 impl PiUsage {
-    fn empty() -> Self {
-        Self {
-            input: 0,
-            output: 0,
-            cache_read: 0,
-            cache_write: 0,
-            total_tokens: 0,
-            cost: PiCost {
-                input: 0,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                total: 0,
-            },
-        }
+    /// Only session/prompt reports per-turn usage. The usage_update notification
+    /// is context occupancy and cumulative cost, not a second billable turn.
+    pub(super) fn from_prompt_result(result: &Value) -> Option<Self> {
+        let usage = result.get("usage")?.as_object()?;
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
+        let input = count("inputTokens");
+        let output = count("outputTokens");
+        let total_tokens = usage
+            .get("totalTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| input.saturating_add(output));
+        // Unlike the Pi JSONL schema the live event may omit usage entirely.
+        (total_tokens > 0).then(|| Self {
+            input,
+            output,
+            cache_read: count("cachedReadTokens"),
+            cache_write: count("cachedWriteTokens"),
+            reasoning: count("thoughtTokens"),
+            // Some agents include cache and thought tokens in input/output.
+            total_tokens,
+            cost: PiCost::default(),
+        })
     }
+}
+
+pub(super) struct AssistantTurn<'a> {
+    pub text: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub stop_reason: &'a str,
+    pub usage: &'a PiUsage,
 }
 
 #[derive(serde::Serialize)]
@@ -275,7 +291,7 @@ struct AssistantMessage<'a> {
     api: &'static str,
     provider: &'a str,
     model: &'a str,
-    usage: PiUsage,
+    usage: &'a PiUsage,
     #[serde(rename = "stopReason")]
     stop_reason: &'a str,
     timestamp: u64,
@@ -329,28 +345,32 @@ impl TranscriptWriter {
         }
     }
 
-    pub fn append_assistant(
+    pub(super) fn append_assistant(
         &self,
         path: &Path,
         cwd: &Path,
-        text: &str,
-        provider: &str,
-        model: &str,
-        stop_reason: &str,
+        turn: AssistantTurn<'_>,
     ) -> Result<(), String> {
-        if text.trim().is_empty() {
+        if turn.text.trim().is_empty() {
             return Ok(());
         }
-        self.append(path, cwd, AssistantMessage {
-            role: "assistant",
-            content: [TextContent { kind: "text", text }],
-            api: "acp",
-            provider,
-            model,
-            usage: PiUsage::empty(),
-            stop_reason,
-            timestamp: now_epoch_millis(),
-        })
+        self.append(
+            path,
+            cwd,
+            AssistantMessage {
+                role: "assistant",
+                content: [TextContent {
+                    kind: "text",
+                    text: turn.text,
+                }],
+                api: "acp",
+                provider: turn.provider,
+                model: turn.model,
+                usage: turn.usage,
+                stop_reason: turn.stop_reason,
+                timestamp: now_epoch_millis(),
+            },
+        )
     }
 
     /// Serialize image blocks by reference; do not clone base64 into a JSON tree.
@@ -807,9 +827,62 @@ mod tests {
         let handoff = format_handoff_context(&turns, 10, 4000).unwrap();
         assert!(handoff.contains("Hola mundo"));
         assert!(handoff.contains("Hola, ¿en qué te ayudo?"));
-        writer.append_assistant(&path, Path::new(CWD), "partial", PROVIDER, MODEL, "aborted").unwrap();
+        writer
+            .append_assistant(
+                &path,
+                Path::new(CWD),
+                AssistantTurn {
+                    text: "partial",
+                    provider: PROVIDER,
+                    model: MODEL,
+                    stop_reason: "aborted",
+                    usage: &PiUsage::default(),
+                },
+            )
+            .unwrap();
         assert_eq!(parsed_lines(&path)[3]["message"]["stopReason"], "aborted");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_turn_reports_usage_once_without_counting_context_or_metadata() {
+        let dir = std::env::temp_dir().join(format!("nabla-acp-usage-{}", random_hex(4)));
+        let path = dir.join("session.jsonl");
+        let result = json!({
+            "usage": {"inputTokens": 20, "outputTokens": 10, "cachedReadTokens": 12,
+                      "cachedWriteTokens": 2, "thoughtTokens": 3, "totalTokens": 30},
+            "_meta": {"sensitive": true}
+        });
+        let usage = PiUsage::from_prompt_result(&result).unwrap();
+        let writer = TranscriptWriter::new();
+        writer
+            .append_assistant(
+                &path,
+                Path::new(CWD),
+                AssistantTurn {
+                    text: "answer",
+                    provider: "acp:claude-code",
+                    model: MODEL,
+                    stop_reason: "stop",
+                    usage: &usage,
+                },
+            )
+            .unwrap();
+        let entry = &parsed_lines(&path)[1]["message"];
+        assert_eq!(entry["usage"]["input"], 20);
+        assert_eq!(entry["usage"]["cacheRead"], 12);
+        assert_eq!(entry["usage"]["cacheWrite"], 2);
+        assert_eq!(entry["usage"]["reasoning"], 3);
+        assert!(entry.get("_meta").is_none());
+        let rows = crate::usage::aggregate_local_usage(
+            std::slice::from_ref(&dir),
+            now_epoch_millis() / 1000,
+        );
+        assert_eq!(rows[0].provider, "acp:claude-code");
+        assert_eq!(rows[0].today_tokens, 30);
+        assert!(PiUsage::from_prompt_result(&json!({"used": 9000, "size": 20000})).is_none());
+        assert!(PiUsage::from_prompt_result(&json!({"usage":null})).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -932,9 +1005,24 @@ mod tests {
     const PROVIDER: &str = "acp:antigravity";
     const MODEL: &str = "gemini-4";
 
-    fn append(writer: &TranscriptWriter, path: &Path, role: &str, text: &str) -> Result<(), String> {
+    fn append(
+        writer: &TranscriptWriter,
+        path: &Path,
+        role: &str,
+        text: &str,
+    ) -> Result<(), String> {
         if role == "assistant" {
-            writer.append_assistant(path, Path::new(CWD), text, PROVIDER, MODEL, "stop")
+            writer.append_assistant(
+                path,
+                Path::new(CWD),
+                AssistantTurn {
+                    text,
+                    provider: PROVIDER,
+                    model: MODEL,
+                    stop_reason: "stop",
+                    usage: &PiUsage::default(),
+                },
+            )
         } else {
             writer.append_user(path, Path::new(CWD), text, &[])
         }

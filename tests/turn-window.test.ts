@@ -28,6 +28,15 @@ function windowOf(count: number, identity: () => string | null = () => "s1") {
   return { list, window };
 }
 
+test("a disk prepend reveals just one extra page and keeps the existing tail", () => {
+  const { list, window } = windowOf(8);
+  const visible = window.groups.value.length;
+  list.value.unshift(...groups(60, 100));
+  window.showOlder(visible);
+  assert.equal(window.hiddenCount.value, 48);
+  assert.deepEqual(ids(window.groups.value), [...ids(groups(12, 148)), ...ids(groups(8))]);
+});
+
 test("a long conversation mounts only its newest page", () => {
   const { window } = windowOf(40);
   assert.equal(window.groups.value.length, 12);

@@ -475,35 +475,20 @@ pub fn parse_permission_request(params: &Value) -> ParsedPermissionRequest {
     }
 }
 
-/// Picks the best auto-approval option id for YOLO mode (`allow_always` > `allow_once`).
+/// Auto-decisions must not outlive the current permission mode. Only a human
+/// may explicitly select a persistent option; unknown kinds are not consent.
 pub fn pick_auto_allow_option(options: &[(String, String, String)]) -> Option<String> {
     options
         .iter()
-        .find(|(_, _, kind)| kind == "allow_always")
-        .or_else(|| options.iter().find(|(_, _, kind)| kind == "allow_once"))
-        .or_else(|| {
-            options.iter().find(|(_, name, _)| {
-                let lower = name.to_ascii_lowercase();
-                lower.contains("allow") || lower.contains("approve")
-            })
-        })
+        .find(|(_, _, kind)| kind == "allow_once")
         .map(|(id, _, _)| id.clone())
 }
 
-/// Picks the cleanest rejection option id when Nabla denies a permission
-/// automatically (`reject_once` > `reject_always` > label match; `None` falls
-/// back to ACP `"cancelled"`).
+/// Reject only the current request, or return ACP `cancelled`.
 pub fn pick_reject_option(options: &[(String, String, String)]) -> Option<String> {
     options
         .iter()
         .find(|(_, _, kind)| kind == "reject_once")
-        .or_else(|| options.iter().find(|(_, _, kind)| kind == "reject_always"))
-        .or_else(|| {
-            options.iter().find(|(_, name, _)| {
-                let lower = name.to_ascii_lowercase();
-                lower.contains("reject") || lower.contains("deny") || lower.contains("cancel")
-            })
-        })
         .map(|(id, _, _)| id.clone())
 }
 
@@ -727,6 +712,17 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn auto_approval_does_not_grant_future_requests_after_mode_changes() {
+        let options = [
+            ("persist".into(), "Allow always".into(), "allow_always".into()),
+            ("once".into(), "Allow once".into(), "allow_once".into()),
+        ];
+        assert_eq!(pick_auto_allow_option(&options).as_deref(), Some("once"));
+        assert_eq!(pick_auto_allow_option(&options[..1]), None);
+        assert_eq!(pick_reject_option(&[("never".into(), "Reject".into(), "reject_always".into())]), None);
     }
 
     #[test]

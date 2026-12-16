@@ -1,203 +1,133 @@
-// P2 of `chat-polish.md`: what the human typed and did not send survives leaving
-// the session (or the app) and coming back. The composer is the only storage
-// surface, so what it holds is the draft of what it is addressing.
-//
-// `localStorage` is first used here. Nothing about it may surface: a store that
-// is unavailable, disabled (private windows) or full degrades to "this feature
-// simply does not persist", and reading `window.localStorage` itself can throw,
-// so every access is wrapped.
-import { onScopeDispose, ref, watch, type Ref } from "vue";
+// The panel survives navigation. A keystroke belongs to the key on screen at
+// that instant, never to the session visible when a watcher or timer runs.
+import { computed, onScopeDispose, ref, watch, type Ref } from "vue";
 
-/** Every draft key starts here; a session id or `new.<workspaceId>` follows. */
-const DRAFT_KEY_PREFIX = "nabla.draft.";
-
-/** Longest a keystroke waits before it is written. */
 const DRAFT_SAVE_MS = 300;
 
-/**
- * The draft key of the conversation on screen.
- *
- * A session has its own key (`nabla.draft.<sessionId>`); the state before the
- * first send has no session yet — `ensureSession` creates it when the prompt is
- * handed to pi — so that state is keyed by workspace instead
- * (`nabla.draft.new.<workspaceId>`), which is what keeps a typed prompt when the
- * human moves away and comes back without sending it.
- */
-export function draftKeyFor(
-  sessionId: string | null,
-  workspaceId: number | null,
-): string | null {
-  if (sessionId !== null) return `${DRAFT_KEY_PREFIX}${sessionId}`;
-  if (workspaceId !== null) return `${DRAFT_KEY_PREFIX}new.${workspaceId}`;
-  return null;
-}
-
-function readDraft(key: string | null): string {
-  if (key === null) return "";
-  try {
-    return window.localStorage.getItem(key) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function writeDraft(key: string, value: string): void {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // Unavailable or full: the draft is simply not persisted.
-  }
-}
-
-function forgetDraft(key: string | null): void {
-  if (key === null) return;
-  try {
-    window.localStorage.removeItem(key);
-  } catch {
-    // Same as above: nothing to report, there is no surface for it.
-  }
+/** Before the first send creates a session, the workspace owns the draft. */
+export function draftKeyFor(sessionId: string, workspaceId: number): string;
+export function draftKeyFor(sessionId: string | null, workspaceId: number | null): string | null;
+export function draftKeyFor(sessionId: string | null, workspaceId: number | null): string | null {
+  if (sessionId !== null) return `nabla.draft.${sessionId}`;
+  return workspaceId === null ? null : `nabla.draft.new.${workspaceId}`;
 }
 
 export interface PromptDraft {
-  /** The composer's text (`v-model`). */
   text: Ref<string>;
-  /**
-   * Empties the composer and forgets the draft, because it is no longer unsent
-   * (sent or queued). Extra keys are forgotten too: sending the first prompt of a
-   * workspace creates its session, so the text that was typed under
-   * `nabla.draft.new.<workspaceId>` must go with the one under the new session id.
-   */
+  /** Read the current value, including any edits since submission. */
+  textFor: (target: string) => string;
+  /** Move a workspace draft to the session just created by its first send. */
+  move: (from: string, to: string) => void;
+  /** Restore a failed send without overwriting a newer draft. */
+  restore: (target: string | null, value: string) => void;
   clear: (...alsoForget: Array<string | null>) => void;
-  /**
-   * Forgets stored drafts without touching the composer on screen. Used when a
-   * send settles after the human switched to another conversation: the sent
-   * draft's keys go, the newly visible draft is untouched.
-   */
+  /** Remove stored keys without clearing another chat's editor. */
   forget: (...keys: Array<string | null>) => void;
 }
 
-/**
- * Binds one composer ref to the draft of `key()`, which the caller recomputes
- * whenever the conversation on screen changes.
- *
- * The key is read at every use instead of being captured once: the panel's key
- * depends on the active session, which the shared store changes under it.
- */
 export function usePromptDraft(
   key: () => string | null,
   saveMs: number = DRAFT_SAVE_MS,
 ): PromptDraft {
-  const text = ref("");
-  /** Where the armed write lands, and what it writes: both captured when armed,
-   * so a switch settles the text under the key it was typed for. */
-  let armedKey: string | null = null;
-  let armedText = "";
-  /** Key whose stored draft populated `text` on restore, so clearing the composer
-   * after a session/workspace switch also forgets the original key. */
-  let loadedFromKey: string | null = null;
+  // Retain only writes that storage refused (private window, full quota, etc.).
+  const unsaved = new Map<string, string>();
+  const visible = ref("");
   let timer: number | null = null;
+  let pending: { key: string; value: string } | null = null;
+
+  function read(target: string | null): string {
+    if (target === null) return "";
+    try {
+      return unsaved.get(target) ?? window.localStorage.getItem(target) ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  function persist(target: string, value: string): void {
+    try {
+      if (value === "") window.localStorage.removeItem(target);
+      else window.localStorage.setItem(target, value);
+      unsaved.delete(target);
+    } catch {
+      unsaved.set(target, value);
+    }
+  }
 
   function cancel(): void {
-    if (timer === null) return;
-    window.clearTimeout(timer);
+    if (timer !== null) window.clearTimeout(timer);
     timer = null;
+    pending = null;
   }
 
-  function writeArmed(): void {
-    const target = armedKey;
-    const value = armedText;
-    armedKey = null;
-    armedText = "";
+  function flush(): void {
+    if (pending !== null) persist(pending.key, pending.value);
     cancel();
-    if (target === null || value === "") return;
-    writeDraft(target, value);
   }
 
-  function arm(target: string, value: string): void {
-    armedKey = target;
-    armedText = value;
-    cancel();
-    timer = window.setTimeout(() => {
-      timer = null;
-      writeArmed();
-    }, saveMs);
-  }
-
-  watch(text, (next) => {
-    const target = key();
-    if (next.trim() === "") {
-      // An emptied composer is an empty draft: keeping the stored text would
-      // resurrect words the human deleted, including any key it was restored from.
-      armedKey = null;
-      armedText = "";
+  const text = computed({
+    get: () => visible.value,
+    set(value: string) {
+      visible.value = value;
       cancel();
-      forgetDraft(target);
-      if (loadedFromKey !== null && loadedFromKey !== target) {
-        forgetDraft(loadedFromKey);
+      const target = key();
+      if (target === null) return;
+      if (value.trim() === "") {
+        persist(target, "");
+        return;
       }
-      loadedFromKey = null;
-      return;
-    }
-    if (target === null) {
-      // Nothing addresses this text, so there is nowhere to persist it.
-      armedKey = null;
-      armedText = "";
-      cancel();
-      return;
-    }
-    arm(target, next);
+      pending = { key: target, value };
+      timer = window.setTimeout(flush, saveMs);
+    },
   });
 
-  watch(
-    key,
-    (target) => {
-      // What was typed before the switch belongs to the key it was typed under.
-      // Settling the armed write first is what makes switching never lose it and
-      // never land it on the session the human just opened.
-      writeArmed();
-      // A draft never overwrites a composer the human is already typing in: only
-      // an empty one takes the stored text.
-      if (text.value !== "") return;
-      const stored = readDraft(target);
-      if (stored === "") return;
-      loadedFromKey = target;
-      text.value = stored;
-    },
-    { immediate: true },
-  );
+  // Restore even an empty draft. Assigning the inner ref bypasses the setter:
+  // navigation is not an edit and must never schedule a write for the new key.
+  watch(key, (target) => {
+    flush();
+    visible.value = read(target);
+  }, { immediate: true, flush: "sync" });
+  onScopeDispose(flush);
 
-  function clear(...alsoForget: Array<string | null>): void {
-    armedKey = null;
-    armedText = "";
-    cancel();
-    const current = key();
-    text.value = "";
-    forgetDraft(current);
-    if (loadedFromKey !== null && loadedFromKey !== current) {
-      forgetDraft(loadedFromKey);
-    }
-    loadedFromKey = null;
-    for (const other of alsoForget) {
-      if (other !== current) forgetDraft(other);
-    }
+  function textFor(target: string): string {
+    return target === key() ? visible.value : read(target);
   }
 
   function forget(...keys: Array<string | null>): void {
     for (const target of keys) {
       if (target === null) continue;
-      // A pending write for that key belongs to the draft being forgotten.
-      if (armedKey === target) {
-        armedKey = null;
-        armedText = "";
-        cancel();
-      }
-      if (loadedFromKey === target) loadedFromKey = null;
-      forgetDraft(target);
+      if (pending?.key === target) cancel();
+      persist(target, "");
     }
   }
 
-  // Leaving the panel is not a reason to lose the last keystrokes.
-  onScopeDispose(writeArmed);
+  function restore(target: string | null, value: string): void {
+    if (target === null || value === "") return;
+    if (target === key()) {
+      if (visible.value !== "") return;
+      cancel();
+      visible.value = value;
+      persist(target, value);
+      return;
+    }
+    if (read(target) !== "") return;
+    persist(target, value);
+  }
 
-  return { text, clear, forget };
+  function clear(...alsoForget: Array<string | null>): void {
+    visible.value = "";
+    forget(key(), ...alsoForget);
+  }
+
+  function move(from: string, to: string): void {
+    if (from === to) return;
+    const value = textFor(from);
+    if (key() === from) clear();
+    else forget(from);
+    if (!value || textFor(to)) return;
+    if (key() === to) text.value = value;
+    else persist(to, value);
+  }
+
+  return { text, textFor, clear, forget, move, restore };
 }

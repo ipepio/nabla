@@ -5,8 +5,10 @@ mod commands;
 mod docx_export;
 // The embedded browser: one child webview per view, added to the main window.
 mod embed;
+mod event_bridge;
 // Universal composer file input & shared document/archive inspection helpers.
 mod file_input;
+mod file_revision;
 // The composer's image input: format sniffing, base64 and the per-turn bounds
 // (`odd/tasks/composer-image-input.md`).
 mod image_input;
@@ -20,11 +22,14 @@ mod pdf_input;
 // embedded webview (`webview-control.md`).
 mod mcp_server;
 mod pi_runtime;
+mod privilege;
 mod process;
 mod providers;
 mod rpc;
 mod settings;
 mod shell;
+#[cfg(desktop)]
+mod single_instance;
 mod skills;
 mod store;
 mod suggest_next_prompt;
@@ -55,7 +60,7 @@ pub use mcp_server::run_stdio_bridge as run_mcp_stdio_bridge;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         // Native folder picker for the workspace add flow (S9).
         .plugin(tauri_plugin_dialog::init())
@@ -113,6 +118,10 @@ pub fn run() {
             if let Err(err) = commands::sync_permission_projection(&config_dir, &data_dir) {
                 eprintln!("could not write the permission projection: {err}");
             }
+            commands::clear_stale_recall(&data_dir);
+            if let Err(err) = commands::sync_compaction_projection(&config_dir, &data_dir) {
+                eprintln!("could not write the compaction-model projection: {err}");
+            }
             let store = Store::open(&data_dir.join("nabla.db"))?;
             // S9: the first launch seeds the user's home directory as the default
             // workspace. `app.path()` is Tauri's resolver; `std::env::home_dir`
@@ -132,8 +141,7 @@ pub fn run() {
             // as `agent-event` with the camelCase `{ sessionId, event }`
             // envelope the TS contracts mirror (R4).
             let handle = app.handle().clone();
-            let runtime =
-                ProcessManager::new(Arc::new(move |session_id: &str, event: &AgentEvent| {
+            let bridge = event_bridge::batched(Arc::new(move |session_id: &str, event: &AgentEvent| {
                     // The on-demand command probe is a child, not a session (its
                     // runtime key carries the reserved `probe:` prefix). Its
                     // lifecycle frames would reach the store as an unknown id and
@@ -141,12 +149,10 @@ pub fn run() {
                     if commands::is_probe_key(session_id) {
                         return;
                     }
-                    let envelope = AgentEventEnvelope {
-                        session_id: session_id.to_string(),
-                        event: event.clone(),
-                    };
+                    let envelope = AgentEventEnvelope { session_id, event };
                     let _ = handle.emit("agent-event", envelope);
                 }));
+            let runtime = ProcessManager::new(bridge.clone());
             // Every child this app spawns is loaded with that extension (S2).
             let runtime = match ask_extension {
                 Some(path) => runtime.with_ask_extension(path),
@@ -174,6 +180,13 @@ pub fn run() {
                     runtime
                 }
             };
+            let runtime = match process::materialize_compaction_extension(&data_dir) {
+                Ok(path) => runtime.with_compaction_extension(path),
+                Err(err) => {
+                    eprintln!("could not materialize the compaction extension: {err}");
+                    runtime
+                }
+            };
             let runtime = runtime.with_data_dir(data_dir.clone());
             // S1/S3 of `pi-cli-bridge.md`: the interactive CLI sessions emit
             // their `{ cliSessionId, stream, line?, exitCode? }` payload on
@@ -198,15 +211,8 @@ pub fn run() {
                 Arc::new(std::sync::Mutex::new(None));
             let active_document_path: Arc<std::sync::Mutex<Option<String>>> =
                 Arc::new(std::sync::Mutex::new(None));
-            let acp_handle = app.handle().clone();
             let acp = acp::AcpManager::new(
-                Arc::new(move |session_id: &str, event: &AgentEvent| {
-                    let envelope = AgentEventEnvelope {
-                        session_id: session_id.to_string(),
-                        event: event.clone(),
-                    };
-                    let _ = acp_handle.emit("agent-event", envelope);
-                }),
+                bridge,
                 config_dir.clone(),
                 data_dir.clone(),
             );
@@ -386,6 +392,8 @@ pub fn run() {
             // and read back from the pi-owned file.
             commands::open_session,
             commands::session_transcript,
+            commands::context::session_context,
+            commands::history::session_history_page,
             commands::subagent_transcript_delta,
             // H3 of `subagent-helpers.md`: the subagent children a chat's manifest
             // links to it, so the sidebar can nest them under the turn that
@@ -399,6 +407,7 @@ pub fn run() {
             commands::save_session_preview,
             commands::load_session_preview,
             commands::live_session_ids,
+            commands::hibernate_session,
             commands::send_prompt,
             // S1 of `composer-image-input.md`: the composer reads a picked or
             // dropped image through Rust (sniffed format, bounded size).
@@ -474,6 +483,7 @@ pub fn run() {
             // tab, streaming on the `shell-output` channel. Opt-in through
             // `enabledTools` and never exposed to the agent.
             commands::shell_open,
+            commands::shell_target_reply,
             commands::shell_write,
             commands::shell_resize,
             commands::shell_close,
@@ -547,26 +557,39 @@ pub fn run() {
             commands::install_update
         ])
         .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            // Every child webview is closed when the app exits, so nothing of
-            // the embedded browser outlives the window that hosts it. This is
-            // the `close_all` of the registry: a `Drop` cannot do it, because a
-            // dropping registry has no app handle to close a webview with.
-            if matches!(event, tauri::RunEvent::Exit) {
-                let state = app.state::<AppState>();
-                // S4 of `webview-control.md` (T3): the registration names this
-                // run's ephemeral port, so it is taken out as the process that
-                // owns that port goes away. One short `pi mcp remove`, run here
-                // synchronously because a thread would not outlive the exit; a
-                // failure leaves an entry that can never connect again, which is
-                // the only trace it leaves.
-                let _ = commands::unregister_mcp_server(&state);
-                state.runtime.stop_all();
-                state.acp.stop_all();
-                state.shells.close_all();
-                state.cli.stop_all();
-                state.embeds.close_all(app);
-            }
-        });
+        .expect("error while building tauri application");
+
+    // Tauri creates configured windows and runs setup on Ready, not build.
+    // A second launch must return before either setup or its MCP teardown.
+    #[cfg(desktop)]
+    let mut instance = match single_instance::Instance::acquire(
+        &app.path().app_data_dir().expect("cannot resolve the Nabla profile"),
+    ) {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("cannot secure exclusive access to the Nabla profile: {error}");
+            return;
+        }
+    };
+
+    app.run(move |app, event| {
+        #[cfg(desktop)]
+        instance.on_event(app, &event);
+        // Every child webview is closed when the app exits, so nothing of
+        // the embedded browser outlives the window that hosts it. This is
+        // the `close_all` of the registry: a `Drop` cannot do it, because a
+        // dropping registry has no app handle to close a webview with.
+        if matches!(event, tauri::RunEvent::Exit) {
+            let state = app.state::<AppState>();
+            // Keep exclusive ownership until this run's MCP registration and
+            // supervised children are gone, even during a simultaneous restart.
+            let _ = commands::unregister_mcp_server(&state);
+            state.runtime.stop_all();
+            state.acp.stop_all();
+            state.shells.close_all();
+            state.cli.stop_all();
+            state.embeds.close_all(app);
+        }
+    });
 }

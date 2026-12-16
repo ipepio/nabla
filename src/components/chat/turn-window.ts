@@ -36,7 +36,7 @@ export interface TurnWindow<T> {
   /** There is something older to reveal. */
   hasOlder: ComputedRef<boolean>;
   /** Reveals one page of older turns; inert when nothing older is left. */
-  showOlder(): void;
+  showOlder(previousVisible?: number): void;
 }
 
 /**
@@ -86,9 +86,10 @@ export function useTurnWindow<T>(
     groups: visible,
     hiddenCount,
     hasOlder,
-    showOlder(): void {
-      if (!hasOlder.value) return;
-      floor.value = Math.max(0, start.value - page);
+    showOlder(previousVisible?: number): void {
+      if (previousVisible === undefined && !hasOlder.value) return;
+      const hidden = previousVisible === undefined ? start.value : groups.value.length - previousVisible;
+      floor.value = Math.max(0, hidden - page);
     },
   };
 }

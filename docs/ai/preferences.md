@@ -12,7 +12,7 @@ Separate what the maintainer actually established (evidence: quoted requests rec
 | Keep the user's own words as the spec — quote, never paraphrase | `odd/tasks/*.md` `## Specs` sections quote the maintainer verbatim |
 | Adapt a reference architecture instead of copying it | `odd/tasks/agents-architecture.md` S2: «adaptar, no copiar crudo» |
 | Decide big scope shifts with him before building | `odd/tasks/nabla-foundation.md` L1 («¿Largamos con el shell + store?» → «dale») |
-| Vue + Vuetify with dark theme by default, CSP enabled from day one | `odd/tasks/nabla-foundation.md` S1, L5; `src/main.ts`; `src-tauri/tauri.conf.json` |
+| Vue with dark theme by default, CSP enabled from day one | `odd/tasks/nabla-foundation.md` S1, L5 originally specified Vuetify. The current UI uses shadcn-vue and Tailwind v4; see `src/components/ui/`, `package.json` and `src-tauri/tauri.conf.json`. |
 | Work in reviewable slices; a commit that balloons past ~400 lines is a mistake to correct | `odd/tasks/nabla-foundation.md` L7 |
 | Report a correction honestly instead of quietly fixing the record | `odd/tasks/nabla-foundation.md` L4 |
 | Reference projects inform patterns; their defects are not inherited | `.docs/03-referencias.md` precautions; D-010 |

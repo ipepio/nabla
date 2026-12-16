@@ -17,6 +17,7 @@ import {
   ensureUsageLoaded,
   refreshUsage,
   usageError,
+  usageForProvider,
   usageLoading,
   usageSnapshot,
   usageStale,
@@ -32,34 +33,12 @@ const loading = usageLoading;
 const error = usageError;
 const snapshot = usageSnapshot;
 const selectedTab = ref<string>("all");
-/** The human picked this tab explicitly, so background refreshes must not move it. */
-const tabChosenByUser = ref(false);
 
-/** Maps a session/composer provider id to its corresponding quota providerId. */
-function mapProviderToQuotaId(provider: string | null | undefined): string | null {
-  if (!provider) return null;
-  const p = provider.toLowerCase();
-  if (p.includes("openai") || p.includes("codex") || p.includes("chatgpt")) return "openai";
-  if (p.includes("anthropic") || p.includes("claude")) return "claude";
-  if (p.includes("antigravity")) return "antigravity";
-  return p;
-}
-
-const activeQuotaId = computed<string | null>(() => mapProviderToQuotaId(props.activeProvider));
+const activeUsage = computed(() => usageForProvider(snapshot.value, props.activeProvider));
+const selectedUsage = computed(() => usageForProvider(snapshot.value, selectedTab.value));
 
 function selectTab(id: string): void {
   selectedTab.value = id;
-  tabChosenByUser.value = true;
-}
-
-function syncTabToActiveProvider(): void {
-  const s = snapshot.value;
-  const target = activeQuotaId.value;
-  if (s && target && s.quotas.some((q) => q.providerId === target)) {
-    selectedTab.value = target;
-  } else {
-    selectedTab.value = "all";
-  }
 }
 
 function refresh(): void {
@@ -71,17 +50,12 @@ function refresh(): void {
 function handleOpenChange(next: boolean): void {
   open.value = next;
   if (next) {
-    tabChosenByUser.value = false;
-    syncTabToActiveProvider();
+    // The header already describes the active provider. Show all accounts on
+    // open, then keep the user's tab as independent quota results arrive.
+    selectedTab.value = "all";
     void ensureUsageLoaded();
   }
 }
-
-watch(activeQuotaId, () => {
-  if (!open.value) {
-    syncTabToActiveProvider();
-  }
-});
 
 watch(snapshot, (current) => {
   if (!current) {
@@ -93,9 +67,6 @@ watch(snapshot, (current) => {
     !current.quotas.some((quota) => quota.providerId === selectedTab.value)
   ) {
     selectedTab.value = "all";
-  }
-  if (open.value && selectedTab.value === "all" && !tabChosenByUser.value) {
-    syncTabToActiveProvider();
   }
 });
 
@@ -113,21 +84,15 @@ const visibleQuotas = computed<ProviderQuotaSnapshot[]>(() => {
   const s = snapshot.value;
   if (!s) return [];
   if (selectedTab.value === "all") return s.quotas;
-  return s.quotas.filter((q) => q.providerId === selectedTab.value);
+  const quota = selectedUsage.value.quota;
+  return quota ? [quota] : [];
 });
 
 const visibleLocal = computed<LocalUsageRow[]>(() => {
   const s = snapshot.value;
   if (!s) return [];
   if (selectedTab.value === "all") return s.local;
-  const needle = selectedTab.value.toLowerCase();
-  return s.local.filter((r) => {
-    const p = r.provider.toLowerCase();
-    if (needle === "openai") return p.includes("openai") || p.includes("codex");
-    if (needle === "claude") return p.includes("anthropic") || p.includes("claude");
-    if (needle === "antigravity") return p.includes("antigravity") || p.includes("gemini");
-    return p.includes(needle);
-  });
+  return selectedUsage.value.local;
 });
 
 const visibleTotals = computed(() => {
@@ -190,7 +155,7 @@ const accessibleStatus = computed(() => {
 });
 
 function externalUsageUrlFor(quota: ProviderQuotaSnapshot): { label: string; url: string } | null {
-  if (quota.providerId !== "openai") return null;
+  if (quota.providerId !== "openai" && quota.providerId !== "openai-codex") return null;
   if (quota.plan === "API") {
     return { label: "platform.openai.com/usage", url: "https://platform.openai.com/usage" };
   }
@@ -201,24 +166,21 @@ function openUsageDashboard(url: string): void {
   void openExternalUrl(url).catch(() => {});
 }
 
-/**
- * Header pill quota: only shows remaining % for the currently selected provider
- * (never a misleading percentage from an unrelated provider).
- */
-const activeProviderBadge = computed<{ label: string; usedPercent: number } | null>(() => {
-  const s = snapshot.value;
-  const target = activeQuotaId.value;
-  if (!s || !target) return null;
-  const quota = s.quotas.find((q) => q.providerId === target);
-  if (!quota || quota.windows.length === 0) return null;
-  let max: number | null = null;
-  for (const w of quota.windows) {
-    if (max === null || w.usedPercent > max) {
-      max = w.usedPercent;
-    }
+/** Local tokens are consumption, never an estimate of remaining plan credit. */
+const activeProviderBadge = computed(() => {
+  const { quota, local } = activeUsage.value;
+  if (!quota) return null;
+  if (quota.windows.length > 0) {
+    const used = Math.max(...quota.windows.map((w) => w.usedPercent));
+    const label = `${remainingPercent(used)}% left`;
+    return { label, title: `${quota.name}: ${label}` };
   }
-  if (max === null) return null;
-  return { label: quota.name, usedPercent: Math.round(max) };
+  if (quota.status !== "local_only" || local.length === 0) return null;
+  const tokens = local.reduce((total, row) => total + row.todayTokens, 0);
+  return {
+    label: `${formatTokens(tokens)} tok · 24h`,
+    title: `${quota.name}: ${tokens.toLocaleString()} tokens used in Nabla over the last 24 hours`,
+  };
 });
 
 function remainingPercent(used: number): number {
@@ -282,9 +244,9 @@ function barColorClass(pct: number): string {
         <span
           v-if="activeProviderBadge !== null"
           class="font-mono text-[10px] tabular-nums"
-          :title="`${activeProviderBadge.label}: ${remainingPercent(activeProviderBadge.usedPercent)}% left`"
+          :title="activeProviderBadge.title"
         >
-          {{ remainingPercent(activeProviderBadge.usedPercent) }}% left
+          {{ activeProviderBadge.label }}
         </span>
       </Button>
     </DropdownMenuTrigger>
@@ -392,6 +354,9 @@ function barColorClass(pct: number): string {
               </div>
             </div>
 
+            <p v-if="quota.providerId === 'openai' && quota.status === 'local_only'" class="text-[11px] text-muted-foreground">
+              {{ quota.plan === "API" ? "Check OpenAI for API billing." : "Check ChatGPT for your remaining plan quota across apps." }}
+            </p>
             <p
               v-if="quota.error"
               class="text-[11px] text-muted-foreground"
@@ -410,10 +375,13 @@ function barColorClass(pct: number): string {
           </div>
         </div>
 
-        <!-- Local Nabla token & cost summary -->
-        <div class="grid grid-cols-2 gap-2">
+        <!-- Quota is account-wide. Counts below are only the usage reported by Nabla turns. -->
+        <p class="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+          Nabla · Local tokens and estimated costs
+        </p>
+        <div v-if="visibleLocal.length > 0" class="grid grid-cols-2 gap-2">
           <div class="rounded-lg border border-border bg-secondary/40 px-2.5 py-2">
-            <div class="text-[10px] text-muted-foreground">Today</div>
+            <div class="text-[10px] text-muted-foreground">Last 24 hours</div>
             <div class="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
               {{ formatTokens(visibleTotals.todayTokens) }} tok
             </div>
@@ -453,10 +421,10 @@ function barColorClass(pct: number): string {
           </div>
         </div>
         <p
-          v-else-if="visibleQuotas.length === 0"
+          v-else
           class="py-2 text-center text-[11px] text-muted-foreground"
         >
-          No recent usage recorded yet.
+          No recent token counts reported to Nabla.
         </p>
       </div>
     </DropdownMenuContent>

@@ -30,6 +30,8 @@ const props = defineProps<{
   label: string;
   /** Formatted elapsed time (`MM:SS`) for the active agent run. */
   elapsed: string | null;
+  /** Pi is compacting before acknowledging or continuing the turn. */
+  compacting: boolean;
   /** Whether the expandable live details panel is open (synced with Settings). */
   showDetails: boolean;
   /** Tool calls currently executing in the active turn. */
@@ -258,7 +260,11 @@ watch(
           </div>
         </div>
         <p class="px-0.5 text-[11px] text-muted-foreground">
-          {{ t("chat.activity.waitingHint") }}
+          {{
+            compacting
+              ? t("chat.activity.compactingDetail")
+              : t("chat.activity.waitingHint")
+          }}
         </p>
       </div>
     </div>

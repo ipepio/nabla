@@ -1,13 +1,15 @@
 //! Stateless tail of a pi-owned JSONL file. The caller retains the cursor, never
 //! a path or a file handle. Opening a different child starts with no cursor.
-use super::{
-    LatestMessages, TRANSCRIPT_MESSAGE_LIMIT, TranscriptMessage, file_revision,
-    transcript_message,
+use super::session_index::session_row_by_id;
+use super::transcript::{
+    LatestMessages, TRANSCRIPT_MESSAGE_LIMIT, TranscriptMessage, transcript_message,
 };
-use std::fs::{File, Metadata};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use super::{AppState, display_err};
+use crate::file_revision::{anchor, file_revision, identity};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use tauri::State;
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,31 +31,28 @@ pub struct TranscriptDelta {
     limit: usize,
 }
 
-fn identity(meta: &Metadata, session_id: i64) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        format!("{session_id}:{}:{}", meta.dev(), meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        format!("{session_id}:{:?}", meta.created().ok())
-    }
+/// Follow only an indexed child's own file. The cursor is a position hint, never
+/// a path or a request to start a runtime for the child.
+#[tauri::command]
+pub async fn subagent_transcript_delta(
+    state: State<'_, AppState>,
+    session_id: String,
+    cursor: Option<TranscriptCursor>,
+) -> Result<TranscriptDelta, String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let row = session_row_by_id(&store, &session_id)?;
+        if row.parent_session_id.is_none() {
+            return Err(format!("session {session_id} is not a subagent"));
+        }
+        read(Path::new(&row.pi_session_path), row.id, cursor)
+            .map_err(|err| format!("cannot read subagent transcript: {err}"))
+    })
+    .await
+    .map_err(display_err)?
 }
 
-// A truncate followed by rapid regrowth can look like an append. Check a small
-// window at the old EOF before trusting the cursor. No file bytes travel in it.
-fn anchor(file: &mut File, end: u64) -> io::Result<String> {
-    let mut bytes = [0; 128];
-    let n = end.min(bytes.len() as u64);
-    file.seek(SeekFrom::Start(end - n))?;
-    file.read_exact(&mut bytes[..n as usize])?;
-    let mut hash = DefaultHasher::new();
-    bytes[..n as usize].hash(&mut hash);
-    Ok(format!("{:x}", hash.finish()))
-}
-
-pub(super) fn read(
+fn read(
     path: &Path,
     session_id: i64,
     previous: Option<TranscriptCursor>,

@@ -4,6 +4,8 @@
 // store (S3). The api key lives in that plain-text file (S4, known debt) and
 // never crosses to the webview: `ProviderSummary` carries only `has_api_key`.
 
+mod reasoning;
+
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_API: &str = "openai-completions";
@@ -38,6 +40,10 @@ pub struct ModelOption {
     pub output_cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_effort_levels: Vec<String>,
 }
 
 /// S2/S3 of `models-by-provider.md`: one provider with the models pi would use,
@@ -83,6 +89,7 @@ pub struct ModelInfo {
     pub output_cost: Option<f64>,
     /// Input modalities: `"text"` and `"image"`, pi's `input` array.
     pub modalities: Vec<String>,
+    pub reasoning: Option<bool>,
     pub enabled: bool,
     /// Whether the human hid this model from the selector. A hidden model is
     /// still listed and still described in full: only the choice disappears.
@@ -113,6 +120,10 @@ pub struct ProviderModelDraft {
     pub output_cost: Option<f64>,
     #[serde(default)]
     pub modalities: Vec<String>,
+    #[serde(default)]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_effort_levels: Vec<String>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
 }
@@ -294,12 +305,22 @@ pub fn save_provider(path: &Path, draft: &ProviderDraft) -> ProvidersResult<Prov
         "apiKey".to_string(),
         serde_json::Value::String(api_key.to_string()),
     );
+    let previous: std::collections::HashMap<_, _> = entry
+        .get("models")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((model_id_of(m)?, m)))
+        .collect();
     let model_entries: Vec<serde_json::Value> = draft
         .models
         .iter()
-        .map(model_option_to_pi_json)
+        .map(|opt| model_option_to_pi_json(opt, previous.get(opt.id.as_str()).copied()))
         .collect();
-    entry.insert("models".to_string(), serde_json::Value::Array(model_entries));
+    entry.insert(
+        "models".to_string(),
+        serde_json::Value::Array(model_entries),
+    );
     providers.insert(id.to_string(), serde_json::Value::Object(entry));
 
     // The backup is taken before the rewrite, and only when there was a file.
@@ -486,7 +507,7 @@ pub fn apply_hidden_models(providers: &mut [ProviderModels], hidden: &[String]) 
 /// atomic write.
 ///
 /// Only that one entry changes: an id the provider already lists is merged into
-/// (every field the draft does not cover survives — `reasoning`, sampling
+/// (every field the draft does not cover survives — `thinkingLevelMap`, sampling
 /// params, the costs it did not set), a new id is appended in file order, and
 /// every other model, provider and top-level key stays as it was. The provider
 /// itself must already exist: nothing invents a provider (`UnknownProvider`),
@@ -591,7 +612,7 @@ fn model_ref(provider: &str, id: &str) -> String {
 }
 
 /// S3: merges the draft into one model entry, writing only the fields the draft
-/// covers. Everything else the entry already has — `reasoning`, sampling params,
+/// covers. Everything else the entry already has — level maps, sampling params,
 /// the costs Nabla does not model, the numeric fields the draft left as `None` —
 /// survives untouched.
 ///
@@ -622,6 +643,7 @@ fn merge_model_draft(
     };
     object.insert("name".to_string(), serde_json::Value::String(name));
 
+    reasoning::apply(object, draft.reasoning, &draft.reasoning_effort_levels);
     if let Some(value) = draft.context_window {
         object.insert("contextWindow".to_string(), serde_json::json!(value));
     }
@@ -965,6 +987,7 @@ fn model_info_of_source(model: &serde_json::Value, source: &str) -> Option<Model
         input_cost: model_cost(model, "input"),
         output_cost: model_cost(model, "output"),
         modalities: model_modalities(model),
+        reasoning: model.get("reasoning").and_then(serde_json::Value::as_bool),
         enabled,
         // Neither file knows about hiding: it is Nabla's own mark, applied by
         // `apply_hidden_models` from the settings once the listing is built.
@@ -1221,12 +1244,20 @@ pub fn models_endpoint(base_url: &str) -> String {
     format!("{}/models", base_url.trim().trim_end_matches('/'))
 }
 
-/// Maps an OpenAI-compatible `/models` body onto `[{ id, name }]`.
-///
-/// Entries without a usable `id` are skipped; a missing `name` falls back to the
-/// id, which is what a plain OpenAI-compatible server usually returns.
-fn model_option_to_pi_json(opt: &ModelOption) -> serde_json::Value {
+/// Discovery fills missing reasoning metadata but cannot override manual settings.
+fn model_option_to_pi_json(
+    opt: &ModelOption,
+    previous: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
+    if let Some(map) = previous.and_then(|m| m.get("thinkingLevelMap")) {
+        obj.insert("thinkingLevelMap".into(), map.clone());
+    }
+    if let Some(flag) = previous.and_then(|m| m.get("reasoning")) {
+        obj.insert("reasoning".into(), flag.clone());
+    } else {
+        reasoning::apply(&mut obj, opt.reasoning, &opt.reasoning_effort_levels);
+    }
     obj.insert("id".to_string(), serde_json::json!(opt.id));
     obj.insert("name".to_string(), serde_json::json!(opt.name));
     if let Some(ctx) = opt.context_window {
@@ -1448,7 +1479,10 @@ pub fn parse_models_response(body: &str) -> Vec<ModelOption> {
                 .filter(|v| !v.is_empty())
                 .unwrap_or(id);
             let (input_cost, output_cost) = parse_discovered_costs(entry);
+            let (reasoning, reasoning_effort_levels) = reasoning::discover(entry);
             Some(ModelOption {
+                reasoning,
+                reasoning_effort_levels,
                 id: id.to_string(),
                 name: name.to_string(),
                 context_window: parse_discovered_context_window(entry),
@@ -2207,6 +2241,8 @@ mod tests {
             input_cost: None,
             output_cost: None,
             modalities: Vec::new(),
+            reasoning: None,
+            reasoning_effort_levels: Vec::new(),
             enabled: true,
         }
     }
@@ -2259,6 +2295,7 @@ mod tests {
                 max_tokens: Some(8192),
                 input_cost: Some(0.5),
                 output_cost: Some(1.5),
+                reasoning: Some(true),
                 modalities: vec!["text".to_string(), "image".to_string()],
                 enabled: true,
                 hidden: false,
@@ -2302,6 +2339,7 @@ mod tests {
                 max_tokens: None,
                 input_cost: None,
                 output_cost: None,
+                reasoning: None,
                 modalities: vec!["text".to_string()],
                 enabled: true,
                 hidden: false,
@@ -2570,6 +2608,7 @@ mod tests {
                 max_tokens: Some(128000),
                 input_cost: Some(5.0),
                 output_cost: Some(30.0),
+                reasoning: Some(true),
                 modalities: vec!["text".to_string(), "image".to_string()],
                 enabled: true,
                 hidden: false,
@@ -2897,6 +2936,7 @@ mod tests {
                 max_tokens: Some(4096),
                 input_cost: Some(0.25),
                 output_cost: Some(0.75),
+                reasoning: None,
                 modalities: vec!["text".to_string(), "image".to_string()],
                 enabled: true,
                 hidden: false,
@@ -3213,6 +3253,7 @@ mod tests {
                 max_tokens: Some(8192),
                 input_cost: Some(0.5),
                 output_cost: Some(1.5),
+                reasoning: Some(true),
                 modalities: vec!["text".to_string()],
                 enabled: false,
                 hidden: true,
@@ -3275,6 +3316,59 @@ mod tests {
         assert_eq!(minimal.input_cost, None);
         assert!(minimal.modalities.is_empty());
         assert!(minimal.enabled);
+    }
+
+    #[test]
+    fn reasoning_survives_discovery_and_explicit_edits_without_guessing_from_ids() {
+        let dir = TempModelsDir::new("reasoning");
+        let mut provider = draft("nan");
+        provider.models = parse_models_response(
+            r#"{"data":[
+            {"id":"a","supports_reasoning":true,"reasoning_effort_levels":["none","high","max"]},
+            {"id":"b","supports_reasoning":false,"supported_parameters":["reasoning_effort"]},
+            {"id":"c","capabilities":{"reasoning":true}},
+            {"id":"d","supported_parameters":["reasoning_effort"]},
+            {"id":"deepseek-v4-flash"}
+        ]}"#,
+        );
+        save_provider(&dir.path(), &provider).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&dir.read()).unwrap();
+        let models = &root["providers"]["nan"]["models"];
+        assert_eq!(models[0]["reasoning"], true);
+        assert_eq!(models[0]["thinkingLevelMap"]["off"], "none");
+        assert_eq!(models[0]["thinkingLevelMap"]["max"], "max");
+        assert_eq!(models[1]["reasoning"], false);
+        assert_eq!(models[2]["reasoning"], true);
+        assert_eq!(models[3]["reasoning"], true);
+        assert!(models[4].get("reasoning").is_none());
+        for flag in [true, false] {
+            let change = serde_json::from_value(serde_json::json!({
+                "provider":"nan", "id":"deepseek-v4-flash", "reasoning":flag,
+                "reasoningEffortLevels":["none", "medium", "xhigh"]
+            }))
+            .unwrap();
+            update_provider_model(&dir.path(), &change).unwrap();
+            let listed = read_provider_models(&dir.path()).unwrap();
+            assert_eq!(listed[0].models[4].reasoning, Some(flag));
+            let saved = written(&dir);
+            let map = &saved["providers"]["nan"]["models"][4]["thinkingLevelMap"];
+            assert_eq!(map["xhigh"], "xhigh");
+            assert!(map["minimal"].is_null());
+        }
+    }
+
+    #[test]
+    fn saving_provider_again_preserves_manual_reasoning_and_level_map() {
+        let dir = TempModelsDir::new("reasoning_map");
+        dir.write(r#"{"providers":{"nan":{"models":[{"id":"model-a","reasoning":true,"thinkingLevelMap":{"minimal":null,"xhigh":"high"}}]}}}"#);
+        save_provider(&dir.path(), &draft("nan")).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&dir.read()).unwrap();
+        let model = &root["providers"]["nan"]["models"][0];
+        assert_eq!(model["reasoning"], true);
+        assert_eq!(
+            model["thinkingLevelMap"],
+            serde_json::json!({"minimal":null,"xhigh":"high"})
+        );
     }
 
     // ── discovery ───────────────────────────────────────────────────────────

@@ -149,6 +149,8 @@ export function resetSubagentCalls(): void {
   subagentSingleCalls = 0;
 }
 
+export async function hibernateSession() { return false; }
+
 export async function liveSessionIds(): Promise<string[]> {
   return [...nextLiveIds];
 }
@@ -159,6 +161,12 @@ export async function loadSessionPreview(): Promise<unknown[] | null> {
 
 export async function saveSessionPreview(): Promise<boolean> {
   return false;
+}
+
+export async function sessionContext() { return null; }
+
+export async function sessionHistoryPage() {
+  return { messages: await sessionTranscript(), before: null };
 }
 
 export async function sessionTranscript(): Promise<unknown[]> {
@@ -268,7 +276,9 @@ export function resetUsageSnapshotCalls(): void {
   usageSnapshotCalls = 0;
 }
 
-export async function getUsageSnapshot(): Promise<unknown> {
+export let usageProgress: ((update: unknown) => void) | undefined;
+export async function getUsageSnapshot(onProgress?: (update: unknown) => void): Promise<unknown> {
+  usageProgress = onProgress;
   usageSnapshotCalls += 1;
   if (usageSnapshotHandler !== null) return usageSnapshotHandler();
   if (usageSnapshotError !== null) throw new Error(usageSnapshotError);

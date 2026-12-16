@@ -26,6 +26,7 @@ import {
 import type { AcpAgentStatus, ShellOutputEvent } from "@/contracts/types";
 import { useI18n } from "@/lib/i18n";
 import { acpPreferences, setAcpPreferences } from "@/lib/preferences";
+import SettingsSwitch from "./SettingsSwitch.vue";
 
 const emit = defineEmits<{
   (e: "signed-in"): void;
@@ -102,18 +103,6 @@ async function saveExtraFlags(agent: AcpAgentStatus): Promise<void> {
   }
 }
 
-function toggleOrchestrateViaNabla(): void {
-  void setAcpPreferences({
-    orchestrateViaNabla: !acpPreferences.value.orchestrateViaNabla,
-  });
-}
-
-function toggleInjectMcpTools(): void {
-  void setAcpPreferences({
-    injectMcpTools: !acpPreferences.value.injectMcpTools,
-  });
-}
-
 async function addCustomAgent(): Promise<void> {
   if (!customName.value.trim() || !customCommand.value.trim()) return;
   savingCustom.value = true;
@@ -139,10 +128,10 @@ async function addCustomAgent(): Promise<void> {
   }
 }
 
-async function toggleEnabled(agent: AcpAgentStatus): Promise<void> {
+async function setEnabled(agent: AcpAgentStatus, enabled: boolean): Promise<void> {
   error.value = null;
   try {
-    agents.value = await acpSetAgentEnabled(agent.id, !agent.enabled);
+    agents.value = await acpSetAgentEnabled(agent.id, enabled);
     emit("signed-in");
   } catch (err) {
     error.value = commandErrorMessage(err);
@@ -254,29 +243,12 @@ onBeforeUnmount(() => {
               {{ t("settings.acp.orchestrateViaNabla.description") }}
             </p>
           </div>
-          <button
-            type="button"
-            role="switch"
-            :aria-checked="acpPreferences.orchestrateViaNabla"
-            :aria-label="t('settings.acp.orchestrateViaNabla')"
-            :class="[
-              'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
-              acpPreferences.orchestrateViaNabla
-                ? 'border-primary/40 bg-primary/15'
-                : 'border-border bg-accent',
-            ]"
-            @click="toggleOrchestrateViaNabla"
-          >
-            <span
-              :class="[
-                'size-3.5 rounded-full transition-transform',
-                acpPreferences.orchestrateViaNabla
-                  ? 'translate-x-4.5 bg-primary'
-                  : 'translate-x-0.5 bg-muted-foreground',
-              ]"
-              aria-hidden="true"
-            />
-          </button>
+          <SettingsSwitch
+            class="mt-0.5"
+            :label="t('settings.acp.orchestrateViaNabla')"
+            :checked="acpPreferences.orchestrateViaNabla"
+            @update:checked="void setAcpPreferences({ orchestrateViaNabla: $event })"
+          />
         </div>
 
         <div class="flex items-start justify-between gap-4 py-2.5 first:pt-0 last:pb-0">
@@ -288,29 +260,12 @@ onBeforeUnmount(() => {
               {{ t("settings.acp.injectMcpTools.description") }}
             </p>
           </div>
-          <button
-            type="button"
-            role="switch"
-            :aria-checked="acpPreferences.injectMcpTools"
-            :aria-label="t('settings.acp.injectMcpTools')"
-            :class="[
-              'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
-              acpPreferences.injectMcpTools
-                ? 'border-primary/40 bg-primary/15'
-                : 'border-border bg-accent',
-            ]"
-            @click="toggleInjectMcpTools"
-          >
-            <span
-              :class="[
-                'size-3.5 rounded-full transition-transform',
-                acpPreferences.injectMcpTools
-                  ? 'translate-x-4.5 bg-primary'
-                  : 'translate-x-0.5 bg-muted-foreground',
-              ]"
-              aria-hidden="true"
-            />
-          </button>
+          <SettingsSwitch
+            class="mt-0.5"
+            :label="t('settings.acp.injectMcpTools')"
+            :checked="acpPreferences.injectMcpTools"
+            @update:checked="void setAcpPreferences({ injectMcpTools: $event })"
+          />
         </div>
       </div>
     </section>
@@ -475,15 +430,12 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex shrink-0 items-center gap-1.5">
-              <Button
+              <SettingsSwitch
                 v-if="agent.installed"
-                :variant="agent.enabled ? 'default' : 'secondary'"
-                size="sm"
-                class="h-7 text-xs"
-                @click="toggleEnabled(agent)"
-              >
-                {{ agent.enabled ? t("settings.acp.enabled") : t("settings.acp.enable") }}
-              </Button>
+                :label="t('settings.acp.enableAgent', { name: agent.name })"
+                :checked="agent.enabled"
+                @update:checked="void setEnabled(agent, $event)"
+              />
               <Button
                 v-if="agent.installed"
                 variant="outline"

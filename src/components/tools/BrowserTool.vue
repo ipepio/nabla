@@ -58,25 +58,10 @@
 // list the bridge publishes). The pane says so in the footer rather than implying
 // a capability that does not exist.
 //
-// TEARDOWN — a view lives as long as this pane is DRAWN, and the two reasons it
-// stops being drawn are not the same thing. The drawer keeps every tab's body
-// mounted and only shows the active one (`v-show` in `ToolTabs.vue`) so a terminal
-// keeps its shell; a child webview cannot be hidden that way, because it floats
-// above the HTML and would keep painting over whatever tab is on screen. So the
-// pane receives `active` (its tab is drawn) and `visible` (the drawer is on
-// screen):
-//
-//   - tab not drawn (`active === false`): every view is CLOSED when the tab leaves
-//     the screen and the page tab is rebuilt when it comes back. A tab switch is
-//     the human saying they are looking at something else, and a fresh page for
-//     each tab is what keeps four tabs from holding four live pages. A popup open
-//     at that moment goes with its page: an interrupted sign-in is closed, not
-//     resurrected into a tab nobody asked for;
-//   - drawer collapsed (`visible === false`): every view is HIDDEN, never closed.
-//     `embed_set_visible` is the platform's own switch, so the drawer reopening
-//     restores the SAME page — document, history, scroll position and login — over
-//     a re-measured rect. Closing it here is exactly the bug this pane used to
-//     carry one level up: collapsing the drawer restarted every tool.
+// PARKING — HTML visibility cannot hide a native child. An inactive drawer tab,
+// collapsed drawer, modal or hidden host document parks layout work and hides
+// the view natively. The engine can throttle rendering without losing forms,
+// authentication, MCP access or the opener relationship of a popup.
 //
 // Everything else follows the component: unmount closes every view (closing the
 // pane, quitting), a workspace switch closes them and rebuilds the page, and a
@@ -133,13 +118,12 @@ import {
   type BrowserTabState,
 } from "./browser-tabs";
 import BrowserTabs from "./BrowserTabs.vue";
+import { browserActivity, visibilityRequests } from "./browser-activity";
 
 const props = defineProps<{
   workspace: WorkspaceInfo | null;
   /**
-   * This pane's tab is the drawn one. `false` closes the child webviews (they
-   * cannot be hidden) and `true` builds the page again; absent means "drawn", so a
-   * pane that does not know about tabs still works.
+   * Whether this tab is drawn. Inactive tabs keep their native documents.
    */
   active?: boolean;
   /**
@@ -150,33 +134,9 @@ const props = defineProps<{
   visible?: boolean;
 }>();
 
-/** Whether this pane should have live views right now (see the teardown note). */
-const drawn = computed(() => props.active !== false);
-
-/**
- * True when any modal/dialog overlay is open above the main webview (Settings,
- * CommandPalette, AlertDialog, etc.). A native child webview floats above all
- * HTML/CSS z-index layers, so it must be hidden while any modal is open.
- */
-const overlayActive = ref(false);
-const OVERLAY_SELECTOR =
-  '[role="dialog"], [role="alertdialog"], [data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"]';
-
-function refreshOverlayState(): void {
-  if (disposed || typeof document === "undefined") return;
-  overlayActive.value = document.querySelector(OVERLAY_SELECTOR) !== null;
-}
-
-/** Whether the drawer is on screen and not covered by a modal dialog. */
-const shown = computed(() => props.visible !== false && !overlayActive.value);
-
-/**
- * Whether this pane's native child webviews should be visible right now:
- * true only when the Browser drawer tab is active, the drawer is open, and no
- * modal dialog is above it. Switching to Files/Changes/Document/Terminal hides
- * the webviews natively instead of closing them, preserving all open tabs.
- */
-const surfaceVisible = computed(() => drawn.value && shown.value);
+const activity = browserActivity(() => props.active !== false && props.visible !== false);
+const surfaceVisible = activity.active;
+const visibility = visibilityRequests(embedSetVisible);
 
 /** Maximum tabs + popups matching `MAX_VIEWS` in `src-tauri/src/embed.rs`. */
 const MAX_BROWSER_TABS = 16;
@@ -394,7 +354,6 @@ let sentRect: PaneRect | null = null;
 let sentRectView: string | null = null;
 
 let resizeObserver: ResizeObserver | null = null;
-let overlayObserver: MutationObserver | null = null;
 let reconcileTimer: number | null = null;
 const RECONCILE_MS = 1000;
 
@@ -484,6 +443,7 @@ function urlTo(viewId: string, url: string): void {
 
 /** Forgets everything known about one view. */
 function urlForget(viewId: string): void {
+  visibility.forget(viewId);
   if (urls.value[viewId] === undefined) return;
   const next = { ...urls.value };
   delete next[viewId];
@@ -631,7 +591,7 @@ function sameRect(a: PaneRect, b: PaneRect): boolean {
  * resize reached the platform only if the timing happened to line up.
  */
 function scheduleBounds(): void {
-  if (disposed) return;
+  if (disposed || !surfaceVisible.value) return;
   scheduleFrame();
   scheduleSettle();
 }
@@ -710,7 +670,7 @@ function onLayoutSignal(): void {
 
 /** Samples the rect while a transition runs, so the drawn view follows it. */
 function burstTick(): void {
-  if (disposed) {
+  if (disposed || !surfaceVisible.value) {
     burstTimer = null;
     return;
   }
@@ -758,17 +718,6 @@ function watchLayout(): void {
       resizeObserver.observe(document.documentElement);
     }
   }
-  if (typeof MutationObserver !== "undefined" && document.body !== null) {
-    // Modal portals (Reka Dialog / AlertDialog / CommandPalette) mount as direct
-    // children of `document.body`; observing `subtree: false` avoids running
-    // `querySelector` on every chat streaming text mutation.
-    overlayObserver = new MutationObserver(refreshOverlayState);
-    overlayObserver.observe(document.body, {
-      childList: true,
-      subtree: false,
-    });
-    refreshOverlayState();
-  }
   // Lightweight position-drift reconciliation: catches layout shifts that move
   // `bodyEl` without resizing it (e.g. toggling the left sidebar, dock splits,
   // or responsive CSS breakpoints). Zero IPC cost when nothing moved.
@@ -800,10 +749,8 @@ function unwatchLayout(): void {
     resizeObserver.disconnect();
     resizeObserver = null;
   }
-  if (overlayObserver !== null) {
-    overlayObserver.disconnect();
-    overlayObserver = null;
-  }
+  burstEnds = 0;
+  boundsAgain = false;
   if (reconcileTimer !== null) {
     window.clearInterval(reconcileTimer);
     reconcileTimer = null;
@@ -878,7 +825,7 @@ async function adoptPendingPopups(): Promise<void> {
 /** Hides one view without closing it; a view that is gone is forgotten instead. */
 async function hideView(viewId: string): Promise<void> {
   try {
-    await embedSetVisible(viewId, false);
+    await visibility.set(viewId, false);
   } catch (cause) {
     if (!disposed && isDeadView(cause)) forgetView(viewId);
   }
@@ -946,11 +893,12 @@ async function placeAndShow(viewId: string): Promise<void> {
   }
   if (stale()) return;
   try {
-    await embedSetVisible(viewId, true);
-    // If a hide/close raced while `embedSetVisible(true)` was in flight,
-    // immediately hide it again so the view never stays stuck on screen.
+    await visibility.set(viewId, true);
     if (stale()) {
-      void hideView(viewId);
+      // A newer placement of this same tab may already be visible.
+      if (!disposed && (!surfaceVisible.value || activeViewId.value !== viewId)) {
+        void hideView(viewId);
+      }
       return;
     }
     shownView = viewId;
@@ -973,9 +921,8 @@ async function hideAllViews(): Promise<void> {
   shownView = null;
   sentRect = null;
   sentRectView = null;
-  for (const id of ids) {
-    await hideView(id);
-  }
+  // Enqueue every hide before a rapid wake can enqueue the next show.
+  await Promise.all(ids.map(hideView));
 }
 
 /**
@@ -1022,6 +969,7 @@ async function createTab(initialTarget: string = START_URL): Promise<void> {
       void embedClose(id).catch(() => {});
       return;
     }
+    if (!surfaceVisible.value) void hideView(id);
     const initialUrl = await embedUrl(id).catch(() => initialTarget);
     if (disposed) {
       void embedClose(id).catch(() => {});
@@ -1077,6 +1025,7 @@ async function closeAllViews(): Promise<void> {
   const pages = tabs.value.tabs.filter((tab) => !isPopupTab(tab)).map((t) => t.id);
   const popups = tabs.value.tabs.filter(isPopupTab).map((t) => t.id);
   tabs.value = emptyTabs();
+  visibility.clear();
   urls.value = {};
   shownView = null;
   sentRect = null;
@@ -1177,7 +1126,6 @@ async function control(script: string): Promise<void> {
 
 /** Subscribes to the streams this pane needs, then builds the page view. */
 async function start(): Promise<void> {
-  watchLayout();
   try {
     const offNav = await subscribeEmbedNav(handleNav);
     if (disposed) {
@@ -1198,7 +1146,7 @@ async function start(): Promise<void> {
       });
     }
   }
-  await createTab();
+  if (!disposed) activity.start();
 }
 
 /**
@@ -1264,16 +1212,16 @@ watch(
   (visible) => {
     if (disposed) return;
     if (!visible) {
-      cancelFrame();
+      unwatchLayout();
       if (hasTabs.value) {
         debugLog(`browser pane: hiding ${tabs.value.tabs.length} view(s)`);
         void hideAllViews();
       }
       return;
     }
+    watchLayout();
     sentRect = null;
     sentRectView = null;
-    cancelFrame();
     if (!hasTabs.value) {
       void createTab();
       return;
@@ -1291,6 +1239,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  activity.stop();
   unwatchLayout();
   if (unsubscribeNav !== null) {
     unsubscribeNav();

@@ -6,6 +6,7 @@
  * runtime intact while giving Arch a proper pacman package with Arch metadata.
  */
 import { spawnSync } from "node:child_process";
+import { packagedAuthStyles } from "./auth-theme.mjs";
 import {
   copyFileSync,
   existsSync,
@@ -48,8 +49,8 @@ provides=('nabla')
 conflicts=('nabla')
 options=('!strip' '!debug')
 PKGEXT='.pkg.tar.zst'
-source=('nabla.deb')
-sha256sums=('SKIP')
+source=('nabla.deb' 'install-arch-update')
+sha256sums=('SKIP' 'SKIP')
 
 prepare() {
   bsdtar -xf "$srcdir/nabla.deb" -C "$srcdir"
@@ -62,6 +63,8 @@ package() {
     exit 1
   fi
   bsdtar -xf "\${data_archives[0]}" -C "$pkgdir"
+  install -Dm755 "$srcdir/install-arch-update" "$pkgdir/usr/lib/nabla/install-arch-update"
+${packagedAuthStyles()}
 }
 `;
 }
@@ -80,6 +83,8 @@ export function containerScript(version) {
     `test -f ${BASE_DIR}/pkg/${pkgfile}`,
     `bsdtar -tf ${BASE_DIR}/pkg/${pkgfile} | grep 'usr/bin/nabla$' >/dev/null`,
     `bsdtar -tf ${BASE_DIR}/pkg/${pkgfile} | grep 'pi-runtime/bin/node$' >/dev/null`,
+    `bsdtar -tf ${BASE_DIR}/pkg/${pkgfile} | grep 'usr/lib/nabla/install-arch-update$' >/dev/null`,
+    `bsdtar -tf ${BASE_DIR}/pkg/${pkgfile} | grep 'usr/share/nabla/auth/askpass-dark.ad$' >/dev/null`,
     `bsdtar -xOf ${BASE_DIR}/pkg/${pkgfile} .PKGINFO | grep -x 'pkgname = nabla-bin' >/dev/null`,
     `bsdtar -xOf ${BASE_DIR}/pkg/${pkgfile} .PKGINFO | grep -Fx 'pkgver = ${pkgver}-1' >/dev/null`,
     `bsdtar -xOf ${BASE_DIR}/pkg/${pkgfile} .PKGINFO | grep -x 'arch = ${ARCH}' >/dev/null`,
@@ -120,6 +125,7 @@ async function main() {
   mkdirSync(pkgDir, { recursive: true });
   try {
     copyFileSync(debPath, join(pkgDir, "nabla.deb"));
+    copyFileSync(new URL("./install-arch-update", import.meta.url), join(pkgDir, "install-arch-update"));
     writeFileSync(join(pkgDir, "PKGBUILD"), renderPkgbuild(version), "utf8");
     const result = spawnSync(
       "docker",

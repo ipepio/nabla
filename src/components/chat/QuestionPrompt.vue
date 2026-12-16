@@ -23,6 +23,8 @@
 import { computed, nextTick, onMounted, ref } from "vue";
 import { ArrowUpIcon, MessageCircleQuestionIcon } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
+import AdminApproval from "./AdminApproval.vue";
+import { adminCommand } from "./admin-command";
 import { Input } from "@/components/ui/input";
 import type { UiAnswer } from "@/contracts/types";
 import { t } from "@/lib/i18n";
@@ -55,6 +57,8 @@ const emit = defineEmits<{
   (e: "next"): void;
   (e: "previous"): void;
 }>();
+
+const command = computed(() => adminCommand(props.question));
 
 /** The question itself, falling back to what it was asking about. */
 const headline = computed(() => {
@@ -230,9 +234,20 @@ onMounted(focusOwnControl);
 </script>
 
 <template>
-  <!-- Same card the composer draws, in the same place: the question is not a new
-       surface, it is what the input row becomes while the agent waits. -->
+  <AdminApproval
+    v-if="command !== null"
+    :command="command"
+    :busy="busy"
+    :max-width="maxWidth"
+    :position="position"
+    :total="total"
+    @allow="!busy && emit('answer', { confirmed: true })"
+    @cancel="!busy && emit('cancel')"
+    @next="emit('next')"
+    @previous="emit('previous')"
+  />
   <div
+    v-else
     ref="root"
     class="mx-auto w-full min-w-0 rounded-2xl border border-border bg-card/60 shadow-sm outline-none focus-visible:border-ring"
     :style="{ maxWidth: `${maxWidth}px`, minWidth: `${COMPOSER_MIN_WIDTH}px` }"

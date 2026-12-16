@@ -10,9 +10,14 @@
  *
  * One row per model edits what pi reads for it: the name, the context window, the
  * max output tokens, the input and output cost, the input modalities (`text`,
- * `image`) and the `enabled` mark (L3: disabling keeps the entry in the file, it
- * never deletes it). A provider with no models in the file says so and offers
- * nothing else — new models come from the custom-provider form's discovery.
+ * `image`), the `enabled` mark (L3: disabling keeps the entry in the file, it
+ * never deletes it) and the reasoning capability. Reasoning is tri-state in the
+ * draft: `true`, `false`, or `null` when the file carries no declaration. The
+ * switch shows `null` as off, but an untouched `null` travels back as `null` so
+ * saving another field never invents an explicit `false`. Like every row field
+ * except "Show in picker" it is written only by Save. A provider with no models
+ * in the file says so and offers nothing else — new models come from the
+ * custom-provider form's discovery.
  *
  * The whole surface is built on the frozen contract: `list_provider_models` for
  * the read (through the shared store, `src/lib/provider-models.ts`, so the chat's
@@ -92,6 +97,7 @@ import type {
 } from "@/contracts/types";
 import { useI18n } from "@/lib/i18n";
 import { loadProviderModels, providerModelsError } from "@/lib/provider-models";
+import SettingsSwitch from "./SettingsSwitch.vue";
 
 /** The provider this editor is about: the dialog hands over its own row. */
 interface ModelsTarget {
@@ -132,6 +138,8 @@ interface ModelDraft {
   inputCost: string;
   outputCost: string;
   modalities: { text: boolean; image: boolean };
+  /** `null` is "no declaration in the file", distinct from an explicit `false`. */
+  reasoning: boolean | null;
   enabled: boolean;
 }
 
@@ -145,6 +153,7 @@ interface ModelRow {
    * the row travels in the Save draft.
    */
   hidden: boolean;
+  reasoningEnabled: boolean;
   draft: ModelDraft;
 }
 
@@ -172,6 +181,9 @@ const removing = ref(false);
 
 /** S5: what the endpoint answered, narrowed to the models the file does not list. */
 const discovered = ref<ModelOption[]>([]);
+// Keep the endpoint's ladder separate from the add checklist and from drafts.
+// A configured model only imports it when the human enables reasoning and saves.
+const detectedLevels = ref(new Map<string, string[]>());
 /** One tick per discovered model, keyed by id; only the unconfigured ones exist here. */
 const selected = ref<Record<string, boolean>>({});
 const discovering = ref(false);
@@ -242,6 +254,7 @@ function draftOf(model: ProviderModel): ModelDraft {
       text: model.modalities.includes("text"),
       image: model.modalities.includes("image"),
     },
+    reasoning: model.reasoning ?? null,
     enabled: model.enabled,
   };
 }
@@ -282,6 +295,7 @@ async function load(syncedModelId: string | null = null, silent = false) {
         // Rust defaults a missing mark to `false`, so an answer from a build
         // that predates it reads as offered.
         hidden: model.hidden === true,
+        reasoningEnabled: model.reasoning === true,
         draft: draftOf(model),
       };
       if (model.id === syncedModelId) return fresh;
@@ -346,6 +360,10 @@ async function handleSave(row: ModelRow) {
       inputCost: numbers.inputCost,
       outputCost: numbers.outputCost,
       modalities: modalitiesOf(row.draft),
+      reasoning: row.draft.reasoning,
+      reasoningEffortLevels: row.draft.reasoning && !row.reasoningEnabled
+        ? detectedLevels.value.get(row.id)
+        : undefined,
       enabled: row.draft.enabled,
     });
     await load(row.id, true);
@@ -379,8 +397,16 @@ async function handleDiscover() {
   }
   discovering.value = true;
   error.value = null;
+  detectedLevels.value.clear();
+  const providerId = props.provider.id;
   try {
-    const options = await discoverProviderModels(props.provider.id);
+    const options = await discoverProviderModels(providerId);
+    if (providerId !== props.provider.id) return;
+    for (const option of options) {
+      if (option.reasoning && option.reasoningEffortLevels?.length) {
+        detectedLevels.value.set(option.id, option.reasoningEffortLevels);
+      }
+    }
     const configured = new Set(models.value.map((row) => row.id));
     const fresh = options.filter((option) => !configured.has(option.id));
     discovered.value = fresh;
@@ -441,6 +467,8 @@ async function handleAddDiscovered() {
         inputCost: model.inputCost ?? null,
         outputCost: model.outputCost ?? null,
         modalities: model.modalities ?? [],
+        reasoning: model.reasoning ?? null,
+        reasoningEffortLevels: model.reasoningEffortLevels,
         enabled: true,
       });
       configured.add(model.id);
@@ -536,6 +564,8 @@ const removalText = computed(() => {
 watch(
   () => props.provider.id,
   () => {
+    models.value = [];
+    detectedLevels.value.clear();
     discovered.value = [];
     selected.value = {};
     discoveryRan.value = false;
@@ -616,29 +646,10 @@ watch(
                 <span class="text-xs text-muted-foreground">
                   {{ t("settings.providers.modelsEditor.enabled") }}
                 </span>
-                <button
-                  type="button"
-                  role="switch"
-                  :aria-checked="row.draft.enabled"
-                  :aria-label="
-                    t('settings.providers.modelsEditor.enabledFor', {
-                      model: row.id,
-                    })
-                  "
-                  :class="[
-                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
-                    row.draft.enabled ? 'bg-primary' : 'bg-input',
-                  ]"
-                  @click="row.draft.enabled = !row.draft.enabled"
-                >
-                  <span
-                    :class="[
-                      'size-4 rounded-full bg-background shadow-sm transition-transform',
-                      row.draft.enabled ? 'translate-x-4.5' : 'translate-x-0.5',
-                    ]"
-                    aria-hidden="true"
-                  />
-                </button>
+                <SettingsSwitch
+                  v-model:checked="row.draft.enabled"
+                  :label="t('settings.providers.modelsEditor.enabledFor', { model: row.id })"
+                />
               </div>
 
               <!-- Nabla's own mark, so it needs no writable entry in pi's files
@@ -649,30 +660,12 @@ watch(
                 <span class="text-xs text-muted-foreground">
                   {{ t("settings.providers.modelsEditor.showInPicker") }}
                 </span>
-                <button
-                  type="button"
-                  role="switch"
-                  :aria-checked="!row.hidden"
-                  :aria-label="
-                    t('settings.providers.modelsEditor.showInPickerFor', {
-                      model: row.id,
-                    })
-                  "
+                <SettingsSwitch
+                  :label="t('settings.providers.modelsEditor.showInPickerFor', { model: row.id })"
+                  :checked="!row.hidden"
                   :disabled="hiddenBusy !== null || busy !== null || removing"
-                  :class="[
-                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50',
-                    row.hidden ? 'bg-input' : 'bg-primary',
-                  ]"
-                  @click="toggleHidden(row)"
-                >
-                  <span
-                    :class="[
-                      'size-4 rounded-full bg-background shadow-sm transition-transform',
-                      row.hidden ? 'translate-x-0.5' : 'translate-x-4.5',
-                    ]"
-                    aria-hidden="true"
-                  />
-                </button>
+                  @update:checked="void toggleHidden(row)"
+                />
               </div>
             </div>
           </div>
@@ -744,6 +737,39 @@ watch(
               />
               {{ t("settings.providers.modelsEditor.modality.image") }}
             </label>
+          </div>
+
+          <!-- Reasoning is pi's declaration, so only a configured row gets it
+               and only Save writes it. The switch reads an absent declaration
+               (`null`) as off, while leaving it `null` in the draft unless the
+               human flips it. -->
+          <div v-if="!isCatalog(row)" class="space-y-1">
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs font-medium">
+                {{ t("settings.providers.modelsEditor.reasoning") }}
+              </span>
+              <SettingsSwitch
+                :label="
+                  t('settings.providers.modelsEditor.reasoningFor', {
+                    model: row.id,
+                  })
+                "
+                :aria-describedby="fieldId(row.id, 'reasoning-hint')"
+                :checked="row.draft.reasoning === true"
+                @update:checked="row.draft.reasoning = $event"
+              />
+            </div>
+            <p
+              :id="fieldId(row.id, 'reasoning-hint')"
+              class="text-xs text-muted-foreground"
+            >
+              {{ t("settings.providers.modelsEditor.reasoningHint") }}
+              <template v-if="!row.reasoningEnabled && detectedLevels.has(row.id)">
+                {{ t("settings.providers.modelsEditor.detectedLevels", {
+                  levels: detectedLevels.get(row.id)?.join(", ") ?? "",
+                }) }}
+              </template>
+            </p>
           </div>
 
           <!-- A catalogue row has no actions at all: nothing here writes pi's

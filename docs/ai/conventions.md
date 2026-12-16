@@ -19,7 +19,8 @@ the rules in [AGENTS.md](../../AGENTS.md), report the conflict instead of extend
 - Async functions used from templates are `void`-called or awaited deliberately; keep loading flags in
   `try/finally` so a failure cannot leave the UI stuck as busy.
 - Validate before side effects: `handleAddWorkspace` rejects an empty path before calling the command.
-- Imports of Vuetify components are per-SFC (`vuetify/components`), matching `src/App.vue`.
+- Import the shadcn-vue components each SFC uses from `@/components/ui/*`. Check
+  [component architecture](component-architecture.md) before introducing a shared component.
 
 ## Theming and branding
 

@@ -1,7 +1,7 @@
 // Shared provider-quota and local-usage snapshot (CodexBar-style usage popover).
 //
 // The snapshot is expensive to produce: Rust scans every recent session JSONL
-// file and queries each configured/subscription provider over HTTP. Re-running
+// file and queries providers via HTTP or the enabled ACP CLIs. Re-running
 // that scan every time the popover opens made opening it slow and repeated the
 // same work across the header and the empty-state corner control. So the state
 // lives here at module scope, like `provider-models.ts` and `mcp-servers.ts`:
@@ -31,6 +31,15 @@ export const USAGE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
 /** The last good snapshot, or `null` before the first successful answer. */
 export const usageSnapshot = ref<UsageSnapshot | null>(null);
+
+/** Runtime ids, not model families, identify the source of a quota. A ChatGPT
+ * plan, Codex, and an ACP login can all belong to different accounts. */
+export function usageForProvider(snapshot: UsageSnapshot | null, id: string | null | undefined) {
+  return {
+    quota: snapshot?.quotas.find((quota) => quota.providerId === id) ?? null,
+    local: snapshot?.local.filter((row) => row.provider === id) ?? [],
+  };
+}
 
 /** A read is on its way; surfaces show progress without blanking the snapshot. */
 export const usageLoading = ref(false);
@@ -112,12 +121,30 @@ function startRead(): Promise<UsageSnapshot | null> {
   usageLoading.value = true;
   usageError.value = null;
 
-  const promise = getUsageSnapshot()
+  const previous = usageSnapshot.value;
+  let local = previous;
+  let accepting = true;
+  const received = new Map(previous?.quotas.map((q) => [q.providerId, q]));
+  const promise = getUsageSnapshot((update) => {
+    if (!accepting || readGeneration !== generation) return;
+    if (update.kind === "local") {
+      local = update.data;
+      for (const q of local.quotas) received.set(q.providerId, q);
+    } else {
+      received.set(update.data.providerId, update.data);
+    }
+    if (!local) return;
+    // Do not age a prior window repeatedly as independent replies arrive.
+    usageSnapshot.value = mergePartialFailure(previous, {
+      ...local, quotas: [...received.values()],
+    }).snapshot;
+  })
     .then((snapshot) => {
+      accepting = false;
       // A newer epoch (account/config invalidation) already replaced this read:
       // its answer describes the previous state and must not land.
       if (readGeneration !== generation) return usageSnapshot.value;
-      const merged = mergePartialFailure(usageSnapshot.value, snapshot);
+      const merged = mergePartialFailure(previous, snapshot);
       usageSnapshot.value = merged.snapshot;
       usageError.value = merged.error;
       usageStale.value = merged.error !== null;
@@ -125,6 +152,7 @@ function startRead(): Promise<UsageSnapshot | null> {
       return merged.snapshot;
     })
     .catch((cause: unknown) => {
+      accepting = false;
       if (readGeneration !== generation) return usageSnapshot.value;
       // Keep the previous snapshot on screen; a transient failure is not proof
       // that the previous usage data stopped existing.

@@ -13,8 +13,8 @@ Run from the repository root unless the table says otherwise.
 | Node tests | `node --test tests/` | Pure modules and composables; Node strips the types, no test framework is a dependency |
 | Desktop app | `npm run tauri dev` | Starts Vite on port 1420 and opens the window; needs a GUI session |
 | Rust tests | `cd src-tauri && cargo test` | In-module `#[cfg(test)]` tests; no network, temp dirs per test. The PDF tests that need real extraction skip (with a note) when `pdftotext` is not installed; the argv, timeout, bounds and page-splitting tests run everywhere |
-| Rust lint | `cd src-tauri && cargo clippy` | Clean at the time of writing |
-| Rust lint, all targets | `cd src-tauri && cargo clippy --all-targets` | One pre-existing test-only warning (`settings.rs`), see project status F3 |
+| Rust lint | `cd src-tauri && cargo clippy` | Compare warnings with the working-tree baseline, including moved code. |
+| Rust lint, all targets | `cd src-tauri && cargo clippy --all-targets` | Includes test-only warnings; distinguish these from the production gate. |
 
 If `cargo` is missing from `PATH`, load the toolchain with `source "$HOME/.cargo/env"`.
 Never install dependencies, add a test runner or upgrade the toolchain on your own initiative.
@@ -56,13 +56,12 @@ and stays manual until GUI automation exists.
 ## Not covered yet
 
 - Typed command errors: no contract on either side, so only message text can be asserted (F1).
-- Frontend component tests: no runner mounts Vue components (F2). The Node suite covers pure modules
-  and composables; rendered behavior is checked by `vue-tsc` and manual passes.
-- Frontend unit tests: `node --test tests/` runs the pure modules (no framework is a dependency);
-  Vue components and composables still rest on `vue-tsc` and a manual pass.
-- End-to-end desktop automation and CI: absent; nothing enforces these checks automatically.
-- Runtime behavior: covered by fake `pi` scripts that emit known NDJSON (see the `FAKE_*_PI` scripts in
-  `src-tauri/src/commands.rs`); a real pi binary and the network never run in tests.
+- Rendered Vue and native windows: the Node suite covers pure modules, composables and selected
+  setup functions with Vue's DOM-free renderer (`tests/chat-panel-switch.test.ts` and
+  `tests/settings-form.test.ts`). It cannot verify layout, browser visibility, focus or keyboard routing.
+- Runtime integration: fake Pi scripts in `src-tauri/src/commands/tests.rs` and `process/tests.rs`
+  emit known NDJSON. The extension tests stub the SDK. Neither proves a real provider round trip.
+  See the [refactor matrix](refactor-review.md#regression-matrix) for required scenarios.
 
 ## Evidence report
 

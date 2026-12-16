@@ -31,9 +31,12 @@ import {
   fsResolveEntry,
   subscribeDocOpen,
   subscribeDrawerOpenTool,
+  subscribeTerminalTarget,
+  replyTerminalTarget,
   subscribeEmbedNeedView,
 } from "./contracts/commands";
-import type { SessionSummary, WorkspaceInfo } from "./contracts/types";
+import type { SessionSummary, TerminalTargetRequest, WorkspaceInfo } from "./contracts/types";
+import { resolveTerminal } from "./components/tools/terminal-target";
 import { setWebviewZoom } from "./contracts/window";
 import { getAppVersion } from "./contracts/app";
 import { t } from "./lib/i18n";
@@ -280,12 +283,24 @@ async function openDrawerTool(tool: string, path?: string | null): Promise<void>
     await openBrowserPane();
     return;
   }
-  if (tool === "terminal" || tool === "files") {
+  if (tool === "files") {
     if (!isToolEnabled(tool)) return;
     toolsOpen.value = true;
     await nextTick();
     openTool(tool, activeWorkspace.value, enabledTools.value);
   }
+}
+
+async function routeTerminal(request: TerminalTargetRequest): Promise<void> {
+  const workspace = activeWorkspace.value;
+  const chat = drawerSessionId.value;
+  const reply = await resolveTerminal(
+    request, workspace, enabledTools.value,
+    () => { toolsOpen.value = true; },
+    () => !disposed && toolsOpen.value && !paletteOpen.value && isToolEnabled("terminal") &&
+      activeWorkspace.value?.id === workspace?.id && drawerSessionId.value === chat,
+  ).catch(() => null);
+  await replyTerminalTarget(request.requestId, reply).catch(() => false);
 }
 
 /** Creates a transparent scratch `.md` doc and opens it in the right drawer. */
@@ -303,6 +318,7 @@ async function handleNewDocument(): Promise<void> {
 let unsubscribeNeedView: (() => void) | null = null;
 let unsubscribeDocOpen: (() => void) | null = null;
 let unsubscribeDrawerOpenTool: (() => void) | null = null;
+let unsubscribeTerminalTarget: (() => void) | null = null;
 /** Set on unmount: a subscribe that answers afterwards releases itself. */
 let disposed = false;
 
@@ -383,20 +399,23 @@ onMounted(() => {
 
 onMounted(async () => {
   document.addEventListener("keydown", onZoomKeydown);
-  const [offNeedView, offDocOpen, offDrawerOpenTool] = await Promise.all([
+  const [offNeedView, offDocOpen, offDrawerOpenTool, offTerminalTarget] = await Promise.all([
     subscribeEmbedNeedView(() => void openBrowserPane()),
     subscribeDocOpen(({ path }) => void openDocumentPane(path)),
     subscribeDrawerOpenTool(({ tool, path }) => void openDrawerTool(tool, path)),
+    subscribeTerminalTarget(request => void routeTerminal(request)),
   ]);
   if (disposed) {
     offNeedView();
     offDocOpen();
     offDrawerOpenTool();
+    offTerminalTarget();
     return;
   }
   unsubscribeNeedView = offNeedView;
   unsubscribeDocOpen = offDocOpen;
   unsubscribeDrawerOpenTool = offDrawerOpenTool;
+  unsubscribeTerminalTarget = offTerminalTarget;
 });
 
 onBeforeUnmount(() => {
@@ -408,6 +427,8 @@ onBeforeUnmount(() => {
   unsubscribeDocOpen = null;
   unsubscribeDrawerOpenTool?.();
   unsubscribeDrawerOpenTool = null;
+  unsubscribeTerminalTarget?.();
+  unsubscribeTerminalTarget = null;
 });
 </script>
 

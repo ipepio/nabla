@@ -1,0 +1,16 @@
+#!/usr/bin/bash -p
+# Root-owned, mode 0755, not setuid. Only launched with explicit OS approval.
+# stdin is an already-open package, never a path for root to follow. Copy and
+# verify again in a private directory to avoid a swap during the auth prompt.
+set -euo pipefail
+export PATH=/usr/bin LC_ALL=C
+umask 077
+[[ $EUID == 0 && $# == 1 && $1 =~ ^[0-9a-f]{64}$ ]] || exit 2
+stage=$(/usr/bin/mktemp -d /var/tmp/nabla-install.XXXXXXXXXX)
+package=$stage/nabla.pkg.tar.zst
+trap '/usr/bin/rm -f -- "$package"; /usr/bin/rmdir -- "$stage"' EXIT
+/usr/bin/head -c 536870913 > "$package"
+[[ $(/usr/bin/stat -c %s -- "$package") -le 536870912 ]] || exit 3
+printf '%s  %s\n' "$1" "$package" | /usr/bin/sha256sum --check --status -
+[[ $(/usr/bin/pacman -Qpq -- "$package") == nabla-bin ]] || exit 4
+/usr/bin/pacman -U --noconfirm --needed -- "$package" </dev/null

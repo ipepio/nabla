@@ -1,61 +1,51 @@
 # Project status and evidence
 
-Observed state of the repository. Anything not verified here is unknown, not “probably fine”.
-Product definition lives in the local `.docs/`; this file tracks the versioned codebase.
+This is a handoff, not a release manifest. Check `git status -sb` and the working tree before
+continuing. The product definition stays local in `.docs/`. For work placement use the
+[ownership map](module-ownership.md); for checks use [verification](verification.md).
 
-## Baseline
+## Observed baseline — module split and desktop relaunch, 0.4.15 working tree
 
-| Area | Status | Evidence |
-| --- | --- | --- |
-| Foundation (shell + store) | Done | `odd/tasks/nabla-foundation.md` T1–T8 `done`, commits `99badca`, `2ff6848`, `a052b57`, `5380f84` |
-| Rust tests | Passing (12) | `cargo test` in `src-tauri`: 12 passed, 0 failed |
-| Rust lint | Passing | `cargo clippy` in `src-tauri`: no warnings |
-| Frontend gate | Passing | `npm run build`: `vue-tsc --noEmit` + `vite build` succeed |
-| Theming baseline | Modules in place, not yet wired | `src/lib/theme.ts` (env → CSS variables, self-applies on import) and `src/lib/brand.ts` (single brand module); tokens `--tertiary`, `--success`, `--warning` in `src/assets/index.css`. No `main.ts` import yet — a follow-up task wires it. Decision: ADR 0009 |
-| pi runtime (headless spawn) | Not implemented | `odd/tasks/pi-runtime.md`: R1–R5 all `pending` |
-| Frontend tests | Absent | No runner in `package.json`, no test script, no `vitest` |
-| GUI acceptance | Not automated | Opening the window is manual (`npm run tauri dev`) |
-| CI | Absent | No workflow files in the repository |
+| Area | Evidence |
+| --- | --- |
+| Foundation | `src/App.vue`, `src-tauri/src/lib.rs`, `store.rs` and `settings.rs`. See `odd/tasks/nabla-foundation.md`. |
+| Theming | `src/lib/appearance.ts` uses `theme.ts`; brand paths come from `brand.ts`. The UI uses shadcn-vue and Tailwind v4. See [ADR 0009](../adr/0009-configurable-theme-tokens.md). |
+| Runtime | `src-tauri/src/process/` supervises live Pi children, `rpc/` owns framing, `acp/` handles external agents. `pi_runtime.rs` resolves the embedded runtime; do not infer its identity from a terminal Pi. |
+| Rust tests | `cargo test` inside `src-tauri/`: 681 passed, 0 failed, 3 ignored. |
+| Desktop relaunch | `single_instance.rs`: concurrent claim, second-process activation, stale metadata, invalid datagrams and independent profiles. A Linux GTK Broadway smoke run with a temporary profile and stub Pi restored the original hidden window and recovered after abrupt exit. |
+| Rust lint | `cargo clippy` exited successfully with three warnings. `cargo clippy --all-targets` reported four additional test warnings. |
+| Frontend | `node --test tests/`: 421 passed. `npm run build`: type check and bundle succeeded; Vite reported large chunks. |
+| CI | `.github/workflows/ci.yml` runs the frontend build, Rust tests and all-target Clippy. Run the Node suite separately. `.github/workflows/release.yml` is not a local verification step. |
+| Desktop acceptance | Not automated. The module split has not been exercised in a native window. |
 
 ## Findings
 
-- **F1 — Command errors are untyped strings.** *Classification:* accepted limitation.
-  *Evidence:* `src-tauri/src/commands.rs` returns `Result<T, String>` via `display_err`, documented as
-  temporary. *Impact:* the UI can only render a message, not branch on an error kind. *Status:*
-  accepted; typed payloads are planned with the runtime feature. *Verification:* reasoned from source;
-  no test covers error shapes.
-- **F2 — No frontend test runner.** *Classification:* gap. *Evidence:* `package.json` has `dev`,
-  `build`, `preview`, `tauri` only. *Impact:* Vue behavior is covered only by `vue-tsc` and manual
-  checks. *Status:* open; adding a runner is an approved-decision item, not a drive-by change.
-- **F3 — Clippy warning under `--all-targets`.** *Classification:* cosmetic. *Evidence:*
-  `clippy::field_reassign_with_default` in the `src-tauri/src/settings.rs` test module; plain
-  `cargo clippy` is clean. *Impact:* none on runtime behavior. *Status:* open, low priority.
-- **F4 — Session index write path is unused.** *Classification:* expected. *Evidence:*
-  `SessionNew` and `upsert_session` carry `#[allow(dead_code)]`. *Impact:* sessions cannot be indexed
-  until the runtime spawns pi. *Status:* resolved by R3 in `odd/tasks/pi-runtime.md`.
-- **F5 — Cosmetic scaffold leftovers.** *Classification:* cosmetic. *Evidence:*
-  `src-tauri/Cargo.toml` still has the template `description`/`authors`, `README.md` is the Tauri+Vue
-  template text, `src/assets/vue.svg` is unused by the shell. *Impact:* misdescribes the project to a
-  reader. *Status:* open; fix in an explicitly scoped unit.
+- **F1 — Command errors are still strings.** `commands.rs` and the domain adapters return
+  `Result<T, String>`. A typed error contract would require coordinated Rust and TypeScript changes.
+- **F2 — Partial UI coverage.** Node runs pure rules, stores and selected Vue setup functions. Its
+  DOM-free renderer does not verify the rendered layout, focus, scroll or native child windows.
+- **F3 — Lint debt.** The normal gate reports argument count in `commands/model_switch.rs` and
+  collapsible conditionals in `store.rs` and `workspace.rs`. All targets also reports test code in
+  `file_input.rs`, `mcp_server/tests/catalog.rs`, `settings.rs` and `usage/tests.rs`.
+- **F4 — Session index writes are live.** The old unused-path finding is resolved. See
+  `commands/lifecycle.rs` and `odd/tasks/pi-runtime.md`.
+- **F5 — Scaffold metadata.** `README.md` and `src-tauri/Cargo.toml` now describe Nabla.
+  The presence of `src/assets/vue.svg` is not a reason to use it in a component.
 
-Do not treat an open finding as permission to fix it.
+An open finding is not permission to change scope.
 
-## Current task / continuation
+## Continuation
 
-- Delivered: configurable theming baseline (T1 of `odd/tasks/chat-shell-and-theme-tokens.md`):
-  `.env`/`.env.example` token contract, `src/lib/theme.ts`, `src/lib/brand.ts`, extra CSS tokens and
-  [ADR 0009](../adr/0009-configurable-theme-tokens.md). The chat redesign (T2) and its independent
-  verification (T3) are still pending.
-- Delivered: agent documentation architecture A1–A2 (`AGENTS.md`, `CONTENTS.md`, `docs/ai/*`) per
-  `odd/tasks/agents-architecture.md`.
-- Pending there: A3 (`docs/adr/` + `docs/templates/`) and A4 (consistency review). Neither folder
-  exists yet; do not reference it as if it did.
-- Next feature: `odd/tasks/pi-runtime.md` (R1 codec → R2 process manager → R3 commands/events →
-  R4 contracts + chat → R5 verification). The document describes a stacked `feat/pi-runtime` branch;
-  at the time of writing the work is observed on `feat/nabla-foundation` and that branch does not
-  exist yet.
+- Review the working-tree changes by owner, including untracked modules. Do not mix in earlier
+  session isolation and provider authentication changes by staging whole directories indiscriminately.
+- Exercise the [regression matrix](refactor-review.md#regression-matrix) in an isolated desktop
+  profile. In particular check navigation during a send, settings drafts across sections, delayed
+  history pages, native browser overlays and reopening a cold session.
+- `ChatPanel.vue` still crosses the 800-line review trigger: approximately half is the chat template.
+  It coordinates the empty and conversation states with one set of composable instances. If those
+  layouts evolve separately, review the shared composer slot before adding more panel-level logic.
 
 ## Maintenance
 
-Refresh this file when a baseline row stops being true. Keep evidence paths and exact command output
-short; replace stale checklists with observed results. A row is not proof that a check ran today.
+Refresh this snapshot when a row stops being true. Keep evidence paths and observed results short;
+never treat a recorded run as proof that the current checkout passed.

@@ -64,9 +64,11 @@ const stageLabel = computed(() => {
       return `Downloading… ${mb} MB${totalMb}`;
     }
     case "verifying":
-      return "Verifying SHA-256 signature…";
+      return "Verifying SHA-256 checksum…";
     case "installing":
-      return "Installing update…";
+      return props.info?.assetName?.endsWith(".pkg.tar.zst")
+        ? "Waiting for authorization or installing with pacman…"
+        : "Installing update…";
     case "relaunching":
       return "Relaunching Nabla…";
     default:
@@ -88,8 +90,7 @@ async function handleInstall(): Promise<void> {
   };
   try {
     const result = await installUpdate(props.info);
-    // Arch native packages cannot be installed without a human `pacman -U`:
-    // the verified package stays on disk and the result carries the command.
+    // Older Arch packages or systems without pkexec need the manual handoff.
     manualInstall.value = result.manualCommand
       ? { manualCommand: result.manualCommand, packagePath: result.packagePath }
       : null;

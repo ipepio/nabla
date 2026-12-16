@@ -99,6 +99,7 @@ import {
 import { loadProviderModels, providerModels } from "@/lib/provider-models";
 import { THINKING_LEVELS } from "@/lib/preferences";
 import type { AgentProfile } from "@/contracts/types";
+import SettingsSwitch from "./SettingsSwitch.vue";
 
 /** The draft the pane edits, `null` only before the first read. */
 const draft = computed(() => agentsConfig.value);
@@ -415,25 +416,12 @@ onMounted(() => {
               {{ t("settings.subagents.enable.description") }}
             </p>
           </div>
-          <button
-            type="button"
-            role="switch"
-            :aria-checked="masterEnabled"
-            :aria-label="t('settings.subagents.enable')"
-            :class="[
-              'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
-              masterEnabled ? 'bg-primary' : 'bg-input',
-            ]"
-            @click="handleMasterToggle(!masterEnabled)"
-          >
-            <span
-              :class="[
-                'size-4 rounded-full bg-background shadow-sm transition-transform',
-                masterEnabled ? 'translate-x-4.5' : 'translate-x-0.5',
-              ]"
-              aria-hidden="true"
-            />
-          </button>
+          <SettingsSwitch
+            class="mt-0.5"
+            :label="t('settings.subagents.enable')"
+            :checked="masterEnabled"
+            @update:checked="handleMasterToggle"
+          />
         </div>
 
         <p class="text-xs text-muted-foreground">
@@ -580,30 +568,12 @@ onMounted(() => {
               </div>
 
               <div class="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  role="switch"
-                  :aria-checked="profile.enabled"
-                  :aria-label="
-                    t('settings.subagents.row.enable', { name: profile.name })
-                  "
+                <SettingsSwitch
+                  :label="t('settings.subagents.row.enable', { name: profile.name })"
+                  :checked="profile.enabled"
                   :disabled="!masterEnabled || agentsConfigSaving"
-                  :class="[
-                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed',
-                    profile.enabled && masterEnabled ? 'bg-primary' : 'bg-input',
-                  ]"
-                  @click="handleProfileToggle(index, !profile.enabled)"
-                >
-                  <span
-                    :class="[
-                      'size-4 rounded-full bg-background shadow-sm transition-transform',
-                      profile.enabled && masterEnabled
-                        ? 'translate-x-4.5'
-                        : 'translate-x-0.5',
-                    ]"
-                    aria-hidden="true"
-                  />
-                </button>
+                  @update:checked="handleProfileToggle(index, $event)"
+                />
                 <Button
                   type="button"
                   variant="ghost"
@@ -944,25 +914,12 @@ onMounted(() => {
                 {{ t("settings.subagents.editor.enable.hint") }}
               </p>
             </div>
-            <button
-              type="button"
-              role="switch"
-              :aria-checked="editing.enabled"
-              :aria-label="t('settings.subagents.editor.enable')"
-              :class="[
-                'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full outline-hidden transition-colors focus-visible:ring-2 focus-visible:ring-ring',
-                editing.enabled ? 'bg-primary' : 'bg-input',
-              ]"
-              @click="handleEditingEnabled(!editing.enabled)"
-            >
-              <span
-                :class="[
-                  'size-4 rounded-full bg-background shadow-sm transition-transform',
-                  editing.enabled ? 'translate-x-4.5' : 'translate-x-0.5',
-                ]"
-                aria-hidden="true"
-              />
-            </button>
+            <SettingsSwitch
+              class="mt-0.5"
+              :label="t('settings.subagents.editor.enable')"
+              :checked="editing.enabled"
+              @update:checked="handleEditingEnabled"
+            />
           </div>
         </div>
 

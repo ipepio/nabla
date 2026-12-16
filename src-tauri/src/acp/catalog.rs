@@ -883,6 +883,7 @@ fn to_model_info(id: String, name: String) -> ModelInfo {
         input_cost: None,
         output_cost: None,
         modalities: vec!["text".to_string(), "image".to_string()],
+        reasoning: None,
         enabled: true,
         hidden: false,
         source: MODEL_SOURCE_CATALOG.to_string(),

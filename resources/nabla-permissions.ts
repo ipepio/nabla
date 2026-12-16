@@ -7,7 +7,10 @@
  *   read   bash, powershell, edit, write  → blocked, with a reason
  *   write  edit, write                    → allowed
  *   write  bash, powershell               → asks the human (ctx.ui.confirm)
- *   yolo   everything                     → allowed, nothing is asked
+ *   yolo   ordinary tools                 → allowed without a question
+ *
+ * Direct administrator requests always need separate human consent. Credentials
+ * are never a question type: only the OS graphical agent authenticates.
  *   any    read, grep, find, ls           → always allowed (they only inspect)
  *   any    a tool this build does not name → allowed: v1 gates three families,
  *          not every tool that exists (the browser bridge and the MCP tools
@@ -41,8 +44,8 @@
  * `src-tauri/src/settings.rs` — same modes, same families, same wording for the
  * reason the model reads.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** The word the projection file stores. */
@@ -52,7 +55,65 @@ type PermissionMode = "read" | "write" | "yolo";
 const FREE_TOOLS = new Set(["read", "grep", "find", "ls"]);
 
 /** L3: the tools that run a command. */
-const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const SHELL_TOOLS = new Set([
+  "bash", "powershell", "mcp__nabla_browser__terminal_write", "mcp__nabla-browser__terminal_write",
+]);
+
+// An ordinary Pi bash call, not a new privileged RPC or a replacement for sudo.
+// The OS helper communicates directly with sudo. No secret is ever a tool input,
+// an extension response, a command argument or part of the chat transcript.
+const ASKPASS = "/usr/lib/ssh/x11-ssh-askpass";
+function trustedHelper(path: string): boolean {
+  try {
+    const parents = path === ASKPASS
+      ? ["/usr", "/usr/lib", "/usr/lib/ssh"]
+      : ["/usr", "/usr/share", "/usr/share/nabla", "/usr/share/nabla/auth"];
+    return [...parents, path].every(name => {
+      const metadata = lstatSync(name);
+      if (metadata.uid !== 0 || (metadata.mode & 0o022) !== 0) return false;
+      if (name !== path) return metadata.isDirectory();
+      return metadata.isFile() && (path !== ASKPASS || (metadata.mode & 0o111) !== 0);
+    });
+  } catch { return false; }
+}
+
+// Deliberately not a shell parser. Never guess how to rewrite a compound line,
+// shell expansion, stdin redirection or caller-supplied sudo option.
+function callsSudo(command: string): boolean {
+  return /(?:^|[;&|\n(])\s*(?:(?:[\w]+=[^\s]+|env|command|exec)\s+)*(?:\/usr\/bin\/|\/bin\/)?sudo(?=\s|$)/.test(command);
+}
+
+type Consent = { hasUI: boolean; ui: Pick<ExtensionContext["ui"], "confirm"> };
+export async function graphicalSudo(
+  input: { command: string }, ctx: Consent,
+  display = process.env.NABLA_SUDO_DISPLAY, trusted = trustedHelper,
+) {
+  const deny = (reason: string) => ({ block: true as const, reason: `Nothing ran. ${reason}` });
+  if (currentPolicy("read").mode === "read") return deny(readModeReason("bash"));
+  const command = input.command;
+  const direct = /^[ \t]*(?:\/usr\/bin\/|\/bin\/)?sudo[ \t]+(?:--[ \t]+)?((?:\/usr\/bin\/|\/bin\/)?[a-zA-Z0-9_][a-zA-Z0-9_.+-]*(?:[ \t]+[a-zA-Z0-9_./:=,+@%-]+)*)[ \t]*$/.exec(command);
+  if (!direct || command.length > 2048) {
+    return deny("Use admin_action for supported operations. Otherwise submit one standalone sudo command with plain arguments, no shell operators or sudo options. Never supply credentials or use a terminal as a fallback.");
+  }
+  if (!ctx.hasUI || !display || !/^:\d+(?:\.\d+)?$/.test(display) || !trusted(ASKPASS)) {
+    return deny("Graphical sudo is unavailable. Check the local display and system x11-ssh-askpass package. Do not retry in a terminal or request a password.");
+  }
+  const confirmed = await ctx.ui.confirm("Nabla — Administrator authorization", command, { timeout: 60_000 });
+  const policy = currentPolicy("read");
+  if (!confirmed || policy.mode === "read" || !trusted(ASKPASS) || input.command !== command) {
+    return deny("Approval declined, expired or changed. Do not retry automatically.");
+  }
+  // -k ignores cached credentials for this invocation and never refreshes the
+  // timestamp. -A prohibits a terminal prompt. -- ends all sudo options.
+  const argv = direct[1];
+  // Xt reads this palette only for this invocation. Never load a path from
+  // the user, change the desktop X resources, or replace the system helper.
+  const asset = policy.theme === "light" ? "/usr/share/nabla/auth/askpass-light.ad"
+    : policy.theme === "dark" ? "/usr/share/nabla/auth/askpass-dark.ad" : null;
+  const style = asset && trusted(asset) ? `XENVIRONMENT=${asset} ` : "";
+  input.command = `DISPLAY=${display} ${style}SUDO_ASKPASS=${ASKPASS} /usr/bin/sudo -k -A -p 'Nabla - sudo: %u' -- ${argv}`;
+  return undefined;
+}
 
 /** L3: the tools that write a file. */
 const FILE_TOOLS = new Set(["edit", "write"]);
@@ -101,18 +162,16 @@ function noUiReason(tool: string): string {
  * while reading all answer `"write"` — the middle ground. Reading failure must
  * never look like `"yolo"`.
  */
-function currentMode(): PermissionMode {
+function currentPolicy(fallback: PermissionMode = "write"): { mode: PermissionMode; theme?: unknown } {
   const dir = process.env.NABLA_DATA_DIR;
-  if (typeof dir !== "string" || dir.trim() === "") return "write";
+  if (!dir?.trim()) return { mode: fallback };
   try {
     const raw = readFileSync(join(dir, "permissions.json"), "utf8");
-    const parsed = JSON.parse(raw) as { mode?: unknown };
+    const parsed = JSON.parse(raw) as { mode?: unknown; theme?: unknown };
     const mode = parsed?.mode;
-    if (mode === "read" || mode === "write" || mode === "yolo") return mode;
-    return "write";
-  } catch {
-    return "write";
-  }
+    if (mode === "read" || mode === "write" || mode === "yolo") return { mode, theme: parsed.theme };
+  } catch { /* Missing or malformed projection: the safe default for this action. */ }
+  return { mode: fallback };
 }
 
 /**
@@ -142,7 +201,13 @@ export default function nablaPermissions(pi: ExtensionAPI) {
       // never reads the file.
       if (FREE_TOOLS.has(tool)) return undefined;
 
-      const mode = currentMode();
+      const { mode } = currentPolicy();
+      if (SHELL_TOOLS.has(tool) && /(?:^|[;&|\n])\s*(?:SUDO_ASKPASS=|(?:\/[^\s]+\/)?[\w-]*askpass\b)/i.test(commandOf(event.input))) {
+        return { block: true, reason: "Do not invoke or configure credential helpers. Use Nabla's graphical authorization." };
+      }
+      if (mode !== "read" && tool === "bash" && callsSudo(commandOf(event.input))) {
+        return await graphicalSudo(event.input as { command: string }, ctx);
+      }
 
       // S5: yolo is yolo. Nothing is asked, nothing is blocked, and the UI says
       // so plainly — no euphemism hides what this mode does.

@@ -8,6 +8,10 @@ an agent can load only what its task needs.
 | File | Purpose | Read when |
 | --- | --- | --- |
 | [docs/ai/preferences.md](docs/ai/preferences.md) | Confirmed maintainer preferences and adjustable defaults | Every session |
+| [docs/ai/maintainability.md](docs/ai/maintainability.md) | Size triggers, extraction rules and collaboration | Every task |
+| [docs/ai/module-ownership.md](docs/ai/module-ownership.md) | Where code belongs and which interfaces to preserve | Before selecting files |
+| [docs/ai/refactor-review.md](docs/ai/refactor-review.md) | Baseline, regression matrix, review and handoff | Structural changes |
+| [docs/ai/runtime-performance.md](docs/ai/runtime-performance.md) | Context, IPC, hibernation, history, usage and browser constraints | Performance-sensitive changes |
 | [docs/ai/architecture.md](docs/ai/architecture.md) | Process tree, module map, capability placement, accepted rules | Exploring or changing behavior |
 | [docs/ai/component-architecture.md](docs/ai/component-architecture.md) | Vue layer: component categories, state ownership, shadcn-vue & performance | UI, component or state changes |
 | [docs/ai/conventions.md](docs/ai/conventions.md) | TypeScript, serde boundary and Rust error conventions | Before writing code |
@@ -20,8 +24,8 @@ an agent can load only what its task needs.
 | Area | Location | Status |
 | --- | --- | --- |
 | Desktop host | `src-tauri/src/lib.rs` | Working: builder, state, command registration |
-| Command seam | `src-tauri/src/commands.rs` | Working: 6 commands, string errors |
-| App store (SQLite) | `src-tauri/src/store.rs` | Working: workspaces + session index, 12 tests total with settings |
+| Command seam | `src-tauri/src/commands.rs` + `commands/` | Domain commands registered in `lib.rs` |
+| App store (SQLite) | `src-tauri/src/store.rs` | Workspaces and session index |
 | Human config | `src-tauri/src/settings.rs` | Working: `settings.json`, atomic write |
 | Runtime (pi child) | `src-tauri/src/` | Working: headless pi spawn, NDJSON RPC, event bridge, subagents & MCP |
 | Webview | `src/` (Vue 3 + shadcn-vue + Tailwind v4) | Working: sidebar, chat transcript, command palette (`⌘K`), settings dialog, resizable tools drawer |
@@ -31,8 +35,8 @@ an agent can load only what its task needs.
 
 ## Where future capabilities land
 
-Plugins, integrations, MCP servers, skills and subagents do not have code folders yet. The intended
-home of each capability, and the rule that keeps them out of the core seam, is documented in
+Check the [ownership map](docs/ai/module-ownership.md) for existing implementations first.
+The intended home of each capability is documented in
 [docs/ai/architecture.md](docs/ai/architecture.md#capability-placement). Do not create empty module
 folders in advance; create the folder when the capability has code, tests and an owner.
 
@@ -41,5 +45,5 @@ folders in advance; create the folder when the capability has code, tests and an
 This structure adapts the frontend template of `github.com/ipepio/dev-templates` (root `AGENTS.md`,
 `CONTENTS.md` index, `docs/ai/*` deep-dives) to a Tauri v2 + Vue + Rust desktop application. The
 template's NestJS backend guidance does not apply. Architectural decision records and the ADR/feature
-templates are a later step (`docs/adr/` and `docs/templates/`, tracked as task A3 in
+templates are versioned here (`docs/adr/` and `docs/templates/`, tracked as task A3 in
 [odd/tasks/agents-architecture.md](odd/tasks/agents-architecture.md)).

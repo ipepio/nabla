@@ -82,6 +82,7 @@ import {
   activeSessionTitle,
   busyIds,
   enqueuePrompt,
+  hibernateIdleSession,
   liveIds,
   newSession,
   recordSessionStatus,
@@ -93,6 +94,8 @@ import {
 } from "@/lib/session-store";
 import {
   openSubagentId,
+  isSubagentActive,
+  subagentChildrenOf,
   openSubagentView,
   syncWorkspaceSubagents,
 } from "@/lib/subagent-store";
@@ -1106,7 +1109,9 @@ onMounted(() => {
   void refreshLiveSessions();
   livePollHandle = window.setInterval(() => {
     if (document.visibilityState !== "visible") return;
-    void refreshLiveSessions();
+    void refreshLiveSessions().then(() => hibernateIdleSession((id) =>
+      subagentChildrenOf(id).some((child) => isSubagentActive(child.status)),
+    ));
   }, LIVE_POLL_MS);
   // S5: the open session lists follow their index on their own (a turn landing
   // in another workspace reorders them), paused while the window is hidden.
