@@ -173,7 +173,7 @@ test("one asset feeds the Rust mirror and the extension that reads it", () => {
   );
 
   const processRs = readFileSync(
-    path.join(projectRoot, "src-tauri", "src", "process", "mod.rs"),
+    path.join(projectRoot, "src-tauri", "src", "process", "extensions.rs"),
     "utf8",
   );
   assert.match(
@@ -183,7 +183,7 @@ test("one asset feeds the Rust mirror and the extension that reads it", () => {
   );
 
   const extension = readFileSync(
-    path.join(projectRoot, "resources", "nabla-subagents.ts"),
+    path.join(projectRoot, "resources", "subagents", "profiles.ts"),
     "utf8",
   );
   assert.ok(
