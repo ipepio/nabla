@@ -100,6 +100,11 @@ const workspaceName = computed(() => props.workspace?.name ?? "Nabla");
 
 /** The identity of the conversation on screen; `null` when there is none. */
 const activeSessionId = computed(() => currentSession.value?.sessionId ?? null);
+// Tool output, replayed subagent transcripts and task runs cannot offer recursive scheduling.
+const proposalWorkspace = computed(() => {
+  const session = currentSession.value;
+  return session && !/(?:^|[\\/])task-[^\\/]+\.jsonl$/.test(session.piSessionPath) ? props.workspace : null;
+});
 
 /**
  * P2 of `chat-polish.md`: where this panel's unsent text is persisted. A session
@@ -320,7 +325,7 @@ const {
   handleCancelQuestion,
   handleQuestionAnswer,
   asksForText,
-} = useChatQuestions(currentSession, activeSessionId, workspaceName, panelError);
+} = useChatQuestions(currentSession, activeSessionId, panelError);
 
 /**
  * The queue stack shares the composer's ceiling, so it lines up with the box
@@ -696,6 +701,7 @@ onUnmounted(() => {
             v-for="group in visibleTurnGroups"
             :key="group.id"
             :turn-id="group.id"
+            :task-workspace="proposalWorkspace"
             :prompt="group.prompt"
             :at="group.prompt === null ? undefined : timeLabel(group.prompt.at)"
             :question="group.question"

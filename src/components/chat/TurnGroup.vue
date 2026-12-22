@@ -1,7 +1,9 @@
 <script setup lang="ts">
 // One human turn. Progress updates and answers stay visible; consecutive
 // internal steps between them share a disclosure, with failures on its header.
-import { computed } from "vue";
+import { computed, defineAsyncComponent } from "vue";
+import type { WorkspaceInfo } from "@/contracts/types";
+import { chatProposal } from "@/components/tasks/chat-proposal";
 import { WrenchIcon } from "@lucide/vue";
 import { turnSections } from "./turn-sections";
 import MessageBubble from "@/components/chat/MessageBubble.vue";
@@ -21,7 +23,9 @@ import type {
   TurnInterruption,
 } from "@/lib/session-store";
 
+const TaskChatOffer = defineAsyncComponent(() => import("@/components/tasks/TaskChatOffer.vue"));
 const props = defineProps<{
+  taskWorkspace?: WorkspaceInfo | null;
   /** The turn's id; keys the disclosure's DOM id. */
   turnId: string;
   /** The human message that opened the turn, when it had one. */
@@ -79,6 +83,8 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: "continue"): void }>();
 
 const sections = computed(() => turnSections(props.steps, props.answer, props.showReasoning));
+const offer = computed(() => !props.live && !props.interruption && props.taskWorkspace && props.answer
+  ? chatProposal(props.answer.text) : null);
 
 /** A step's reasoning, or `null` when it streamed none: also the `v-if` test. */
 function reasoningOf(step: TurnStep): string | null {
@@ -149,13 +155,18 @@ const notice = computed<string | null>(() => {
       <MessageBubble
         v-if="section.message"
         role="assistant"
-        :text="section.message.text"
+        :text="offer && section.message.id === answer?.id ? offer.body : section.message.text"
         :streaming="false"
         :metrics="section.message.metrics"
         :show-metrics="showResponseMetrics === true && section.message.id === answer?.id"
       />
+      <TaskChatOffer
+        v-if="offer && taskWorkspace && section.message?.id === answer?.id"
+        :key="`${parentSessionId}-${section.id}-${taskWorkspace.id}`"
+        :offer="offer" :workspace="taskWorkspace"
+      />
       <ToolSummary
-        v-else
+        v-if="!section.message"
         :turn-id="`${turnId}-${section.id}`"
         :label="t('chat.turn.steps', { count: section.steps.length })"
         :tools="section.tools"

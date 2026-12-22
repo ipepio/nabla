@@ -13,6 +13,7 @@ globalThis.__turnLeaf = (name, props) => h("span", { class: name }, props.text);
 registerHooks({
   resolve(id, ctx, next) {
     if (id === "./turn-sections") return next("./turn-sections.ts", ctx);
+    if (id === "@/components/tasks/chat-proposal") return next("../tasks/chat-proposal.ts", ctx);
     if (id.endsWith("/ToolSummary.vue")) return next("./ToolSummary.vue", ctx);
     if (id.startsWith("@/") || id === "@lucide/vue") return { url: `stub:${id}`, shortCircuit: true };
     return next(id, ctx);
@@ -48,4 +49,21 @@ test("progress and answer stay outside collapsed tool markup; no duplicate text 
   const hidden = await render(false);
   assert.doesNotMatch(hidden, /THINK/);
   assert.match(hidden, /PROGRESS.*nabla-disclosure.*ANSWER/s);
+});
+
+test("only a settled normal chat replaces the model's task block with a review card", async () => {
+  const { default: TurnGroup } = await import("../src/components/chat/TurnGroup.vue");
+  const text = 'Review this.\n```nabla-task\n{"name":"Report","instructions":"Draft the report"}\n```';
+  const [turn] = deriveTurnGroups([
+    { role: "user", id: "u", text: "Schedule a report" },
+    { role: "assistant", id: "a", text },
+  ], [], null);
+  const render = (taskWorkspace, live = false) => renderToString(h(TurnGroup, {
+    ...turn, turnId: "u", showReasoning: false, taskWorkspace, live,
+  }));
+  const html = await render({ id: 8 });
+  assert.match(html, /Review this\..*TaskChatOffer\.vue/s);
+  assert.doesNotMatch(html, /```nabla-task/);
+  assert.doesNotMatch(await render(null), /TaskChatOffer\.vue/);
+  assert.doesNotMatch(await render({ id: 8 }, true), /TaskChatOffer\.vue/);
 });

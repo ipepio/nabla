@@ -3,14 +3,12 @@ import { computed, nextTick, reactive, ref, watch } from "vue";
 import { answerOnce } from "../../lib/remote-queue";
 import { answerUiRequest, commandErrorMessage } from "@/contracts/commands";
 import type { SessionDto, UiAnswer } from "@/contracts/types";
-import { sendAppNotification } from "@/lib/notifications";
-import { t } from "@/lib/i18n";
+import { questionFocus } from "@/lib/session/question-focus";
 import { pendingQuestions, resolveQuestion, type PendingQuestion } from "@/lib/session-store";
 
 export function useChatQuestions(
   currentSession: Readonly<Ref<SessionDto | null>>,
   activeSessionId: Readonly<Ref<string | null>>,
-  workspaceName: Readonly<Ref<string>>,
   panelError: Ref<string | null>,
 ) {
   /**
@@ -37,6 +35,11 @@ export function useChatQuestions(
    * remaining instead of leaving the slot empty.
    */
   const focusedQuestionId = ref<string | null>(null);
+  watch([questionFocus, activeSessionId, questions], ([target, session, pending]) => {
+    if (!target || target.sessionId !== session) return;
+    if (pending.some(q => q.id === target.requestId)) focusedQuestionId.value = target.requestId;
+    questionFocus.value = null;
+  }, { immediate: true });
 
   /**
    * What has been typed for each pending question, keyed by its request id. The
@@ -93,21 +96,10 @@ export function useChatQuestions(
    */
   watch(
     [questions, () => currentSession.value?.sessionId ?? null] as const,
-    ([list, sid], [previous, prevSid]) => {
+    ([list]) => {
       const live = new Set(list.map((question) => question.id));
       for (const id of [...answerDrafts.keys()]) {
         if (!live.has(id)) answerDrafts.delete(id);
-      }
-      // Switching onto a session that already had a pending question must not
-      // re-fire the OS notification as if a brand new question arrived.
-      if (sid !== prevSid) return;
-      const prevIds = new Set((previous ?? []).map((question) => question.id));
-      if (list.some((question) => !prevIds.has(question.id))) {
-        void sendAppNotification(
-          "question",
-          t("notify.question.title"),
-          t("notify.question.body", { workspace: workspaceName.value }),
-        );
       }
     },
   );
