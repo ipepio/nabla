@@ -199,6 +199,39 @@ keep the instance unauthenticated on your machine and reach it over loopback ins
    API.
 
 
+## Linked devices (experimental)
+
+Nabla stays local unless you opt in. In **Settings → Linked devices**, enable the host, give it a recognizable name and choose **Pair a device**. On a second Nabla open **Remote workstations → Devices**, enter a device name, then paste the private pairing code or scan the QR on mobile. Compare the full device ID before approving on the host. The five-minute invitation can be used once; generate a new one if it fails. Linking grants access in one direction only.
+
+- **Read only** (default) includes the workstation's conversations across **all** workspaces, including any sensitive text in those conversations. **Control** additionally runs agents, changes session models and answers eligible questions. An agent runs with the host's local permissions; do not grant control to an untrusted device, especially in YOLO mode. Remote calls cannot directly invoke OS elevation, edit provider keys, open PTYs or write settings. This is not a sandbox for the agent.
+- To revoke an incoming device, use **Revoke** on the workstation. **Unlink** on a client forgets an outgoing connection. Neither action rolls back actions already accepted on the workstation. Keep the workstation awake and Nabla open. Closing a client does not stop the workstation agent.
+- Iroh handles encrypted QUIC connections, discovery and fallback relays. Public discovery/relay services can observe connection metadata. An optional HTTPS relay replaces the default relay map, not the discovery service. A network that blocks both routes can prevent access. The identity key and paired device grants live in `remote-identity.key` and `paired-devices.json` under app data. Keep both private; never share them between machines.
+
+**Development:** run `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked`, `node --test tests/`, `npm run build` and `npm run build:mobile`. The workspace lockfile is `Cargo.lock`; desktop artifacts still land in `src-tauri/target`. The iOS workflow (`.github/workflows/ios.yml`) generates the Xcode project on macOS and targets an **unsigned** IPA. A stock iPhone requires signing before installation. Use a personal provisioning profile with a compatible signing tool and renew it before expiry. No push or continuous background execution is promised.
+
+**Manual acceptance:** use disposable profiles on two machines, pair with read access, verify a control call is denied, upgrade on the host, then start a test chat. Compare the stream, approve one ordinary question, disconnect during a turn, reconnect and check history and queue without repeating the send. Revoke during streaming and verify reconnection fails. Repeat on a physical iPhone, including camera permission denial, switching Wi-Fi to cellular, locking/unlocking and a workstation restart. Check multicast discovery separately from relay reachability: Apple may restrict raw multicast on a free profile.
+
+**Desktop smoke (Linux, opt-in):** with Node 24+, `broadwayd` and `dbus-run-session`, run the following from the repository root with port 1420 free:
+
+```sh
+CARGO_BUILD_JOBS=3 cargo build --locked -p nabla --no-default-features --bin nabla
+dbus-run-session -- node scripts/remote-smoke/run.mjs
+```
+
+This opens two real Tauri processes on virtual GTK displays with private temporary profiles. The Pi fixture only speaks NDJSON and writes a synthetic chat. Unlike the offline unit tests, the smoke can use public Iroh discovery and relays. It checks read denial, explicit control, streaming, a queued item, approval, client process restart during the turn, history recovery and revocation. It does not test a second physical network.
+
+**Unsigned iPhone build on a Mac:** use Xcode with the iOS SDK, XcodeGen, CocoaPods, stable Rust, Node 24 and the project's pinned pnpm. Run from the repository root. Generate icons and initialize the native project on first checkout only:
+
+```sh
+pnpm install --frozen-lockfile
+rustup target add aarch64-apple-ios
+cd mobile
+npm run tauri -- icon ../src-tauri/icons/icon.png --output src-tauri/icons
+npm run tauri -- ios init --ci
+npm run tauri -- ios build --ci --no-sign
+find src-tauri/gen/apple -name '*.ipa'
+```
+
 ## Checks
 
 ```bash
