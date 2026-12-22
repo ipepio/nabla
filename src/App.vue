@@ -39,7 +39,9 @@ import type { SessionSummary, TerminalTargetRequest, WorkspaceInfo } from "./con
 import { resolveTerminal } from "./components/tools/terminal-target";
 import { setWebviewZoom } from "./contracts/window";
 import { getAppVersion } from "./contracts/app";
-import { t } from "./lib/i18n";
+import { locale, t } from "./lib/i18n";
+import { useTaskNavigation } from "./components/tasks/use-task-navigation";
+import { useRequestInbox } from "./components/requests/use-request-inbox";
 import { pendingOpenFileRequest } from "./lib/open-file-request";
 import { markVersionSeen, whatsNewToShow } from "./lib/whats-new";
 import { enabledTools, isToolEnabled, showChatPreviews } from "./lib/preferences";
@@ -86,6 +88,18 @@ async function handlePaletteSelectSession(payload: {
 }
 
 const activeWorkspace = ref<WorkspaceInfo | null>(null);
+const TaskWorkspace = defineAsyncComponent(() => import("./components/tasks/TaskWorkspace.vue"));
+const { board, current: taskRun, waiting, error: taskError, open: showTasks, enter, finish } =
+  useTaskNavigation(activeWorkspace);
+const RequestCenter = defineAsyncComponent(() => import("./components/requests/RequestCenter.vue"));
+const { open: inboxOpen, items: pendingRequests, show: showInbox, busy: inboxBusy,
+  error: inboxError, review } = useRequestInbox(workspace => {
+  paletteOpen.value = false;
+  // Reveal the question without marking unread release notes as seen.
+  whatsNewOpen.value = false;
+  showTasks(null);
+  activeWorkspace.value = workspace;
+});
 // Right tools drawer (S6): visibility follows the selected chat (issues #2/#3),
 // while the tabs inside it stay workspace-scoped in `dock.ts`. A chat that never
 // wrote a value is closed, so opening it in one chat never covers another. The
@@ -437,9 +451,16 @@ onBeforeUnmount(() => {
     <AppSidebar
       ref="sidebarRef"
       :active-workspace-id="activeWorkspace?.id ?? null"
-      @select="activeWorkspace = $event"
+      :task-waiting="waiting"
+      :pending-count="pendingRequests.length"
+      @requests="showInbox()"
+      @tasks="showTasks"
+      @show-chat="showTasks(null)"
+      @select="activeWorkspace = $event; showTasks(null)"
     />
 
+    <RequestCenter v-if="inboxOpen" :items="pendingRequests" :busy="inboxBusy" :error="inboxError"
+      @close="showInbox(false)" @review="void review($event)" />
     <SidebarInset class="h-svh min-h-0 flex-1 overflow-hidden">
       <!--
         Central area is a row: the chat takes the remaining width, the right
@@ -447,7 +468,19 @@ onBeforeUnmount(() => {
       -->
       <div class="flex min-h-0 flex-1 flex-row">
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+          <p v-if="taskError" class="p-2 text-sm text-destructive" role="alert">{{ taskError }}</p>
+          <TaskWorkspace v-if="board" :key="board.id" :workspace="board"
+            @close="showTasks(null)" @enter="void enter($event)" @select="activeWorkspace = $event" />
+          <div v-if="taskRun && !board" class="flex items-center gap-2 border-b px-3 py-1.5 text-xs">
+            <span class="min-w-0 flex-1 truncate">{{ taskRun.task.draft.name }}</span>
+            <Button size="xs" variant="ghost" @click="showTasks(activeWorkspace)">Tasks</Button>
+            <Button size="xs" variant="outline" @click="void finish(true)">{{ locale === 'es' ? 'Cancelar' : 'Cancel' }}</Button>
+            <Button v-if="taskRun.task.draft.mode === 'interactive'" size="xs" @click="void finish(false)">
+              {{ locale === 'es' ? 'Finalizar' : 'Finish' }}
+            </Button>
+          </div>
           <ChatPanel
+            v-show="!board"
             :workspace="activeWorkspace"
             :tools-open="toolsOpen"
             @toggle-tools="toggleDrawer"

@@ -70,7 +70,8 @@ import {
 } from "@/components/sidebar/pinned-order";
 import { useAppearance } from "@/lib/appearance";
 import { themedBrand } from "@/lib/brand";
-import { t } from "@/lib/i18n";
+import { locale, t } from "@/lib/i18n";
+import { CalendarClockIcon, InboxIcon } from "@lucide/vue";
 import { sessionRefresh } from "@/lib/session-refresh";
 import {
   applyUpdateCheckOutcome,
@@ -127,8 +128,13 @@ import type {
   WorkspaceInfo,
 } from "../contracts/types";
 
-const props = defineProps<{ activeWorkspaceId: number | null }>();
-const emit = defineEmits<{ select: [workspace: WorkspaceInfo | null] }>();
+const props = defineProps<{ activeWorkspaceId: number | null; taskWaiting?: Record<number, number>; pendingCount?: number }>();
+const emit = defineEmits<{
+  select: [workspace: WorkspaceInfo | null];
+  tasks: [workspace: WorkspaceInfo];
+  requests: [];
+  showChat: [];
+}>();
 
 const workspaces = ref<WorkspaceInfo[]>([]);
 const workspacesLoading = ref(false);
@@ -563,6 +569,7 @@ watch(sessionGeneration, applySessionRefresh);
 async function handleNewSession() {
   const workspace = workspaces.value.find((w) => w.id === props.activeWorkspaceId);
   if (workspace === undefined || creating.value) return;
+  emit("showChat");
   creating.value = true;
   workspaceError.value = null;
   try {
@@ -593,6 +600,7 @@ async function handleOpenSession(
   workspace: WorkspaceInfo,
   session: SessionSummary,
 ) {
+  emit("showChat");
   if (workspace.id !== props.activeWorkspaceId) {
     await handleSelectWorkspace(workspace);
   }
@@ -1269,6 +1277,14 @@ onUnmounted(() => {
           {{ newSessionShortcut }}
         </kbd>
       </Button>
+      <Button variant="ghost" size="sm"
+        class="relative w-full justify-start gap-2 text-xs group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0"
+        :aria-label="`${locale === 'es' ? 'Solicitudes pendientes' : 'Pending requests'}: ${pendingCount ?? 0}`"
+        @click="emit('requests')">
+        <InboxIcon class="size-4 shrink-0" />
+        <span class="truncate group-data-[collapsible=icon]:hidden">{{ locale === 'es' ? 'Solicitudes pendientes' : 'Pending requests' }}</span>
+        <span v-if="pendingCount" class="ml-auto rounded-full bg-primary px-1.5 text-[10px] font-semibold text-primary-foreground group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:-top-1 group-data-[collapsible=icon]:-right-1">{{ pendingCount }}</span>
+      </Button>
     </SidebarHeader>
 
     <!-- S1: no separator between the header and the content. -->
@@ -1382,6 +1398,16 @@ onUnmounted(() => {
               @remove="handleRemoveWorkspace(workspace)"
             />
             <!-- S5: its sessions, lazily fetched and cached per workspace. -->
+            <button
+              v-if="isExpanded(workspace.id) || taskWaiting?.[workspace.id]"
+              type="button"
+              class="flex w-full items-center gap-2 rounded-md py-1.5 pr-3 pl-6 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+              @click="emit('tasks', workspace)"
+            >
+              <CalendarClockIcon class="size-3.5" />
+              {{ locale === 'es' ? 'Tareas' : 'Tasks' }}
+              <span v-if="taskWaiting?.[workspace.id]" class="ml-auto text-warning">{{ taskWaiting[workspace.id] }}</span>
+            </button>
             <SessionsList
               v-if="isExpanded(workspace.id)"
               :sessions="sessionsFor(workspace.id)"
