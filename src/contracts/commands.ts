@@ -9,6 +9,8 @@ import {
 } from "@tauri-apps/plugin-dialog";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { AgentEventEnvelope } from "./agent-events";
+export * from "./tasks.ts";
+export * from "./requests.ts";
 import type {
   AcpAgentStatus,
   RemoteEvent, RemoteJob, RemoteMethods, RemoteOffer, RemoteScope, RemoteStatus,

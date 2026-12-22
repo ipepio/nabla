@@ -27,13 +27,54 @@ export interface RemoteJob {
 }
 export interface RemoteEvent {
   peerId: string;
-  update: { seq: number; sessionId: string; event: {type: string; delta?: string; toolName?: string; status?: RuntimeStatus} };
+  update: { seq: number; sessionId: string; event: {type: string; delta?: string; toolName?: string; status?: RuntimeStatus; workspaceId?: number} };
 }
 export interface RemoteState {
   status: RuntimeStatus; busy: boolean; text: string; thinking: string; level: string | null;
   questions: RemoteQuestion[]; queued: {id:string;text:string}[]; tools: string[];
 }
+// Positive projections, never the editable TaskDefinition or its automation context.
+export interface RemoteTask {
+  id: string;
+  name: string;
+  revision: number;
+  paused: boolean;
+  mode: TaskDraft['mode'];
+  access: PermissionMode | null;
+  mcpCount: number;
+  nextAt: number | null;
+  dueAt: number | null;
+}
+export interface RemoteRun {
+  id: string;
+  taskId: string;
+  name: string;
+  mode: TaskDraft['mode'];
+  startedAt: number;
+  endedAt: number | null;
+  status: TaskRun['status'];
+  hasSession: boolean;
+}
+export interface RemoteBoard {
+  definitions: RemoteTask[];
+  runs: RemoteRun[];
+  before: string | null;
+  suspended: boolean;
+}
+export interface RemoteRunDetail {
+  run: RemoteRun;
+  page: HistoryPage;
+  questions: RemoteQuestion[];
+  expiresAt: number | null;
+}
 export interface RemoteMethods {
+  'host.info': [null, {name:string; scope:RemoteScope; version:number; tasks?:boolean}];
+  'tasks.list': [{workspaceId:number; before:string|null}, RemoteBoard];
+  'tasks.historyPage': [{workspaceId:number; runId:string; before:HistoryCursor|null}, RemoteRunDetail];
+  'tasks.run': [{workspaceId:number;taskId:string;revision:number;requestId:string}, RemoteRun];
+  'tasks.pause': [{workspaceId:number;taskId:string;revision:number}, boolean];
+  'tasks.cancel': [{workspaceId:number;runId:string}, boolean];
+  'tasks.answer': [{workspaceId:number;runId:string;requestId:string;answer:UiAnswer}, boolean];
   'workspaces.list': [null, {id:number;name:string}[]];
   'sessions.list': [{workspaceId:number}, {id:number;title:string|null;live:boolean}[]];
   'sessions.historyPage': [{target:RemoteTarget;before:HistoryCursor|null}, HistoryPage];
@@ -252,6 +293,97 @@ export interface SessionSummary {
    * under its parent in the sidebar instead of listing it as another chat.
    */
   parentSessionId: number | null;
+}
+
+/** Task schedules use local calendar anchors; all run instants are UTC epoch seconds. */
+export interface TaskSchedule {
+  kind: "once" | "interval" | "daily" | "weekdays" | "weekly" | "monthly";
+  zone: string;
+  start: string;
+  every: number;
+  missed: "skip" | "latest" | "onStartup";
+}
+
+export interface TaskAutomation {
+  previous: boolean;
+  memory: string | null;
+  watchFile: string | null;
+  afterTaskId: string | null;
+  inputFile: string | null;
+}
+
+export interface TaskAccess {
+  mode: PermissionMode;
+  approval: "block" | "ask" | "always";
+  mcpTools: string[];
+}
+
+export interface TaskDraft {
+  name: string;
+  instructions: string;
+  provider: string;
+  model: string;
+  effort: string | null;
+  mode: "interactive" | "assisted" | "autonomous";
+  access: TaskAccess | null;
+  schedule: TaskSchedule | null;
+  automatic: boolean;
+  timeoutMinutes: number;
+  waitTimeoutMinutes: number;
+  requiredFile: string | null;
+  automation: TaskAutomation | null;
+}
+
+export interface TaskDefinition {
+  id: string;
+  workspaceId: number;
+  workspacePath: string;
+  revision: number;
+  draft: TaskDraft;
+  paused: boolean;
+}
+
+export interface TaskRun {
+  id: string;
+  requestId: string;
+  task: TaskDefinition;
+  sessionId: number | null;
+  status: "queued" | "running" | "waitingForUser" | "completed" | "blocked" | "failed" | "cancelled" | "interrupted";
+  reason: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  dueAt: number | null;
+}
+
+export interface TaskSnapshot {
+  definitions: TaskDefinition[];
+  runs: TaskRun[];
+  due: Record<string, number>;
+  next: Record<string, number>;
+  suspended: boolean;
+}
+
+export interface PendingRequest {
+  ticket: string;
+  workspaceName: string;
+  sessionTitle: string | null;
+  sessionId: string;
+  isTask: boolean;
+  permission: boolean;
+  title: string;
+  expiresAt: number | null;
+}
+
+export interface ReviewSession {
+  session: SessionSummary;
+  workspace: WorkspaceInfo;
+  question: Extract<import('./agent-events').AgentEvent, { type: 'extension_ui_request' }>;
+}
+
+export interface TaskDesktop {
+  resident: boolean;
+  login: boolean;
+  loginSupported: boolean;
 }
 
 /** User-editable preferences persisted in settings.json. */
