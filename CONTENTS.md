@@ -35,6 +35,9 @@ an agent can load only what its task needs.
 
 ## Where future capabilities land
 
+[Tasks implementation and acceptance plan](docs/plans/tasks.md) — workspace automation, the
+current limits of each execution mode, and acceptance criteria for the six phases.
+
 Check the [ownership map](docs/ai/module-ownership.md) for existing implementations first.
 The intended home of each capability is documented in
 [docs/ai/architecture.md](docs/ai/architecture.md#capability-placement). Do not create empty module
