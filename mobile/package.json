@@ -1,0 +1,6 @@
+{
+  "name": "nabla-mobile",
+  "private": true,
+  "type": "module",
+  "scripts": { "tauri": "tauri" }
+}

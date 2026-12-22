@@ -95,8 +95,8 @@ test("the release version agrees across npm, Tauri, Cargo, AppStream and the bun
   const read = (file: string) => readFileSync(path.join(root, file), "utf8");
   const { version } = JSON.parse(read("package.json"));
   assert.equal(JSON.parse(read("src-tauri/tauri.conf.json")).version, version);
-  for (const manifest of ["Cargo.toml", "Cargo.lock"]) {
-    assert.equal(read(`src-tauri/${manifest}`).match(/name = "nabla"\nversion = "([^"]+)"/)?.[1], version);
+  for (const manifest of ["src-tauri/Cargo.toml", "Cargo.lock"]) {
+    assert.equal(read(manifest).match(/name = "nabla"\nversion = "([^"]+)"/)?.[1], version);
   }
   assert.equal(read("src-tauri/linux/com.ipepio.nabla.metainfo.xml").match(/<release version="([^"]+)"/)?.[1], version);
   const notes = whatsNewToShow(version, "0.4.15");

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["src-tauri", "crates/nabla-remote", "mobile/src-tauri"]
+default-members = ["src-tauri", "crates/nabla-remote"]
+exclude = ["tests/browser-popup-probe"]
+
+# Packed debug info prevents stale per-codegen-unit objects piling up on macOS.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[profile.release.package.xn]
+opt-level = 3
+
+[profile.release.package.ndarray]
+opt-level = 3

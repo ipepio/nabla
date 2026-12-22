@@ -23,6 +23,7 @@ and kills with the app. This file is the entry point for any agent working here.
 | `src/contracts/commands.ts` | The only IPC channel: typed wrappers over Tauri commands |
 | `src/contracts/types.ts` | TypeScript mirrors of the Rust DTOs (camelCase) |
 | `src-tauri/src/lib.rs` | Tauri builder, state wiring, command registration |
+| `crates/nabla-remote/`, `mobile/src-tauri/` | Linked device transport and client-only mobile shell; see `odd/tasks/remote-devices.md`. The Cargo workspace and lockfile live at repository root. |
 | `src-tauri/src/commands.rs`, `src-tauri/src/commands/` | Command layer — the only seam between webview and Rust |
 | `src-tauri/src/store.rs` | SQLite store (`nabla.db`): workspaces + session index, metadata only |
 | `src-tauri/src/settings.rs` | `settings.json`: human-editable preferences, atomic write |

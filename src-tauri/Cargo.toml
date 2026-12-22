@@ -29,6 +29,8 @@ local-voice = ["dep:ort", "dep:ndarray", "dep:ptts", "dep:cpal"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+nabla-remote = { path = "../crates/nabla-remote" }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 # `unstable` is what exposes the multiwebview API (`Window::add_child` +
 # `WebviewBuilder`), the only way to host a second webview — a real embedded
 # browser — inside the app's own window. Nothing else here uses the feature.
@@ -83,29 +85,3 @@ libc = "0.2"
 # splitting `default_vbox` vertically.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
-
-
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
-# The macOS default for dev builds is `split-debuginfo = "unpacked"`, which
-# makes rustc >= 1.88 emit per-codegen-unit objects (`*.rcgu.o`) with random
-# suffixes on every rebuild: they are never overwritten and never collected
-# (upstream rust-lang/rust#161824 — a case there grew 341 GB in 8 weeks). This
-# machine's target/ held 12 GB of them before the first `cargo clean`.
-# `packed` bundles debug info per artifact (the dSYM style Xcode uses) and does
-# not accumulate stray objects.
-[profile.dev]
-debug = "line-tables-only"
-split-debuginfo = "packed"
-
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = "s"
-panic = "abort"
-strip = true
-
-[profile.release.package.xn]
-opt-level = 3
-
-[profile.release.package.ndarray]
-opt-level = 3

@@ -1,0 +1,7 @@
+{
+  "identifier": "mobile",
+  "description": "Remote updates and opt-in QR scanning only",
+  "windows": ["main"],
+  "platforms": ["iOS", "android"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "barcode-scanner:allow-request-permissions", "barcode-scanner:allow-scan", "barcode-scanner:allow-cancel"]
+}
