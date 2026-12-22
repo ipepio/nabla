@@ -17,10 +17,21 @@ const emit = frame => console.log(JSON.stringify(frame));
 function record(role, content) {
   appendFileSync(file, JSON.stringify({ type: 'message', message: { role, content } }) + '\n');
 }
+const task = file.includes('/task-');
 let waiting = false;
 for await (const line of createInterface({input: process.stdin})) {
   const { id, type, message, confirmed } = JSON.parse(line);
   if (type === 'extension_ui_response') {
+    if (task) {
+      if (!waiting || id !== 'task-check' || confirmed !== true) process.exit(5);
+      waiting = false;
+      const content = 'remote task completed';
+      record('assistant',content);
+      emit({type:'turn_end',message:{role:'assistant',content,stopReason:'stop'},toolResults:[]});
+      emit({type:'agent_end',messages:[]});
+      emit({type:'agent_settled'});
+      continue;
+    }
     if (!waiting || id !== 'check-1' || confirmed !== true) process.exit(3);
     waiting = false;
     writeFileSync(join(dir, 'approved'), 'yes');
@@ -39,6 +50,14 @@ for await (const line of createInterface({input: process.stdin})) {
     : type === 'prompt' ? { disposition:'started' } : {};
   emit({type:'response', id, command:type, success:true, data});
   if (type !== 'prompt') continue;
+  if (task) {
+    if (waiting || !message.includes('PRIVATE_TASK_FIXTURE')) process.exit(6);
+    record('user',message);
+    waiting = true;
+    emit({type:'agent_start'});
+    emit({type:'extension_ui_request',id:'task-check',method:'confirm',title:'Continue report?',message:'Fixture confirmation only.'});
+    continue;
+  }
   if (message !== 'test turn' || waiting) process.exit(4);
   record('user', message);
   waiting = true;

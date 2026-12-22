@@ -10,6 +10,8 @@ import { useRemotePeers } from '@/lib/remote-peers';
 import { deviceState, remoteKey } from '@/lib/remote-routing';
 import PeerLinks from './PeerLinks.vue';
 import RemoteChat from './RemoteChat.vue';
+import RemoteTasks from './RemoteTasks.vue';
+import { useTaskI18n } from '../tasks/task-copy';
 
 defineProps<{ mobile?: boolean }>();
 const {status,failed,refresh,foreground}=useRemotePeers();
@@ -26,6 +28,9 @@ const target=ref<RemoteTarget|null>(null);
 const error=ref(false);
 const loading=ref(false);
 const creating=ref(false);
+const { t: taskText } = useTaskI18n();
+const hasTasks = ref(false);
+const showTasks = ref(false);
 const drafts=ref<Record<string,string>>({});
 let generation=0;
 watch(peers,(list,previous)=>{
@@ -39,6 +44,8 @@ watch(peers,(list,previous)=>{
   }
 });
 watch(selected,()=>{
+  hasTasks.value=false;
+  showTasks.value=false;
   target.value=null;
   workspaces.value=[];
   sessions.value=[];
@@ -54,8 +61,13 @@ async function load() {
   loading.value=true;
   error.value=false;
   try {
-    const list=await remoteCall(id,'workspaces.list',null);
+    // A v1 host that predates Tasks has no flag. Never send it an unknown method.
+    const [list, info] = await Promise.all([
+      remoteCall(id,'workspaces.list',null), remoteCall(id,'host.info',null),
+    ]);
     if(generation!==ticket)return;
+    hasTasks.value=info.tasks===true;
+    if(!hasTasks.value) showTasks.value=false;
     workspaces.value=list;
     const ws=workspace.value;
     if(ws===null || !list.some(w=>w.id===ws)) {
@@ -109,11 +121,16 @@ async function start() {
           <select v-model="workspace" :disabled="!online" aria-label="Workspace" class="h-10 min-w-0 flex-1 rounded-lg border bg-background px-2 text-base">
             <option v-for="w in workspaces" :key="w.id" :value="w.id">{{w.name}} · {{w.id}}</option>
           </select>
-          <Button v-if="control" :disabled="creating || !workspace" @click="start"><PlusIcon/>{{t('remote.new')}}</Button>
+          <Button v-if="control && !showTasks" :disabled="creating || !workspace" @click="start"><PlusIcon/>{{t('remote.new')}}</Button>
         </div>
-        <p v-if="loading" role="status">{{t('remote.loading')}}</p>
+        <div v-if="hasTasks && workspace" class="flex gap-1 rounded-xl bg-muted p-1">
+          <Button class="flex-1" :variant="showTasks?'ghost':'secondary'" :aria-pressed="!showTasks" @click="showTasks=false">{{t('remote.back')}}</Button>
+          <Button class="flex-1" :variant="showTasks?'secondary':'ghost'" :aria-pressed="showTasks" :disabled="creating" :aria-label="t('remote.workspaceTasks')" @click="showTasks=true">{{taskText('board.title')}}</Button>
+        </div>
+        <RemoteTasks v-if="showTasks && workspace" :key="`${selected}:${workspace}`" :peer-id="selected" :workspace-id="workspace" :online="online" :control="control" :foreground="foreground" />
+        <p v-else-if="loading" role="status">{{t('remote.loading')}}</p>
         <p v-else-if="!sessions.length && online" class="mt-8 text-center text-muted-foreground">{{t('remote.noSessions')}}</p>
-        <div class="min-h-0 flex-1 overflow-y-auto">
+        <div v-else class="min-h-0 flex-1 overflow-y-auto">
           <button v-for="row in sessions" :key="row.id" :disabled="!online" class="flex min-h-12 w-full items-center gap-3 border-b px-2 py-3 text-start hover:bg-accent disabled:opacity-60" @click="workspace && (target={workspaceId:workspace,sessionId:row.id})">
             <span class="size-2 shrink-0 rounded-full" :class="row.live && online?'bg-success':'bg-muted'" />
             <span class="min-w-0 truncate">{{row.title||`#${row.id}`}}</span>

@@ -1,5 +1,5 @@
 // Loaded only by the smoke server in isolated WebKit windows. Exercise Vue controls and the public IPC seam.
-import { getSettings, listWorkspaces, liveSessionIds, onRemoteEvent, remoteCall, remoteStatus } from '/src/contracts/commands.ts';
+import { getSettings, listWorkspaces, liveSessionIds, onRemoteEvent, remoteCall, remoteStatus, saveTask, listTasks, runTask, endTask } from '/src/contracts/commands.ts';
 
 const sleep = n => new Promise(resolve => setTimeout(resolve, n));
 const button = name => [...document.querySelectorAll('button')].find(el =>
@@ -34,6 +34,11 @@ export async function run(root, exchange) {
   const shared = name => wait(name,()=>exchange(name));
   await report('isolated Tauri profile loaded');
   if (role === 'host') {
+    const definition = await saveTask(workspace.id, null, null, {
+      name:'Smoke report', instructions:'PRIVATE_TASK_FIXTURE', provider:'nan',model:'deepseek-v4-flash',
+      effort:null, mode:'assisted', access:null, schedule:null, automatic:false, timeoutMinutes:2,
+      waitTimeoutMinutes:2, requiredFile:null, automation:null,
+    });
     await click('Settings');
     await click('Linked devices');
     const toggle=await wait('host switch',()=>field('Allow connections to this Nabla'));
@@ -47,10 +52,15 @@ export async function run(root, exchange) {
     const pending=await wait('approval',async()=>(await remoteStatus()).pending);
     assert(pending.peerId===await shared('clientId'),'unexpected client');
     await wait('read only',()=>document.querySelector('input[type=radio][value=read]:checked'));
+    const initial = await runTask(workspace.id, definition.id, definition.revision, 'local-preview', null);
+    await wait('host waiting', async () => (await listTasks(workspace.id)).runs[0]?.status === 'waitingForUser');
     await click('Authorize');
     await shared('readChecked');
+    await endTask(workspace.id, initial.id, true);
     await click('Control');
     await report('granted control');
+    const finished=await wait('finished task',async()=> (await listTasks(workspace.id)).runs.find(r=>r.status==='completed'));
+    await exchange('closedTaskId',finished.sessionId);
     await shared('resumed');
     await click('Revoke');
     await wait('revoked',async()=>!(await remoteStatus()).config.inboundPeers.length);
@@ -73,7 +83,16 @@ export async function run(root, exchange) {
   if(!restart){
     assert(await refused(()=>remoteCall(id,'sessions.start',{workspaceId:ws})),'read could start a turn');
     assert((await remoteCall(id,'sessions.list',{workspaceId:ws})).length===0,'unexpected session');
-    await report('read succeeded, mutation denied');
+    const board=await remoteCall(id,'tasks.list',{workspaceId:ws,before:null});
+    const task=board.definitions[0];
+    assert(task.name==='Smoke report' && !JSON.stringify(board).includes('PRIVATE_TASK_FIXTURE'),'Task projection');
+    const runId = board.runs[0].id;
+    const view = await remoteCall(id,'tasks.historyPage',{workspaceId:ws,runId,before:null});
+    assert(view.run.status==='waitingForUser' && view.questions.length===0 && view.expiresAt===null,'read exposed pending Task question');
+    assert(await refused(()=>remoteCall(id,'tasks.answer',{workspaceId:ws,runId,requestId:'task-check',answer:{confirmed:true}})),'read could approve');
+    assert(await refused(()=>remoteCall(id,'tasks.cancel',{workspaceId:ws,runId})),'read could cancel');
+    assert(await refused(()=>remoteCall(id,'tasks.run',{workspaceId:ws,taskId:task.id,revision:task.revision,requestId:'blocked'})),'read could run a Task');
+    await report('read succeeded, chat and Task mutations denied');
     await exchange('readChecked',true);
   }
   await wait('scope control',async()=>{
@@ -84,6 +103,32 @@ export async function run(root, exchange) {
   select.value=id;
   select.dispatchEvent(new Event('change',{bubbles:true}));
   if (!restart) {
+    await click('Workspace tasks');
+    await click('Run now');
+    await click('Confirm run');
+    await wait('Task question',()=>field('Continue report?')?.querySelector('[role=option][aria-disabled=false]'));
+    field('Continue report?').querySelector('[role=option]').click();
+    await wait('Task result',()=>document.body.textContent.includes('remote task completed'));
+    assert(!document.body.textContent.includes('PRIVATE_TASK_FIXTURE'),'expanded Task prompt exposed');
+    const closed={workspaceId:ws,sessionId:await shared('closedTaskId')};
+    for (const method of ['sessions.open','sessions.stop','sessions.state']) {
+      assert(await refused(()=>remoteCall(id,method,closed)),`Task accepted ${method}`);
+    }
+    assert(await refused(()=>remoteCall(id,'sessions.sendPrompt',{...closed,text:'never send',images:[]})),'Task accepted a chat prompt');
+    await click('Back to tasks');
+    await click('Run now');
+    await click('Confirm run');
+    await wait('second Task question',()=>field('Continue report?'));
+    await click('Cancel run');
+    await wait('cancelled Task',()=>document.body.textContent.includes('Cancelled'));
+    await click('Back to tasks');
+    await click('Pause');
+    await wait('paused Task',async()=> (await remoteCall(id,'tasks.list',{workspaceId:ws,before:null})).definitions[0].paused);
+    const after=await remoteCall(id,'tasks.list',{workspaceId:ws,before:null});
+    assert(after.runs.length===3 && after.runs[1].status==='completed' && after.runs[0].status==='cancelled' && after.runs[2].status==='cancelled','wrong run history');
+    assert((await remoteCall(id,'sessions.list',{workspaceId:ws})).length===0,'Task appeared in chat list');
+    await report('Task run, question, result, closed-session isolation, cancellation and pause');
+    await click('Sessions');
     await click('New conversation');
     const input=await wait('remote composer',()=>field('Message the agent on this workstation…'));
     const sessionId=(await remoteCall(id,'sessions.list',{workspaceId:ws}))[0].id;
