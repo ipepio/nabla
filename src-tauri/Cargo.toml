@@ -34,7 +34,9 @@ qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 # `unstable` is what exposes the multiwebview API (`Window::add_child` +
 # `WebviewBuilder`), the only way to host a second webview — a real embedded
 # browser — inside the app's own window. Nothing else here uses the feature.
-tauri = { version = "2", features = ["unstable"] }
+tauri = { version = "2", features = ["unstable", "tray-icon"] }
+# Calendar recurrences use named time zones, including skipped and repeated wall times.
+jiff = "0.2.44"
 tauri-plugin-opener = "2"
 # Native folder picker for the workspace add flow (S9).
 tauri-plugin-dialog = "2"
