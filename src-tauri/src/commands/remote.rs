@@ -5,6 +5,8 @@ use nabla_remote::{Call, ClientAction, EndpointId, Remote, Scope, Target};
 use serde_json::{Value, json};
 use tauri::{Manager, State};
 
+mod task_calls;
+
 fn local(view: &tauri::Webview) -> Result<(), String> {
     if view.label() != "main" {
         return Err("Main webview required".into());
@@ -149,11 +151,26 @@ fn available(state: State<'_, AppState>) -> Result<Vec<Value>, String> {
 
 /// Authorization was checked at stream admission. All existing-session operations additionally
 /// validate the workspace/session pair, including those whose local API takes only the row id.
-pub(crate) async fn remote_dispatch(app: &tauri::AppHandle, call: Call) -> Result<Value, String> {
+pub(crate) async fn remote_dispatch(
+    app: &tauri::AppHandle,
+    scope: Scope,
+    call: Call,
+) -> Result<Value, String> {
+    if !scope.allows(&call) {
+        return Err("Permission denied".into());
+    }
     let state = app.state::<AppState>();
     let queue = app.state::<Queue>();
     let target = match &call {
         Call::Info | Call::Subscribe => return Err("Transport only".into()),
+        Call::TaskList { .. }
+        | Call::TaskHistory { .. }
+        | Call::TaskRun { .. }
+        | Call::TaskPause { .. }
+        | Call::TaskCancel { .. }
+        | Call::TaskAnswer { .. } => {
+            return task_calls::dispatch(app, scope, call).await;
+        }
         Call::Workspaces => {
             return Ok(json!(
                 super::list_workspaces(state)?
@@ -168,7 +185,7 @@ pub(crate) async fn remote_dispatch(app: &tauri::AppHandle, call: Call) -> Resul
                 .collect();
             let rows: Vec<_> = super::list_sessions(state, *workspace_id)?
                 .into_iter()
-                .filter(|s| s.parent_session_id.is_none())
+                .filter(|s| s.parent_session_id.is_none() && !s.is_task())
                 .map(|s| json!({"id":s.id,"title":s.title,"live":live.contains(&s.id.to_string())}))
                 .collect();
             return Ok(Value::Array(rows));
@@ -202,8 +219,12 @@ pub(crate) async fn remote_dispatch(app: &tauri::AppHandle, call: Call) -> Resul
         | Call::CancelQueued { target: t, .. }
         | Call::Answer { target: t, .. } => t.clone(),
     };
-    ensure_session_in_workspace(&state.store, target.workspace_id, target.session_id)?;
-    dispatch_session(app, state, queue, target, call).await
+    let row = ensure_session_in_workspace(&state.store, target.workspace_id, target.session_id)?;
+    // Guessing a Task's session row must never bypass the run identity, clock or permission gate.
+    if row.is_task() {
+        return Err("Task runs require a run ID".into());
+    }
+    dispatch_session(app, state, queue, target, scope, call).await
 }
 
 async fn dispatch_session(
@@ -211,6 +232,7 @@ async fn dispatch_session(
     state: State<'_, AppState>,
     queue: State<'_, Queue>,
     target: Target,
+    scope: Scope,
     call: Call,
 ) -> Result<Value, String> {
     let (ws, id) = (target.workspace_id, target.session_id);
@@ -230,7 +252,9 @@ async fn dispatch_session(
         Call::State(_) => {
             let status = super::session_status(state, ws, id)?;
             let mut result = queue.run(app, target, Task::State).await?;
-            if let Some(list) = result["questions"].as_array_mut() {
+            if scope == Scope::Read {
+                result["questions"] = json!([]);
+            } else if let Some(list) = result["questions"].as_array_mut() {
                 list.retain(shareable);
             }
             result["status"] = json!(status.status);

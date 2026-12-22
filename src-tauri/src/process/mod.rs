@@ -365,6 +365,7 @@ pub struct ProcessManager {
     /// that is the failure mode this field makes visible to the caller (see
     /// `lib.rs`, which reports it once at boot).
     permissions_extension: Option<PathBuf>,
+    task_access: Option<crate::tasks::access::TaskAccess>,
     /// The subagent helpers (`subagent-helpers.md`, H2). `None` when it could not
     /// be materialized: every session still works, it simply cannot delegate.
     ///
@@ -384,6 +385,39 @@ impl ProcessManager {
         ProcessManager::with_timeouts(sink, Timeouts::default())
     }
 
+    /// One launch can observe raw lifecycle events without changing the sink
+    /// of any existing child. The shared registry still owns stop and exit.
+    pub(crate) fn for_task(
+        &self,
+        observe: EventSink,
+        draft: &crate::tasks::model::Draft,
+    ) -> Result<Self, String> {
+        let mut handle = self.clone();
+        let show_chat = draft.can_attach();
+        // Permission confirmations come from the gate, not from ask_* tools.
+        if draft.mode == crate::tasks::model::Mode::Autonomous {
+            handle.ask_extension = None;
+        }
+        handle.task_access = draft.access.clone();
+        if let Some(access) = &draft.access {
+            access.validate()?;
+            let dir = self.data_dir.as_deref().ok_or("Task policy directory unavailable")?;
+            handle.permissions_extension = Some(extensions::task_permissions(dir)
+                .map_err(|e| format!("Task permission hook unavailable: {e}"))?);
+        } else {
+            handle.permissions_extension = None;
+            handle.data_dir = None;
+        }
+        let bridge = self.sink.clone();
+        handle.sink = Arc::new(move |key, event| {
+            observe(key, event);
+            if show_chat {
+                bridge(key, event);
+            }
+        });
+        Ok(handle)
+    }
+
     pub fn with_timeouts(sink: EventSink, timeouts: Timeouts) -> ProcessManager {
         ProcessManager {
             sink,
@@ -393,6 +427,7 @@ impl ProcessManager {
             tool_image_context_extension: None,
             compaction_extension: None,
             permissions_extension: None,
+            task_access: None,
             subagents_extension: None,
             data_dir: None,
         }

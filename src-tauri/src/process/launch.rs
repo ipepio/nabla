@@ -31,6 +31,7 @@ pub(super) struct SpawnLayout<'a> {
     pub(super) tool_image_context_extension: Option<&'a Path>,
     pub(super) compaction_extension: Option<&'a Path>,
     pub(super) permissions_extension: Option<&'a Path>,
+    pub(super) task_access: Option<&'a crate::tasks::access::TaskAccess>,
     /// The subagent helpers (`subagent-helpers.md`, H2), ALREADY decided for this
     /// spawn: `None` when the master switch of `agent-profiles.md` is off or no
     /// profile is enabled (S3, S8).
@@ -108,6 +109,41 @@ pub(super) fn spawn_args(
     // appendSystemPrompt), so extension discovery is disabled and only the
     // extensions Nabla itself needs are loaded back explicitly.
     args.push("--no-extensions".to_string());
+    if crate::tasks::is_task_path(session_file) {
+        // Do not load workspace-supplied extensions or implicitly expose the
+        // foreground browser, terminal, delegation or MCP discovery tools.
+        args.extend(
+            [
+                "--no-approve",
+                "--no-context-files",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+            ]
+            .map(str::to_owned),
+        );
+        if let Some(ask) = layout.ask_extension {
+            args.extend(["-e".into(), ask.to_string_lossy().into_owned()]);
+        }
+        if let (Some(grant), Some(gate)) = (layout.task_access, layout.permissions_extension) {
+            args.extend(["-e".into(), gate.to_string_lossy().into_owned()]);
+            if grant.mcp_tools.is_empty() {
+                args.push("--no-mcp".into());
+            } else {
+                args.extend(["-e", "builtin:mcp", "--exclude-tools",
+                    "codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource"].map(str::to_owned));
+            }
+            args.extend(["--tools".into(), grant.tools(layout.ask_extension.is_some())]);
+        } else {
+            args.push("--no-mcp".into());
+            if layout.ask_extension.is_some() {
+                args.extend(["--tools".into(), "ask_select,ask_input,ask_confirm".into()]);
+            } else {
+                args.push("--no-tools".into());
+            }
+        }
+        return args;
+    }
     args.push("-e".to_string());
     args.push("builtin:mcp".to_string());
     if let Some(path) = layout.tool_image_context_extension {
@@ -227,6 +263,13 @@ pub(super) fn build_command(
     }
     if let Some(agent_dir) = crate::pi_runtime::agent_dir() {
         command.env("PI_CODING_AGENT_DIR", agent_dir);
+    }
+    if let Some(access) = layout.task_access {
+        // The serialized ceiling is immutable for this child. The projection
+        // below is re-read by the hook so a profile restriction takes effect.
+        if let Ok(snapshot) = serde_json::to_string(access) {
+            command.env("NABLA_TASK_ACCESS", snapshot);
+        }
     }
     if let Some(dir) = layout.data_dir {
         // L4 of `permission-modes.md`: the gate reads `<data_dir>/permissions.json`

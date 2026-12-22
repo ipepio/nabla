@@ -129,6 +129,8 @@ mod prompts;
 mod recall;
 mod remote;
 pub use remote::*;
+pub(crate) mod requests;
+pub(crate) mod tasks;
 pub(crate) use recall::clear_stale_recall;
 mod providers_api;
 mod session_index;

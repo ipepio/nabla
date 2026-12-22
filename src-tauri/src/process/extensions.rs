@@ -76,6 +76,17 @@ pub fn materialize_permissions_extension(data_dir: &Path) -> std::io::Result<Pat
     )
 }
 
+/// Only a Task that explicitly grants tools loads this entry. Its sibling is
+/// the same live policy reader and graphical admin gate used by normal chats.
+pub(super) fn task_permissions(data_dir: &Path) -> std::io::Result<PathBuf> {
+    materialize_permissions_extension(data_dir)?;
+    materialize_extension(
+        data_dir,
+        "nabla-task-permissions.ts",
+        include_str!("../../../resources/nabla-task-permissions.ts"),
+    )
+}
+
 /// Writes the optional-compaction-model extension into
 /// `<data_dir>/extensions/nabla-compaction.ts`. Not fatal when missing: Pi keeps
 /// using the session's model for every compaction.

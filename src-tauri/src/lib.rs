@@ -26,6 +26,7 @@ mod privilege;
 mod process;
 mod providers;
 mod remote;
+mod requests;
 mod rpc;
 mod settings;
 mod shell;
@@ -34,6 +35,7 @@ mod single_instance;
 mod skills;
 mod store;
 mod suggest_next_prompt;
+mod tasks;
 mod updater;
 mod usage;
 // Embedded local CPU voice models & downloader (TTS/STT).
@@ -141,6 +143,7 @@ pub fn run() {
             // bridge from a pi process to the webview (S6): each event leaves
             // as `agent-event` with the camelCase `{ sessionId, event }`
             // envelope the TS contracts mirror (R4).
+            requests::install(app.handle());
             let handle = app.handle().clone();
             let events = nabla_remote::Events::default();
             let remote_events = events.clone();
@@ -152,6 +155,7 @@ pub fn run() {
                     if commands::is_probe_key(session_id) {
                         return;
                     }
+                    requests::observe(&handle, session_id, event);
                     let envelope = AgentEventEnvelope { session_id, event };
                     let _ = handle.emit("agent-event", envelope);
                     if remote_events.has_listeners() && let Some(update) = event_bridge::remote_projection(event) {
@@ -264,6 +268,25 @@ pub fn run() {
                     }
                 });
             remote::install(app.handle(), &data_dir, events);
+            let task_events = app.handle().clone();
+            let tasks = tasks::Host::open(
+                config_dir.clone(),
+                data_dir.clone(),
+                store.clone(),
+                runtime.clone(),
+                Arc::new(move |run| {
+                    if run.status == tasks::model::Status::Running
+                        && run.task.draft.mode == tasks::model::Mode::Interactive
+                    {
+                        tasks::desktop::present_main(&task_events);
+                    }
+                    if run.status.terminal() && let Some(id) = run.session_id {
+                        requests::settle(&task_events, id, None);
+                    }
+                    remote::notify_tasks(&task_events, run.task.workspace_id);
+                    let _ = task_events.emit("task-event", run);
+                }),
+            );
             app.manage(AppState {
                 store,
                 config_dir,
@@ -309,6 +332,17 @@ pub fn run() {
                 voice_tts: Arc::new(voice::VoiceTtsEngine::new()),
                 voice_recorder: Arc::new(voice::VoiceRecorderState::new()),
             });
+            // A damaged task profile must not prevent ordinary chat from starting.
+            app.manage(tasks);
+            tasks::desktop::install(app.handle());
+            if let Ok(host) = app.state::<tasks::Service>().inner() {
+                let app_handle = app.handle().clone();
+                if let Err(error) = host.start_clock(move |next| {
+                    tasks::desktop::update(&app_handle, next);
+                }) {
+                    eprintln!("Task scheduling unavailable: {error}");
+                }
+            }
             // S4 of `webview-control.md` (T3): the endpoint is written into pi's
             // global `mcp.json` so every session pi spawns already carries the
             // `nabla-browser` tools. On a background thread on purpose: the
@@ -385,6 +419,24 @@ pub fn run() {
             // setting, never an edit of pi's read-only catalogues.
             commands::set_model_hidden,
             commands::list_sessions,
+            commands::requests::list_pending_requests,
+            commands::requests::take_request_review,
+            commands::requests::review_session,
+            commands::tasks::list_tasks,
+            commands::tasks::save_task,
+            commands::tasks::pause_task,
+            commands::tasks::delete_task,
+            commands::tasks::run_task,
+            commands::tasks::dismiss_task,
+            commands::tasks::end_task,
+            commands::tasks::suspend_tasks,
+            commands::tasks::preview_schedule,
+            commands::tasks::task_artifact,
+            commands::tasks::export_task_output,
+            commands::tasks::task_session,
+            commands::tasks::task_attention,
+            commands::tasks::get_task_desktop,
+            commands::tasks::set_task_desktop,
             commands::get_settings,
             commands::save_settings,
             // S1/S3/S6 of `agent-profiles.md`: the subagent profiles are Nabla's
@@ -599,6 +651,9 @@ pub fn run() {
             // Keep exclusive ownership until this run's MCP registration and
             // supervised children are gone, even during a simultaneous restart.
             tauri::async_runtime::block_on(app.state::<nabla_remote::Remote>().shutdown());
+            if let Ok(host) = app.state::<tasks::Service>().inner() {
+                host.shutdown();
+            }
             let _ = commands::unregister_mcp_server(&state);
             state.runtime.stop_all();
             state.acp.stop_all();

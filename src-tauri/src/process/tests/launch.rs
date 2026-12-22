@@ -1,5 +1,45 @@
 use super::*;
 
+#[test]
+fn task_session_only_exposes_questions_even_with_normal_extensions_enabled() {
+    let args = spawn_args(
+        Path::new("/tmp/sessions/task-abcdef1234567890abcdef1234567890.jsonl"),
+        SessionModel { provider: "example", model: "test", thinking: None },
+        SpawnLayout {
+            ask_extension: Some(Path::new("/ask.ts")),
+            subagents_extension: Some(Path::new("/children.ts")),
+            delegating: true,
+            ..Default::default()
+        },
+    );
+    for flag in ["--no-mcp", "--no-extensions", "--no-approve", "--no-context-files", "--no-skills"] {
+        assert!(args.iter().any(|arg| arg == flag), "missing {flag}");
+    }
+    assert!(args.windows(2).any(|p| p == ["--tools", "ask_select,ask_input,ask_confirm"]));
+    assert!(!args.iter().any(|s| s == "builtin:mcp" || s == "/children.ts"));
+}
+
+#[test]
+fn reviewed_tasks_load_the_gate_and_only_the_explicit_tool_set() {
+    use crate::tasks::access::{AccessMode, Approval, TaskAccess};
+    let mut access = TaskAccess { mode: AccessMode::Write, approval: Approval::Ask, mcp_tools: vec![] };
+    let args = |grant: &TaskAccess, gate| spawn_args(
+        Path::new("/sessions/task-a.jsonl"),
+        SessionModel { provider: "example", model: "test", thinking: None },
+        SpawnLayout { task_access: Some(grant), permissions_extension: gate, ..Default::default() },
+    );
+    let gate = Some(Path::new("/trusted/nabla-task-permissions.ts"));
+    let local = args(&access, gate);
+    assert!(local.iter().any(|a| a == "--no-mcp"));
+    assert!(local.windows(2).any(|p| p == ["--tools", "read,ls,find,grep,write,edit,bash"]));
+    assert!(args(&access, None).iter().any(|a| a == "--no-tools"));
+    access.mcp_tools.push("mcp__demo__list".into());
+    let network = args(&access, gate);
+    assert!(network.iter().any(|a| a == "builtin:mcp"));
+    assert!(network.iter().any(|a| a.ends_with(",mcp__demo__list")));
+    assert!(!network.iter().any(|a| a.contains("ask_confirm")));
+}
+
 // S2/S3/S7: the invocation shape. Provider and model are passed per spawn
 // (S7), so pi can never fall back to the provider it would pick on its own.
 // B1 of `agent-question-bridge.md`: the question extension is loaded with a
@@ -29,6 +69,7 @@ fn spawn_args_match_the_pi_rpc_invocation() {
             permissions_extension: Some(Path::new("/tmp/nabla/extensions/nabla-permissions.ts")),
             subagents_extension: Some(Path::new("/tmp/nabla/extensions/nabla-subagents.ts")),
             data_dir: Some(Path::new("/tmp/nabla")),
+            task_access: None,
             delegating: true,
         },
     );
@@ -129,6 +170,7 @@ fn spawn_args_with_the_gate_closed_are_the_invocation_without_delegation() {
             // them, which is the whole point of the gate.
             subagents_extension: None,
             data_dir: Some(Path::new("/d")),
+            task_access: None,
             delegating: false,
         },
     );
@@ -167,6 +209,7 @@ fn opening_the_gate_adds_only_the_helpers_and_the_routing_table() {
         permissions_extension: Some(Path::new("/d/nabla-permissions.ts")),
         subagents_extension: subagents,
         data_dir: Some(Path::new("/d")),
+        task_access: None,
         delegating,
     };
     let model = SessionModel {
@@ -296,6 +339,7 @@ fn build_command_forwards_the_data_dir_and_never_the_mode() {
             permissions_extension: Some(Path::new("/data/extensions/nabla-permissions.ts")),
             subagents_extension: None,
             data_dir: Some(Path::new("/data")),
+            task_access: None,
             delegating: false,
         },
     );

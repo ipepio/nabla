@@ -474,6 +474,9 @@ pub async fn set_session_model(
         credentials: credentials_path(&state),
     };
     if let Ok(row) = session_row_by_id(&env.store, &session_id.to_string()) {
+        if row.is_task() {
+            return Err("The model is pinned for the duration of a task run".into());
+        }
         set_active_session_path(&state, &row.pi_session_path);
     }
     tauri::async_runtime::spawn_blocking(move || {

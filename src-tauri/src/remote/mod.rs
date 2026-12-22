@@ -1,5 +1,5 @@
 //! Network tasks know nothing about Tauri commands. Only the main, local webview can manage links.
-use nabla_remote::{Call, Events, Handler, Remote, ResponseFuture};
+use nabla_remote::{Call, Events, Handler, Remote, ResponseFuture, Scope};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -12,7 +12,12 @@ use tokio::sync::oneshot;
 
 struct Desktop(AppHandle);
 impl Handler for Desktop {
-    fn handle(&self, call: Call) -> ResponseFuture {
+    fn supports_tasks(&self) -> bool {
+        self.0
+            .try_state::<crate::tasks::Service>()
+            .is_some_and(|s| s.inner().is_ok())
+    }
+    fn handle(&self, scope: Scope, call: Call) -> ResponseFuture {
         let app = self.0.clone();
         Box::pin(async move {
             let refresh = matches!(
@@ -26,7 +31,18 @@ impl Handler for Desktop {
                     | Call::CancelQueued { .. }
                     | Call::SendPrompt { .. }
             );
-            let result = crate::commands::remote_dispatch(&app, call).await;
+            let task_change = match &call {
+                Call::TaskPause { workspace_id, .. } | Call::TaskRun { workspace_id, .. } => {
+                    Some(*workspace_id)
+                }
+                _ => None,
+            };
+            let result = crate::commands::remote_dispatch(&app, scope, call).await;
+            if let Some(workspace) = task_change
+                && result.is_ok()
+            {
+                notify_tasks(&app, workspace);
+            }
             if refresh && result.is_ok() {
                 app.state::<Events>().publish("", json!({"type":"changed"}));
             }
@@ -35,6 +51,17 @@ impl Handler for Desktop {
                 "Workstation refused the request. Refresh the session before retrying.".to_owned()
             })
         })
+    }
+}
+
+/// The full local task event includes the draft and automation context. Publish only invalidation.
+pub(crate) fn notify_tasks(app: &AppHandle, workspace_id: i64) {
+    let events = app.state::<Events>();
+    if events.has_listeners() {
+        events.publish(
+            "",
+            json!({"type":"tasks_changed", "workspaceId":workspace_id}),
+        );
     }
 }
 

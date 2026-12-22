@@ -116,7 +116,8 @@ impl Network {
             let mut receiver = None;
             let result: ResponseFuture = match call {
                 Call::Info => {
-                    let info = json!({"name":welcome.name,"scope":scope,"version":1});
+                    let tasks = self.handler.as_ref().is_some_and(|h| h.supports_tasks());
+                    let info = json!({"name":welcome.name,"scope":scope,"version":1,"tasks":tasks});
                     Box::pin(async move { Ok(info) })
                 }
                 Call::Subscribe if !subscribed => {
@@ -129,7 +130,7 @@ impl Network {
                     .handler
                     .as_ref()
                     .ok_or_else(|| io::Error::other("no host"))?
-                    .handle(call),
+                    .handle(scope, call),
                 _ => Box::pin(async { Err("Permission denied".into()) }),
             };
             let stream = conn.clone();

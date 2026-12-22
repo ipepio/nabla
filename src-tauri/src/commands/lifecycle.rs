@@ -333,24 +333,28 @@ pub async fn start_session(
 /// answered.
 #[tauri::command]
 pub fn answer_ui_request(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
+    tasks: State<'_, crate::tasks::Service>,
     workspace_id: i64,
     session_id: i64,
     request_id: String,
     answer: UiAnswer,
 ) -> Result<(), String> {
-    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
+    let row = ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
     if request_id.trim().is_empty() {
         return Err("question id is empty".to_string());
     }
     let key = session_id.to_string();
-    if state.acp.has_session(&key) {
-        return state.acp.answer_ui_request(&key, &request_id, &answer);
+    if row.is_task() {
+        super::tasks::host(&tasks)?.answer(session_id, &request_id, &answer)?;
+    } else if state.acp.has_session(&key) {
+        state.acp.answer_ui_request(&key, &request_id, &answer)?;
+    } else {
+        state.runtime.answer_ui_request(&key, &request_id, &answer).map_err(display_err)?;
     }
-    state
-        .runtime
-        .answer_ui_request(&key, &request_id, &answer)
-        .map_err(display_err)
+    crate::requests::settle(&app, session_id, Some(&request_id));
+    Ok(())
 }
 
 /// Stops the session's pi process (S4).
@@ -497,6 +501,9 @@ pub(super) fn delete_session_core(
         .map_err(display_err)?
         .ok_or_else(|| unknown_session(&session_id.to_string()))?;
 
+    if row.is_task() {
+        return Err("Task history is read-only".into());
+    }
     // Best effort, and deliberately the hard stop: the transcript is archived and
     // the index row dropped, so the child must really be gone (S2 of
     // `turn-continuity.md` covers the human's stop, not a delete).
@@ -541,7 +548,7 @@ pub async fn hibernate_session(
 ) -> Result<bool, String> {
     let runtime = state.runtime.clone();
     let row = session_row_by_id(&state.store, &session_id.to_string())?;
-    if row.parent_session_id.is_some() {
+    if row.parent_session_id.is_some() || row.is_task() {
         return Ok(false);
     }
     tauri::async_runtime::spawn_blocking(move || runtime.hibernate_idle(&session_id.to_string()))

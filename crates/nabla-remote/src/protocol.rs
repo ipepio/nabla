@@ -50,6 +50,40 @@ pub enum Call {
     Subagents(Target),
     #[serde(rename = "models.list")]
     Models,
+    #[serde(rename = "tasks.list")]
+    TaskList {
+        workspace_id: i64,
+        before: Option<String>,
+    },
+    #[serde(rename = "tasks.historyPage")]
+    TaskHistory {
+        workspace_id: i64,
+        run_id: String,
+        before: Option<Value>,
+    },
+    #[serde(rename = "tasks.run")]
+    TaskRun {
+        workspace_id: i64,
+        task_id: String,
+        revision: u64,
+        request_id: String,
+    },
+    // Intentionally not a boolean: a remote pause can never activate a schedule.
+    #[serde(rename = "tasks.pause")]
+    TaskPause {
+        workspace_id: i64,
+        task_id: String,
+        revision: u64,
+    },
+    #[serde(rename = "tasks.cancel")]
+    TaskCancel { workspace_id: i64, run_id: String },
+    #[serde(rename = "tasks.answer")]
+    TaskAnswer {
+        workspace_id: i64,
+        run_id: String,
+        request_id: String,
+        answer: Value,
+    },
     #[serde(rename = "sessions.start")]
     Start { workspace_id: i64 },
     #[serde(rename = "sessions.open")]
@@ -94,8 +128,14 @@ impl Scope {
             | State(_)
             | Model(_)
             | Subagents(_)
+            | TaskList { .. }
+            | TaskHistory { .. }
             | Models => true,
-            Start { .. }
+            TaskRun { .. }
+            | TaskPause { .. }
+            | TaskCancel { .. }
+            | TaskAnswer { .. }
+            | Start { .. }
             | Open(_)
             | Stop(_)
             | SendPrompt { .. }

@@ -48,6 +48,9 @@ pub(super) async fn open_session_core(
     // The index row is the runtime key (S1): resolving it first means an id that
     // is not indexed can never reach the spawn path.
     let row = session_row_by_id(store, session_id)?;
+    if row.is_task() {
+        return Err("Task history is read-only".into());
+    }
 
     // The model pair belongs to the session (v8), so both a reused and a newly
     // spawned conversation resume the model it was last running.
@@ -140,6 +143,9 @@ pub async fn open_session(
     let registration = state.mcp_registration.clone();
     let key = session_id.clone();
     let row = session_row_by_id(&store, &key)?;
+    if row.is_task() {
+        return Err("Open this run from Tasks".into());
+    }
 
     // v8: opening a session (live or paused) always starts from its own pair,
     // never from the global selector.

@@ -11,6 +11,7 @@ Nabla (one OS app, no external daemon)
 │   ├── commands.rs + commands/   IPC facade and domain adapters
 │   ├── store.rs             nabla.db (SQLite/rusqlite): workspaces + session index
 │   ├── settings.rs          settings.json: human-editable preferences
+│   ├── tasks/               per-profile schedule, run journal and restricted Pi dispatch
 │   ├── process/             one supervised Pi child per live core session (NDJSON)
 │   ├── acp/                 supervised external agent CLIs, distinct from Pi
 │   └── mcp_server/          authenticated loopback tools and stdio bridge
@@ -59,6 +60,29 @@ in the local `.docs/04-arquitectura-base.md`; treat it as provisional until vers
 
 ## Important flows
 
+- **Workspace Tasks:** `commands/tasks.rs` → `tasks/host.rs` → `tasks/runner.rs`. One profile owner
+  checks the schedule and pending events every five seconds, independently of Vue. `tasks.json` is
+  editable configuration; separate `task-approvals/` records bind unattended execution to reviewed
+  definitions. `task-queue.json` tracks pending times; `tasks-journal.jsonl` records claims, immutable
+  run snapshots, bindings and outcomes. Chat content stays in `sessions/task-<runId>.jsonl`. The host
+  restores missing session index rows for matching workspaces and marks unresolved claims interrupted.
+  Opening history reads pages without invoking `open_session`. The supervisor omits project resources
+  and all work tools unless explicitly reviewed. `tasks/access.rs` defines the grant. For tool-enabled
+  runs, `resources/nabla-task-permissions.ts` must register before the first prompt. It intersects the
+  ceiling with the live profile and can request one-shot consent even for an autonomous run. MCP is
+  opt-in by exact name. No workspace boundary is claimed for arbitrary shell commands or external MCP.
+  A settled ordinary chat answer can offer a structured `nabla-task` proposal. Only the user-facing
+  review card can apply it, through the same Task commands. The chat model is not a scheduler.
+  `agent_settled`, not a prompt acknowledgment, ends automatic work. Close-to-tray is optional; Quit
+  shuts down the clock and children. See the [phase plan and limits](../plans/tasks.md).
+- **Pending requests:** `requests.rs` observes dialog frames for all indexed sessions, issues
+  process-local navigation tickets and owns native background alerts. The tray and sidebar open the
+  same queue; a notification click restores the main window and queues only its ticket. A remounted
+  webview takes the pending activation after subscribing. `commands/requests.rs` resolves a live ticket
+  to a workspace, session and question, never a command to approve. The frontend attaches without
+  `open_session` and focuses that request. Successful replies, process stops and completed turns retire
+  tickets. `tasks/clock.rs` stops charging work time during a wait, and expiry is checked at delivery
+  as well as on the host tick. The original process must remain live to answer Pi's request ID.
 - **Desktop relaunch:** `src-tauri/src/single_instance.rs` holds an OS file lock on
   `<app_data_dir>/desktop.lock` from before Tauri enters its event loop until after shutdown.
   The key is the profile, not the executable or build mode. Never unlink the lock file: its

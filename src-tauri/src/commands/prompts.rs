@@ -27,6 +27,7 @@ use tauri::State;
 #[tauri::command]
 pub async fn send_prompt(
     state: State<'_, AppState>,
+    tasks: State<'_, crate::tasks::Service>,
     workspace_id: i64,
     session_id: i64,
     text: String,
@@ -36,6 +37,7 @@ pub async fn send_prompt(
     let runtime = state.runtime.clone();
     let acp = state.acp.clone();
     let config_dir = state.config_dir.clone();
+    let task_service = tasks.inner().clone();
     let active_session_path = Arc::clone(&state.active_session_path);
     let mcp_endpoint = state.mcp_endpoint.clone();
     let mcp_registration = Arc::clone(&state.mcp_registration);
@@ -60,6 +62,12 @@ pub async fn send_prompt(
             &text,
             &images.unwrap_or_default(),
         )?;
+        if row.is_task() {
+            if !images.is_empty() {
+                return Err("Task follow-ups accept text only".into());
+            }
+            return super::tasks::host(&task_service)?.follow_up(session_id, text);
+        }
         let key = session_id.to_string();
         if let Ok(mut guard) = active_session_path.lock() {
             *guard = Some(PathBuf::from(&row.pi_session_path));

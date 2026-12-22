@@ -104,6 +104,7 @@ impl ProcessManager {
                 tool_image_context_extension: self.tool_image_context_extension.as_deref(),
                 compaction_extension: self.compaction_extension.as_deref(),
                 permissions_extension: self.permissions_extension.as_deref(),
+                task_access: self.task_access.as_ref(),
                 subagents_extension: delegation.extension.as_deref(),
                 data_dir: self.data_dir.as_deref(),
                 delegating: delegation.routing_table,

@@ -64,6 +64,12 @@ pub struct SessionRow {
     pub parent_session_id: Option<i64>,
 }
 
+impl SessionRow {
+    pub(crate) fn is_task(&self) -> bool {
+        crate::tasks::is_task_path(std::path::Path::new(&self.pi_session_path))
+    }
+}
+
 /// v8: the model one session runs, persisted per `sessions.id`. This is session
 /// metadata, never conversation: pi's JSONL remains the transcript, and this row
 /// only remembers which provider/model to use when the session is paused and
@@ -560,6 +566,7 @@ impl Store {
                     parent_session_id
              FROM sessions
              WHERE parent_session_id IS NULL
+               AND replace(pi_session_path, char(92), '/') NOT GLOB '*/task-*.jsonl'
              ORDER BY updated_at DESC, id DESC",
         )?;
         let rows = stmt
@@ -868,6 +875,7 @@ impl Store {
             "SELECT id, workspace_id, pi_session_path, title, model, started_at, updated_at,
                     parent_session_id
              FROM sessions WHERE workspace_id = ?1 AND parent_session_id IS NULL
+               AND replace(pi_session_path, char(92), '/') NOT GLOB '*/task-*.jsonl'
              ORDER BY updated_at DESC, id DESC",
         )?;
         let rows = stmt

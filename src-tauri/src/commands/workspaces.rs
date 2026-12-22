@@ -44,7 +44,14 @@ pub fn seed_default_workspace(store: &Store, home: &Path) -> StoreResult<bool> {
 }
 
 #[tauri::command]
-pub fn remove_workspace(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+pub fn remove_workspace(
+    state: State<'_, AppState>,
+    service: State<'_, crate::tasks::Service>,
+    id: i64,
+) -> Result<bool, String> {
+    if let Ok(host) = service.inner() {
+        return host.remove_workspace(id);
+    }
     state.store.remove_workspace(id).map_err(display_err)
 }
 

@@ -5,7 +5,7 @@ use tokio::time::{sleep, timeout};
 
 struct Echo;
 impl Handler for Echo {
-    fn handle(&self, _: Call) -> ResponseFuture {
+    fn handle(&self, _: Scope, _: Call) -> ResponseFuture {
         Box::pin(async { Ok(json!("ok")) })
     }
 }
@@ -219,6 +219,50 @@ async fn overflow_resyncs_without_blocking_a_fast_reader() {
     assert_eq!(slow.next().await.unwrap().event["type"], "resync_required");
     bus.publish("7", json!(true));
     assert_eq!(slow.next().await.unwrap().seq, 513);
+}
+
+#[test]
+fn task_controls_are_distinct_from_observation_and_never_grant_configuration() {
+    for (name, params, control) in [
+        ("tasks.list", json!({"workspaceId":1}), false),
+        (
+            "tasks.historyPage",
+            json!({"workspaceId":1,"runId":"run"}),
+            false,
+        ),
+        (
+            "tasks.run",
+            json!({"workspaceId":1,"taskId":"a","revision":1,"requestId":"n"}),
+            true,
+        ),
+        (
+            "tasks.pause",
+            json!({"workspaceId":1,"taskId":"a","revision":1}),
+            true,
+        ),
+        ("tasks.cancel", json!({"workspaceId":1,"runId":"run"}), true),
+        (
+            "tasks.answer",
+            json!({"workspaceId":1,"runId":"run","requestId":"q","answer":{"confirmed":true}}),
+            true,
+        ),
+    ] {
+        let call: Call = serde_json::from_value(json!({"method":name,"params":params})).unwrap();
+        assert_eq!(Scope::Read.allows(&call), !control, "{name}");
+        assert!(Scope::Control.allows(&call));
+    }
+    for method in [
+        "tasks.save",
+        "tasks.resume",
+        "tasks.delete",
+        "tasks.suspend",
+        "tasks.export",
+        "tasks.setDesktop",
+    ] {
+        assert!(serde_json::from_value::<Call>(json!({"method":method})).is_err());
+    }
+    assert!(serde_json::from_value::<Call>(json!({"method":"tasks.pause","params":{"workspaceId":1,"taskId":"a","revision":1,"paused":false}})).is_err());
+    assert!(serde_json::from_value::<Call>(json!({"method":"tasks.run","params":{"workspaceId":1,"taskId":"a","revision":1,"requestId":"r","automatic":true,"access":{"mode":"yolo"}}})).is_err());
 }
 
 #[test]
