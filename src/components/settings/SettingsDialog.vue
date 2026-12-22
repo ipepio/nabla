@@ -6,6 +6,7 @@ import {
   BotIcon,
   BrainIcon,
   PlugIcon,
+  SmartphoneIcon,
   SettingsIcon,
   SparklesIcon,
   TerminalIcon,
@@ -22,6 +23,7 @@ import ProvidersSection from "./ProvidersSection.vue";
 import { useSettingsForm } from "./use-settings-form";
 import { useProviderSettings } from "./use-provider-settings";
 
+const RemoteSection = defineAsyncComponent(() => import('./RemoteSection.vue'));
 const McpSection = defineAsyncComponent(() => import("./McpSection.vue"));
 const SubagentsSection = defineAsyncComponent(
   () => import("./SubagentsSection.vue"),
@@ -47,6 +49,7 @@ const sections = [
   { id: "general", icon: SettingsIcon },
   { id: "providers", icon: PlugIcon },
   { id: "acp", icon: TerminalIcon },
+  { id: "remote", icon: SmartphoneIcon },
   { id: "mcp", icon: BlocksIcon },
   { id: "subagents", icon: BotIcon },
   { id: "memory", icon: BrainIcon },
@@ -145,6 +148,7 @@ watch(open, (isOpen) => {
             <AcpSection @signed-in="providers.handleSignedIn" />
           </div>
 
+          <RemoteSection v-else-if="section === 'remote'" />
           <McpSection v-else-if="section === 'mcp'" />
 
           <!-- S2 of `agent-profiles.md`: the Subagents pane. Same arrangement as
