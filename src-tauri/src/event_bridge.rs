@@ -111,10 +111,63 @@ pub(crate) fn batched(emit: EventSink) -> EventSink {
     })
 }
 
+/// Project explicitly: raw tool arguments, results, auth dialogs and stderr never travel on this bus.
+pub(crate) fn remote_projection(event: &AgentEvent) -> Option<serde_json::Value> {
+    use AgentEvent::*;
+    use serde_json::json;
+    Some(match event {
+        MessageUpdate {
+            assistant_message_event: s,
+            ..
+        } if matches!(s.kind.as_str(), "text_delta" | "thinking_delta") => {
+            let delta = s.delta.as_deref()?;
+            if delta.len() > 65536 {
+                json!({"type":"resync_required"})
+            } else {
+                json!({"type":s.kind,"delta":delta})
+            }
+        }
+        ToolExecutionStart { tool_name, .. } | ToolExecutionUpdate { tool_name, .. } => {
+            json!({"type":"tool","toolName":tool_name.chars().take(128).collect::<String>()})
+        }
+        ToolExecutionEnd { .. } => json!({"type":"tool_end"}),
+        ProcessStatus { status, .. } => json!({"type":"status","status":status}),
+        ProcessExit { .. } => json!({"type":"process_exit"}),
+        ExtensionUiRequest { .. } => json!({"type":"questions"}),
+        AgentStart | TurnStart => json!({"type":"agent_start"}),
+        AgentEnd { .. } | TurnEnd { .. } => json!({"type":"boundary"}),
+        ThinkingLevelChanged { .. } => json!({"type":"model"}),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn remote_projection_omits_raw_tools_admin_and_stderr() {
+        let event = AgentEvent::ToolExecutionStart {
+            tool_call_id: "t".into(),
+            tool_name: "bash".into(),
+            args: json!({"text":"secret"}),
+        };
+        let remote = remote_projection(&event).unwrap();
+        assert_eq!(remote["toolName"], "bash");
+        assert!(!remote.to_string().contains("secret"));
+        let exit = AgentEvent::ProcessExit {
+            code: None,
+            stderr_tail: vec!["secret".into()],
+        };
+        assert!(
+            !remote_projection(&exit)
+                .unwrap()
+                .to_string()
+                .contains("secret")
+        );
+        assert_eq!(remote_projection(&delta(1, "x")).unwrap()["delta"], "x");
+    }
 
     fn delta(index: usize, text: &str) -> AgentEvent {
         serde_json::from_value(json!({"type":"message_update", "assistantMessageEvent":

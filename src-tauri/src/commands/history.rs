@@ -20,6 +20,19 @@ pub struct HistoryPage {
     before: Option<HistoryCursor>,
 }
 
+impl HistoryPage {
+    /// A positive projection, before serialization: images, usage and tool results stay local.
+    pub(super) fn remote(self) -> serde_json::Value {
+        let messages: Vec<_> = self
+            .messages
+            .into_iter()
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            .map(|m| serde_json::json!({"role":m.role,"text":m.text,"at":m.at}))
+            .collect();
+        serde_json::json!({"messages":messages,"before":self.before})
+    }
+}
+
 fn page(
     file: &mut File,
     id: i64,
@@ -123,6 +136,29 @@ pub async fn session_history_page(
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn remote_pages_leave_raw_tool_data_on_the_workstation() {
+        let path =
+            std::env::temp_dir().join(format!("nabla-remote-history-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"role":"user","content":"first"}"#,
+                "\n",
+                r#"{"role":"toolResult","content":"local only"}"#,
+                "\n",
+                r#"{"role":"assistant","content":"last"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let mut file = File::open(&path).unwrap();
+        let result = page(&mut file, 1, None, 96).unwrap().remote();
+        assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+        assert!(!result.to_string().contains("local only"));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn history_pages_cross_blocks_skip_noise_and_survive_appends() {
         let path = std::env::temp_dir().join(format!("nabla-pages-{}", std::process::id()));

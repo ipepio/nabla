@@ -11,6 +11,7 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import type { AgentEventEnvelope } from "./agent-events";
 import type {
   AcpAgentStatus,
+  RemoteEvent, RemoteJob, RemoteMethods, RemoteOffer, RemoteScope, RemoteStatus,
   AgentsConfig,
   DocumentRead,
   AppSettings,
@@ -83,6 +84,36 @@ import type {
   UsageSnapshot,
   WorkspaceInfo,
 } from "./types";
+
+// Linked-device management is local. The wire method is a closed enum, never an invoke target.
+export const remoteStatus = () => invoke<RemoteStatus>('remote_client', {action:{kind:'status'}});
+export const remoteResume = () => invoke<void>('remote_client', {action:{kind:'resume'}});
+export const remoteLink = (code:string,name:string) => invoke<string>('remote_client',{action:{kind:'link',code,name}});
+export const remoteUnlink = (peerId:string) => invoke<void>('remote_client',{action:{kind:'unlink',peerId}});
+export const remoteConfigure = (enabled:boolean,name:string,relay:string|null) => invoke<void>('remote_configure',{enabled,name,relay});
+export const remoteOffer = () => invoke<RemoteOffer>('remote_offer');
+export const remoteDecide = (requestId:string,scope:RemoteScope|null) => invoke<void>('remote_decide',{requestId,scope});
+export const remoteGrant = (peerId:string,scope:RemoteScope|null) => invoke<void>('remote_grant',{peerId,scope});
+export const remoteTake = (id:string) => invoke<RemoteJob|null>('remote_take',{id});
+export const remoteReply = (id:string,reply:unknown) => invoke<void>('remote_reply',{id,reply});
+export const onRemoteJob = (f:(id:string)=>void) => listen<string>('remote-job',({payload})=>f(payload));
+export const onRemoteEvent = (f:(e:RemoteEvent)=>void) => listen<RemoteEvent>('remote-event',({payload})=>f(payload));
+export function remoteCall<K extends keyof RemoteMethods>(peerId:string,method:K,params:RemoteMethods[K][0]) {
+  const call = params === null ? {method} : {method,params};
+  return invoke<RemoteMethods[K][1]>('remote_client',{action:{kind:'call',peerId,call}});
+}
+
+export async function scanPairCode() {
+  const permission = await invoke<{camera:string}>('plugin:barcode-scanner|request_permissions');
+  if (permission.camera !== 'granted') throw Error('Camera permission required');
+  // A full-screen native camera view covers the webview. Release it if there is no code.
+  const timer = setTimeout(() => {
+    void invoke('plugin:barcode-scanner|cancel').catch(() => {});
+  }, 30000);
+  try {
+    return await invoke<{content:string}>('plugin:barcode-scanner|scan', {formats:['QR_CODE'],windowed:false});
+  } finally { clearTimeout(timer); }
+}
 
 /**
  * Tauri commands reject with a plain string; normalize any rejection into a

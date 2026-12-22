@@ -4,6 +4,53 @@
 
 import type { RuntimeStatus } from "./agent-events";
 
+export type RemoteScope = 'read' | 'control';
+export interface RemotePeer {
+  peerId: string; name: string; platform: string; scope: RemoteScope;
+  pairedAt: number; lastSeenAt: number;
+}
+export interface RemoteStatus {
+  nodeId: string | null;
+  config: { hostEnabled: boolean; name: string; relay: string | null; inboundPeers: RemotePeer[]; outboundPeers: RemotePeer[] };
+  pending: { requestId: string; peerId: string; platform: string; name: string; expiresAt: number } | null;
+  connected: string[]; accepting: string[]; reconnecting: string[]; error: string | null;
+}
+export interface RemoteOffer { code: string; expiresAt: number; qr: string }
+export interface RemoteTarget { workspaceId: number; sessionId: number }
+export interface RemoteQuestion {
+  id: string; method: string; title: string; message: string | null; options: string[]; placeholder: string | null;
+}
+export interface RemoteJob {
+  target: RemoteTarget;
+  task: {kind:'state'|'created'|'stopped'} | {kind:'send';text:string;images:PromptImage[]}
+    | {kind:'answer'; question:RemoteQuestion;answer:UiAnswer} | {kind:'cancel';itemId:string};
+}
+export interface RemoteEvent {
+  peerId: string;
+  update: { seq: number; sessionId: string; event: {type: string; delta?: string; toolName?: string; status?: RuntimeStatus} };
+}
+export interface RemoteState {
+  status: RuntimeStatus; busy: boolean; text: string; thinking: string; level: string | null;
+  questions: RemoteQuestion[]; queued: {id:string;text:string}[]; tools: string[];
+}
+export interface RemoteMethods {
+  'workspaces.list': [null, {id:number;name:string}[]];
+  'sessions.list': [{workspaceId:number}, {id:number;title:string|null;live:boolean}[]];
+  'sessions.historyPage': [{target:RemoteTarget;before:HistoryCursor|null}, HistoryPage];
+  'sessions.state': [RemoteTarget, RemoteState];
+  'sessions.subagents': [RemoteTarget, {name:string;status:string}[]];
+  'sessions.model': [RemoteTarget, {model:SessionModelInfo;levels:string[]}];
+  'models.list': [null, SessionModelInfo[]];
+  'sessions.start': [{workspaceId:number},RemoteTarget];
+  'sessions.open': [RemoteTarget,RuntimeStatus];
+  'sessions.stop': [RemoteTarget,boolean];
+  'sessions.sendPrompt': [RemoteTarget & {text:string;images:PromptImage[]},boolean];
+  'sessions.cancelQueued': [{target:RemoteTarget;itemId:string},boolean];
+  'sessions.setModel': [{target:RemoteTarget;provider:string;modelId:string},SessionModelInfo];
+  'sessions.setThinkingLevel': [{target:RemoteTarget;level:string},string];
+  'sessions.answerUiRequest': [{target:RemoteTarget;requestId:string;answer:UiAnswer},boolean];
+}
+
 /** Snapshot for the Markdown editor. The revision is opaque and path-local. */
 export interface DocumentRead {
   content: string;

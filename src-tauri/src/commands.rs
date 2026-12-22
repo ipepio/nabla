@@ -127,6 +127,8 @@ mod preview;
 mod probes;
 mod prompts;
 mod recall;
+mod remote;
+pub use remote::*;
 pub(crate) use recall::clear_stale_recall;
 mod providers_api;
 mod session_index;

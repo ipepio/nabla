@@ -25,6 +25,7 @@ mod pi_runtime;
 mod privilege;
 mod process;
 mod providers;
+mod remote;
 mod rpc;
 mod settings;
 mod shell;
@@ -141,6 +142,8 @@ pub fn run() {
             // as `agent-event` with the camelCase `{ sessionId, event }`
             // envelope the TS contracts mirror (R4).
             let handle = app.handle().clone();
+            let events = nabla_remote::Events::default();
+            let remote_events = events.clone();
             let bridge = event_bridge::batched(Arc::new(move |session_id: &str, event: &AgentEvent| {
                     // The on-demand command probe is a child, not a session (its
                     // runtime key carries the reserved `probe:` prefix). Its
@@ -151,6 +154,9 @@ pub fn run() {
                     }
                     let envelope = AgentEventEnvelope { session_id, event };
                     let _ = handle.emit("agent-event", envelope);
+                    if remote_events.has_listeners() && let Some(update) = event_bridge::remote_projection(event) {
+                        remote_events.publish(session_id, update);
+                    }
                 }));
             let runtime = ProcessManager::new(bridge.clone());
             // Every child this app spawns is loaded with that extension (S2).
@@ -257,6 +263,7 @@ pub fn run() {
                         );
                     }
                 });
+            remote::install(app.handle(), &data_dir, events);
             app.manage(AppState {
                 store,
                 config_dir,
@@ -339,6 +346,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::remote_client,
+            commands::remote_configure,
+            commands::remote_offer,
+            commands::remote_decide,
+            commands::remote_grant,
+            commands::remote_take,
+            commands::remote_reply,
             commands::list_workspaces,
             commands::add_workspace,
             commands::remove_workspace,
@@ -584,6 +598,7 @@ pub fn run() {
             let state = app.state::<AppState>();
             // Keep exclusive ownership until this run's MCP registration and
             // supervised children are gone, even during a simultaneous restart.
+            tauri::async_runtime::block_on(app.state::<nabla_remote::Remote>().shutdown());
             let _ = commands::unregister_mcp_server(&state);
             state.runtime.stop_all();
             state.acp.stop_all();
