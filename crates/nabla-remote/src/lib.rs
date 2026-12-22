@@ -1,4 +1,6 @@
 //! An authenticated endpoint is an identity, not authorization. No Pi, Tauri or storage of conversations.
+mod service;
+pub use service::{ClientAction, Remote};
 mod events;
 mod network;
 mod protocol;

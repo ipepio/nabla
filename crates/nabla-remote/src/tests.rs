@@ -153,6 +153,42 @@ async fn encrypted_pairing_scope_fanout_reconnect_and_revocation() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn default_is_off_and_untrusted_pairing_codes_cannot_configure_networks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = Remote::new(
+        tmp.path().into(),
+        None,
+        Events::default(),
+        Arc::new(|_, _| {}),
+    );
+    service.restore().await.unwrap();
+    assert!(service.offer().await.is_err());
+    assert!(service.configure(true, "Host".into(), None).await.is_err());
+    let call = ClientAction::Link {
+        code: "https://example.com".into(),
+        name: "phone".into(),
+    };
+    assert!(service.client(call).await.is_err());
+    assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+    let code = pairing::code(test_key().public(), &"0".repeat(32), "PC + tablet");
+    assert!(pairing::parse(&code).is_some());
+    assert!(pairing::parse(&format!("{code}&relay=http://localhost")).is_none());
+    for url in [
+        "http://local",
+        "https://user:pw@example.com",
+        "https://example.com/?token=x",
+    ] {
+        assert!(
+            Network::validate(&Config {
+                relay: Some(url.into()),
+                ..Config::default()
+            })
+            .is_err()
+        );
+    }
+}
+
 #[test]
 fn a_closed_writer_cannot_overwrite_a_newer_revocation() {
     let dir = tempfile::tempdir().unwrap();
