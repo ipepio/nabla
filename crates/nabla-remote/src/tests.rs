@@ -1,5 +1,158 @@
 use super::*;
 use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::time::{sleep, timeout};
+
+struct Echo;
+impl Handler for Echo {
+    fn handle(&self, _: Call) -> ResponseFuture {
+        Box::pin(async { Ok(json!("ok")) })
+    }
+}
+
+#[tokio::test]
+async fn encrypted_pairing_scope_fanout_reconnect_and_revocation() {
+    timeout(Duration::from_secs(15), async {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = Events::default();
+        let host = Network::bind(
+            a.path(),
+            Some(Arc::new(Echo)),
+            events.clone(),
+            Arc::new(|_, _| {}),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let client = Network::bind(
+            b.path(),
+            None,
+            Events::default(),
+            Arc::new(move |_, v| {
+                let _ = tx.send(v);
+            }),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let id = host.endpoint.id();
+        let remote = client.endpoint.id();
+        let address = iroh::EndpointAddr::new(id).with_ip_addr(
+            (
+                [127, 0, 0, 1],
+                host.endpoint
+                    .bound_sockets()
+                    .iter()
+                    .find(|s| s.is_ipv4())
+                    .unwrap()
+                    .port(),
+            )
+                .into(),
+        );
+        // Knowing the address alone must not establish a session or make the invite reusable.
+        assert!(
+            client
+                .handshake(address.clone(), protocol::Hello::Connect)
+                .await
+                .is_err()
+        );
+        let denied = host.offer().unwrap();
+        let (_, spent) = pairing::parse(&denied.code).unwrap();
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            let address = address.clone();
+            let token = spent.clone();
+            async move { client.link(address, token, "Denied".into()).await }
+        });
+        loop {
+            if let Some(p) = host.status().pending {
+                assert!(host.decide("other-request", Some(Scope::Control)).is_err());
+                host.decide(&p.request_id, None).unwrap();
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(attempt.await.unwrap().is_err());
+        assert!(
+            client
+                .link(address.clone(), spent, "Replay".into())
+                .await
+                .is_err()
+        );
+        assert!(host.status().config.inbound_peers.is_empty());
+        let offer = host.offer().unwrap();
+        let (_, token) = pairing::parse(&offer.code).unwrap();
+        let pair = tokio::spawn({
+            let address = address.clone();
+            let client = client.clone();
+            async move { client.link(address, token, "Phone".into()).await }
+        });
+        loop {
+            if let Some(p) = host.status().pending {
+                assert_eq!(p.peer_id, remote);
+                host.decide(&p.request_id, Some(Scope::Read)).unwrap();
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        pair.await.unwrap().unwrap();
+        let wait_connected = || async {
+            while client.call(id, Call::Workspaces).await.is_err() {
+                sleep(Duration::from_millis(15)).await
+            }
+        };
+        wait_connected().await;
+        assert!(
+            client
+                .call(id, Call::Start { workspace_id: 1 })
+                .await
+                .is_err()
+        );
+        events.publish("3", json!({"type":"agent_start"}));
+        loop {
+            if rx.recv().await.unwrap().session_id == "3" {
+                break;
+            }
+        }
+        host.grant(remote, Some(Scope::Control)).unwrap();
+        while client.call(id, Call::Start { workspace_id: 1 }).await != Ok(Value::from("ok")) {
+            sleep(Duration::from_millis(15)).await;
+        }
+        host.grant(remote, Some(Scope::Read)).unwrap();
+        loop {
+            if let Ok(info) = client.call(id, Call::Info).await
+                && info["scope"] == "read"
+            {
+                break;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            client.call(id, Call::Start { workspace_id: 1 }).await,
+            Err("Permission denied".into())
+        );
+        host.grant(remote, None).unwrap();
+        assert!(client.call(id, Call::Workspaces).await.is_err());
+        assert_eq!(host.store.scope(remote), None);
+        assert!(
+            client
+                .handshake(address, protocol::Hello::Connect)
+                .await
+                .is_err()
+        );
+        assert!(Config::read(a.path()).unwrap().inbound_peers.is_empty());
+        assert!(host.status().config.outbound_peers.is_empty());
+        client.shutdown().await;
+        host.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn a_closed_writer_cannot_overwrite_a_newer_revocation() {
     let dir = tempfile::tempdir().unwrap();
