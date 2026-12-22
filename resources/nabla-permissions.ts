@@ -79,7 +79,7 @@ function trustedHelper(path: string): boolean {
 
 // Deliberately not a shell parser. Never guess how to rewrite a compound line,
 // shell expansion, stdin redirection or caller-supplied sudo option.
-function callsSudo(command: string): boolean {
+export function callsSudo(command: string): boolean {
   return /(?:^|[;&|\n(])\s*(?:(?:[\w]+=[^\s]+|env|command|exec)\s+)*(?:\/usr\/bin\/|\/bin\/)?sudo(?=\s|$)/.test(command);
 }
 
@@ -162,7 +162,7 @@ function noUiReason(tool: string): string {
  * while reading all answer `"write"` — the middle ground. Reading failure must
  * never look like `"yolo"`.
  */
-function currentPolicy(fallback: PermissionMode = "write"): { mode: PermissionMode; theme?: unknown } {
+export function currentPolicy(fallback: PermissionMode = "write"): { mode: PermissionMode; theme?: unknown } {
   const dir = process.env.NABLA_DATA_DIR;
   if (!dir?.trim()) return { mode: fallback };
   try {
@@ -192,6 +192,10 @@ function commandOf(input: unknown): string {
   }
 }
 
+export function callsCredentialHelper(command: string): boolean {
+  return /(?:^|[;&|\n])\s*(?:SUDO_ASKPASS=|(?:\/[^\s]+\/)?[\w-]*askpass\b)/i.test(command);
+}
+
 export default function nablaPermissions(pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     try {
@@ -202,7 +206,7 @@ export default function nablaPermissions(pi: ExtensionAPI) {
       if (FREE_TOOLS.has(tool)) return undefined;
 
       const { mode } = currentPolicy();
-      if (SHELL_TOOLS.has(tool) && /(?:^|[;&|\n])\s*(?:SUDO_ASKPASS=|(?:\/[^\s]+\/)?[\w-]*askpass\b)/i.test(commandOf(event.input))) {
+      if (SHELL_TOOLS.has(tool) && callsCredentialHelper(commandOf(event.input))) {
         return { block: true, reason: "Do not invoke or configure credential helpers. Use Nabla's graphical authorization." };
       }
       if (mode !== "read" && tool === "bash" && callsSudo(commandOf(event.input))) {

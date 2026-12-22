@@ -9,8 +9,16 @@ import register from "../resources/nabla-permissions.ts";
 test("a visible terminal remains subject to permissions; headless sudo never waits for a password", async t => {
   const dir = mkdtempSync(join(tmpdir(), "nabla-pty-modes-"));
   const old = process.env.NABLA_DATA_DIR;
+  const display = process.env.NABLA_SUDO_DISPLAY;
+  const polkit = process.env.NABLA_SUDO_POLKIT;
   process.env.NABLA_DATA_DIR = dir;
+  // The headless case must stay headless when the test runner itself was
+  // launched by a desktop Nabla session with a valid graphical helper.
+  delete process.env.NABLA_SUDO_DISPLAY;
+  delete process.env.NABLA_SUDO_POLKIT;
   t.after(() => {
+    if (polkit !== undefined) process.env.NABLA_SUDO_POLKIT = polkit;
+    if (display !== undefined) process.env.NABLA_SUDO_DISPLAY = display;
     if (old === undefined) delete process.env.NABLA_DATA_DIR;
     else process.env.NABLA_DATA_DIR = old;
     rmSync(dir, { recursive: true, force: true });
