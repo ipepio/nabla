@@ -114,6 +114,25 @@ test("a remote turn reaches its workstation chat without changing local selectio
   stub.emitAgentEvent('99201',{type:'agent_end',messages:[]});
 });
 
+test("attaching to a queued task neither reopens Pi nor resends its initial prompt", async () => {
+  const task = summary(970, 11);
+  stub.setSessionPreview(null);
+  stub.setSessionTranscript([]);
+  stub.setLiveSessionIds([]);
+  stub.resetSentPrompts();
+  let opens = 0;
+  stub.setOpenSessionHandler(async () => { opens++; return dto(task.id, 11, "ready"); });
+  try {
+    await selectSession(task, { taskInstructions: "Draft the report" });
+    await selectSession(task, { taskInstructions: "Draft the report" });
+    assert.equal(opens, 0);
+    assert.deepEqual(stub.sentPrompts(), []);
+    assert.deepEqual(sessionBuffer(String(task.id))?.transcript.map(m => m.text), ["Draft the report"]);
+  } finally {
+    stub.setOpenSessionHandler(null);
+  }
+});
+
 test("a drained queued prompt is visible before the bridge answers and survives switching away", async () => {
   const id = 901;
   const other = 902;

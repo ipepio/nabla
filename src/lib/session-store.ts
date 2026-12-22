@@ -31,7 +31,7 @@ import {
   refreshLiveSessions, ensureBuffer,
 } from "./session/state";
 import { earlier, firstPage, reconcileTranscript, paintPreview } from "./session/history";
-import { liveTimings } from "./session/messages";
+import { liveTimings, pushUserTurn } from "./session/messages";
 import { isSessionSpawning, turnState } from "./session/queue";
 import { applyEvent } from "./session/events";
 
@@ -181,7 +181,10 @@ function dtoFromSummary(
  * time a session is selected its transcript is painted from the stored preview,
  * or — when there is none worth painting — read from pi's file (S3).
  */
-export async function selectSession(session: SessionSummary): Promise<void> {
+export async function selectSession(
+  session: SessionSummary,
+  attached?: { taskInstructions: string | null },
+): Promise<void> {
   const sessionId = String(session.id);
   // S3: the workspace travels with the buffer, so a prompt queued in this
   // session can be resent even if the panel has moved on by then.
@@ -231,7 +234,9 @@ export async function selectSession(session: SessionSummary): Promise<void> {
     const retirement = sleeping.get(sessionId);
     if (retirement) await retirement;
     const live = await refreshLiveSessions();
-    if (live.includes(sessionId)) return;
+    // A Task launch belongs to the host. A notification attaches only to the
+    // exact live session that asked; a stale click must never start Pi again.
+    if (attached || live.includes(sessionId)) return;
     // A session this app has only just created is still booting: its spawn is
     // already on its way, so opening it again would start a second pi for one
     // session. The runtime registers the process before it reports `ready`, so
@@ -267,6 +272,9 @@ export async function selectSession(session: SessionSummary): Promise<void> {
   })();
 
   await Promise.all([loadTranscript, open]);
+  if (attached?.taskInstructions && buffer.transcript.length === 0) {
+    pushUserTurn(sessionId, buffer, attached.taskInstructions);
+  }
 }
 
 /**
