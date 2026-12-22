@@ -35,6 +35,9 @@ async function boot(): Promise<void> {
   // cache without blocking the shell; the same store owns the single 5-minute
   // refresh timer while the app is visible.
   void prefetchUsage();
+  void import('./lib/remote-host').then(m=>m.startRemoteHost()).catch(() => {
+    // An unavailable transport is reported by Linked Devices, never a desktop boot failure.
+  });
 }
 
 void boot();

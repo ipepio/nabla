@@ -149,6 +149,11 @@ export function resetSubagentCalls(): void {
   subagentSingleCalls = 0;
 }
 
+export async function answerUiRequest() {}
+export async function onRemoteJob() { return () => {}; }
+export async function remoteReply() {}
+export async function remoteResume() {}
+export async function remoteTake() { return null; }
 export async function hibernateSession() { return false; }
 
 export async function liveSessionIds(): Promise<string[]> {

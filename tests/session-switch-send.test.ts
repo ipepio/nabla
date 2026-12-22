@@ -87,6 +87,33 @@ function dto(id: number, workspaceId: number, status: string) {
   };
 }
 
+test("a remote turn reaches its workstation chat without changing local selection", async () => {
+  const {executeJob} = await import('../src/lib/remote-host.ts');
+  const {activeSessionId} = await import('../src/lib/session-store.ts');
+  const target = {sessionId:99201,workspaceId:11};
+  stub.setSessionPreview(null);stub.setSessionTranscript([]);
+  stub.setLiveSessionIds(['99201','99202']);
+  stub.setSendPromptHandler(async (ws,id,prompt)=>{
+    assert.deepEqual([ws,id,prompt],[11,99201,'hello']);
+  });
+  await selectSession(summary(99202,11));
+  const submit = (text:string) => executeJob({target,task:{kind:'send',text,images:[]}});
+  assert.equal(await submit('hello'),true);
+  assert.equal(activeSessionId.value,'99202');
+  assert.equal(await submit('later'),true);
+  const state = await executeJob({target,task:{kind:'state'}});
+  assert.equal(state.queued[0].text,'later');
+  assert.equal(await executeJob({target,task:{kind:'cancel',itemId:state.queued[0].id}}),true);
+  assert.equal(queuedCount('99201'),0);
+  stub.emitAgentEvent('99201',{type:'extension_ui_request',method:'confirm',title:'Continue?',id:'q'});
+  const q=(await executeJob({target,task:{kind:'state'}})).questions[0];
+  const task={kind:'answer',question:q,answer:{confirmed:true}};
+  assert.equal(await executeJob({target,task}),true);
+  assert.equal(await executeJob({target,task}),null);
+  assert.equal(activeSessionId.value,'99202');
+  stub.emitAgentEvent('99201',{type:'agent_end',messages:[]});
+});
+
 test("a drained queued prompt is visible before the bridge answers and survives switching away", async () => {
   const id = 901;
   const other = 902;

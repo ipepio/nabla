@@ -1,5 +1,6 @@
 import { useTemplateRef, type Ref } from "vue";
 import { computed, nextTick, reactive, ref, watch } from "vue";
+import { answerOnce } from "../../lib/remote-queue";
 import { answerUiRequest, commandErrorMessage } from "@/contracts/commands";
 import type { SessionDto, UiAnswer } from "@/contracts/types";
 import { sendAppNotification } from "@/lib/notifications";
@@ -157,13 +158,10 @@ export function useChatQuestions(
     // Where the question stood, read before the store removes it.
     const index = focusedQuestionIndex.value;
     try {
-      await answerUiRequest(
-        current.workspaceId,
-        Number(current.sessionId),
-        question.id,
-        answer,
-      );
-      resolveQuestion(current.sessionId, question.id, answer);
+      await answerOnce(current.sessionId, question.id, async () => {
+        await answerUiRequest(current.workspaceId, Number(current.sessionId), question.id, answer);
+        resolveQuestion(current.sessionId, question.id, answer);
+      });
       advanceFocus(index);
     } catch (cause) {
       panelError.value = commandErrorMessage(cause);
