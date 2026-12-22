@@ -21,6 +21,7 @@ import {
   SearchIcon,
   SettingsIcon,
   SlidersHorizontalIcon,
+  MonitorSmartphoneIcon,
 } from "@lucide/vue";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -50,6 +51,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+const RemotePanel = defineAsyncComponent(() => import('@/components/remote/RemotePanel.vue'));
+const remoteOpen = ref(false);
 const SettingsDialog = defineAsyncComponent(
   () => import("@/components/settings/SettingsDialog.vue"),
 );
@@ -1405,6 +1408,16 @@ onUnmounted(() => {
     </SidebarContent>
 
     <SidebarFooter class="overflow-x-hidden px-2.5 py-2.5">
+      <Button variant="ghost" class="h-8 justify-start gap-2 text-xs text-muted-foreground" :aria-label="t('remote.title')" @click="remoteOpen=true">
+        <MonitorSmartphoneIcon /><span class="truncate group-data-[collapsible=icon]:hidden">{{ t('remote.title') }}</span>
+      </Button>
+      <Dialog v-model:open="remoteOpen">
+        <DialogContent class="flex h-[88dvh] w-[94vw] flex-col overflow-hidden p-4 sm:max-w-5xl">
+          <DialogTitle class="text-sm">{{ t('remote.title') }}</DialogTitle>
+          <DialogDescription class="sr-only">{{ t('remote.help') }}</DialogDescription>
+          <RemotePanel v-if="remoteOpen" />
+        </DialogContent>
+      </Dialog>
       <!-- Issue #6: a failed check is a state to retry from, so the footer keeps
            the reason visible (hover alone is not an offer) and its retry is the
            same check path, not a restart. Hidden in the icon rail, where the

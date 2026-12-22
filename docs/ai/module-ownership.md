@@ -19,6 +19,8 @@ Find the existing owner first. Paths below are relative to the repository root. 
 | `resources/nabla-compaction.ts`, `resources/nabla-context.ts` | Pi summary policy and ephemeral request projections. `commands/recall.rs` owns scoped host lookup; `rpc/compaction.rs` validates live status. | Keep settings in the Rust preferences owner and historical measurement in `scripts/context-baseline.ts`. Do not rewrite transcripts. |
 | `resources/nabla-subagents.ts` | Embedded Pi extension entry and per-parent lifetime | `resources/subagents/` owns child execution, tools, profiles and manifests. Ship every imported resource via `src-tauri/src/process/extensions.rs`; no global child list. |
 | `src-tauri/src/process/mod.rs` | Supervised child registry and public manager API | `launch.rs` builds arguments, `startup.rs` owns attempts, `transport.rs` routes frames, `lifecycle.rs` owns shutdown. Worker threads must not retain the session itself: idle retirement counts outstanding users. |
+| `crates/nabla-remote/` | Device identity, trust, invites, QUIC connection supervision, RPC allowlist and bounded fanout | No Tauri or process dependencies. Desktop installation and local handoff in `src-tauri/src/remote/`, RPC projection and management in `commands/remote.rs`. |
+| `src/components/remote/` | Peer-scoped desktop and mobile client UI, connection states, snapshot resync | `src/lib/remote-host.ts` adapts the workstation session store. `mobile/src-tauri/` imports the client only; no local agent commands. |
 
 ## Cross-boundary changes
 

@@ -38,6 +38,8 @@ const props = withDefaults(
   defineProps<{
     text: string;
     chatMermaid?: boolean;
+    /** A linked workstation cannot address paths or navigation on this device. */
+    remote?: boolean;
     /** Optional directory root used when resolving Cmd/Ctrl+clicked file links. */
     rootPath?: string | null;
   }>(),
@@ -73,7 +75,7 @@ function handleFileCodeClick(candidate: string, event: MouseEvent): void {
 function renderPart(part: InlinePart): VNodeChild {
   switch (part.type) {
     case "inlineCode": {
-      const fileCandidate = extractFilePathCandidate(part.code);
+      const fileCandidate = props.remote ? null : extractFilePathCandidate(part.code);
       if (fileCandidate !== null) {
         return h(
           "code",
@@ -100,6 +102,7 @@ function renderPart(part: InlinePart): VNodeChild {
     case "italic":
       return h("em", part.text);
     case "link": {
+      if (props.remote) return part.text;
       const fileCandidate = extractFilePathCandidate(part.href);
       if (fileCandidate !== null) {
         return h(
