@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "vue-tsc --noEmit && vite build",
+    "build:mobile": "vue-tsc --noEmit && vite build mobile --config vite.config.ts",
     "preview": "vite preview",
     "prepare:pi-runtime": "node scripts/prepare-pi-runtime.mjs",
     "tauri": "tauri",

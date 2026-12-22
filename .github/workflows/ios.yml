@@ -1,0 +1,51 @@
+name: iOS client (unsigned)
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - 'crates/nabla-remote/**'
+      - 'src/components/remote/**'
+      - 'src/MobileApp.vue'
+      - 'src/mobile-main.ts'
+      - '.github/workflows/ios.yml'
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Set up tools
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          rustup target add aarch64-apple-ios
+          command -v xcodegen || brew install xcodegen
+          command -v pod || brew install cocoapods
+      - name: Verify the mobile dependency graph
+        run: |
+          cargo tree --locked -p nabla-mobile --target aarch64-apple-ios --prefix none > "$RUNNER_TEMP/tree.txt"
+          ! grep -E '^(nabla|gtk|portable-pty|rusqlite|ort|ptts|cpal) v' "$RUNNER_TEMP/tree.txt"
+      - name: Build the client without Apple credentials
+        working-directory: mobile
+        run: |
+          npm run tauri -- icon ../src-tauri/icons/icon.png --output src-tauri/icons
+          npm run tauri -- ios init --ci
+          npm run tauri -- ios build --ci --no-sign
+          ipa=$(find src-tauri/gen/apple -name '*.ipa' -type f -print -quit)
+          test -s "$ipa"
+          unzip -tq "$ipa"
+          cp "$ipa" "$RUNNER_TEMP/Nabla-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nabla-unsigned-iOS
+          path: ${{ runner.temp }}/Nabla-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
