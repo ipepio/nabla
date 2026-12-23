@@ -8,6 +8,12 @@ on:
       - 'src/components/remote/**'
       - 'src/MobileApp.vue'
       - 'src/mobile-main.ts'
+      - 'src/mobile.css'
+      - 'src/components/mobile/**'
+      - 'src/lib/mobile-*.ts'
+      - 'src-tauri/src/voice/**'
+      - 'src-tauri/icons/icon.png'
+      - 'scripts/prepare-ios.mjs'
       - '.github/workflows/ios.yml'
 permissions:
   contents: read
@@ -31,13 +37,20 @@ jobs:
           command -v pod || brew install cocoapods
       - name: Verify the mobile dependency graph
         run: |
-          cargo tree --locked -p nabla-mobile --target aarch64-apple-ios --prefix none > "$RUNNER_TEMP/tree.txt"
-          ! grep -E '^(nabla|gtk|portable-pty|rusqlite|ort|ptts|cpal) v' "$RUNNER_TEMP/tree.txt"
+          tree="$RUNNER_TEMP/tree.txt"
+          cargo tree --locked -p nabla-mobile --target aarch64-apple-ios \
+            --prefix none > "$tree"
+          # ONNX is shared only for on-device speech.
+          grep -E '^ort v' "$tree"
+          desktop='^(nabla|gtk|portable-pty|rusqlite|ptts|cpal) v'
+          if grep -E "$desktop" "$tree"; then exit 1; fi
       - name: Build the client without Apple credentials
         working-directory: mobile
         run: |
-          npm run tauri -- icon ../src-tauri/icons/icon.png --output src-tauri/icons
+          npm run tauri -- icon ../src-tauri/icons/icon.png \
+            --output src-tauri/icons
           npm run tauri -- ios init --ci
+          node ../scripts/prepare-ios.mjs
           npm run tauri -- ios build --ci --no-sign
           ipa=$(find src-tauri/gen/apple -name '*.ipa' -type f -print -quit)
           test -s "$ipa"

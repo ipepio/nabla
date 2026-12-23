@@ -3770,7 +3770,12 @@ dependencies = [
 name = "nabla-mobile"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "nabla-remote",
+ "ndarray",
+ "ort",
+ "reqwest",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",

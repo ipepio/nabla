@@ -520,6 +520,16 @@ export interface AcpPreferences {
   injectMcpTools: boolean;
 }
 
+/** Device only; never transmitted to a linked workstation. */
+export interface MobileSettings {
+  language: "system" | "es" | "en";
+  theme: "system" | "light" | "dark";
+  textSize: "small" | "normal" | "large";
+  notifications: boolean;
+  appLock: boolean;
+  voice: VoicePreferences;
+}
+
 /** Mirrors `VoicePreferences` in `src-tauri/src/settings.rs`. */
 export interface VoicePreferences {
   sttModel: string;

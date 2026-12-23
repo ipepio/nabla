@@ -12,9 +12,9 @@ pub mod download;
 pub mod g2p;
 #[cfg(feature = "local-voice")]
 pub mod parakeet;
-#[cfg(feature = "local-voice")]
+#[cfg(all(feature = "local-voice", not(target_os = "ios")))]
 pub mod phonon;
-#[cfg(feature = "local-voice")]
+#[cfg(all(feature = "local-voice", not(target_os = "ios")))]
 pub mod recorder;
 #[cfg(feature = "local-voice")]
 pub mod stt;
@@ -24,9 +24,9 @@ pub mod tts;
 pub mod whisper;
 
 #[cfg(feature = "local-voice")]
-use std::sync::OnceLock;
-#[cfg(feature = "local-voice")]
 use ort::environment::Environment;
+#[cfg(feature = "local-voice")]
+use std::sync::OnceLock;
 
 #[cfg(feature = "local-voice")]
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
@@ -45,13 +45,14 @@ pub fn shared_ort_env() -> Result<Environment, String> {
     Ok(ORT_ENV.get().cloned().unwrap_or(env))
 }
 
+#[cfg(not(target_os = "ios"))]
 pub use catalog::{
     CustomVoiceModelDraft, HostHardwareInfo, VoiceModelEntry, delete_model, detect_host_hardware,
     find_model_spec, import_custom_model, list_catalog,
 };
 pub use download::{DownloadSink, VoiceDownloadManager, VoiceDownloadProgress};
 
-#[cfg(feature = "local-voice")]
+#[cfg(all(feature = "local-voice", not(target_os = "ios")))]
 pub use recorder::VoiceRecorderState;
 #[cfg(feature = "local-voice")]
 pub use stt::{VoiceSttEngine, VoiceTranscribeResult};

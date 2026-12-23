@@ -97,8 +97,7 @@ impl VoiceDownloadManager {
         let model_id = spec.id.clone();
 
         tauri::async_runtime::spawn(async move {
-            let result =
-                run_download(&data_dir, &spec, &voice_ids, &cancel_flag, &sink).await;
+            let result = run_download(&data_dir, &spec, &voice_ids, &cancel_flag, &sink).await;
             manager.release(&model_id);
 
             match result {
@@ -184,7 +183,12 @@ async fn run_download(
         return Ok(());
     }
 
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "ios")]
+    let builder = builder
+        .https_only(true)
+        .read_timeout(Duration::from_secs(30));
+    let client = builder
         .connect_timeout(Duration::from_secs(20))
         .user_agent("Nabla/0.2.0")
         .build()
@@ -205,11 +209,9 @@ async fn run_download(
         }
         let part = dest.with_extension("part");
 
-        let mut resp = client
-            .get(&file.url)
-            .send()
-            .await
-            .map_err(|e| DownloadFailure::Error(format!("download failed for {}: {e}", file.rel_path)))?;
+        let mut resp = client.get(&file.url).send().await.map_err(|e| {
+            DownloadFailure::Error(format!("download failed for {}: {e}", file.rel_path))
+        })?;
 
         if !resp.status().is_success() {
             return Err(DownloadFailure::Error(format!(
@@ -222,23 +224,29 @@ async fn run_download(
         let content_len = resp.content_length().unwrap_or(file.approx_bytes);
         let effective_total = approx_total.max(completed_bytes + content_len);
 
-        let mut out = std::fs::File::create(&part)
-            .map_err(|e| DownloadFailure::Error(format!("cannot create {}: {e}", part.display())))?;
+        let mut out = std::fs::File::create(&part).map_err(|e| {
+            DownloadFailure::Error(format!("cannot create {}: {e}", part.display()))
+        })?;
 
         let mut file_downloaded: u64 = 0;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
 
         let stream_res: Result<(), DownloadFailure> = async {
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| DownloadFailure::Error(format!("stream error for {}: {e}", file.rel_path)))?
-            {
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                DownloadFailure::Error(format!("stream error for {}: {e}", file.rel_path))
+            })? {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(DownloadFailure::Cancelled);
                 }
-                out.write_all(&chunk)
-                    .map_err(|e| DownloadFailure::Error(format!("write error for {}: {e}", file.rel_path)))?;
+                // Unlike custom desktop models, phone catalog files are revision-pinned
+                // and supply exact sizes. Reject oversized responses before writing.
+                #[cfg(target_os = "ios")]
+                if file_downloaded + chunk.len() as u64 > file.approx_bytes {
+                    return Err(DownloadFailure::Error("Unexpected model size".into()));
+                }
+                out.write_all(&chunk).map_err(|e| {
+                    DownloadFailure::Error(format!("write error for {}: {e}", file.rel_path))
+                })?;
                 file_downloaded += chunk.len() as u64;
 
                 if last_emit.elapsed() >= Duration::from_millis(150) {
@@ -253,6 +261,13 @@ async fn run_download(
                         error: None,
                     });
                 }
+            }
+            #[cfg(target_os = "ios")]
+            if file_downloaded != file.approx_bytes {
+                return Err(DownloadFailure::Error("Incomplete model file".into()));
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(DownloadFailure::Cancelled);
             }
             out.flush()
                 .map_err(|e| DownloadFailure::Error(format!("flush error: {e}")))?;

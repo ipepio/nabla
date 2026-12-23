@@ -19,6 +19,7 @@ import type {
   AppSettings,
   CustomAcpAgentDraft,
   CustomVoiceModelDraft,
+  MobileSettings,
   EmbedNavEvent,
   EmbedPopupTab,
   FileAttachment,
@@ -88,6 +89,13 @@ import type {
 } from "./types";
 
 // Linked-device management is local. The wire method is a closed enum, never an invoke target.
+// Local to the mobile shell, deliberately outside RemoteMethods.
+export const mobileSettings = () => invoke<MobileSettings>('mobile_settings');
+export const saveMobileSettings = (settings: MobileSettings) =>
+  invoke<void>('save_mobile_settings', { settings });
+export const mobileAuthenticate = () => invoke<void>('mobile_authenticate');
+export const mobileNotify = () => invoke<void>('mobile_notify');
+
 export const remoteStatus = () => invoke<RemoteStatus>('remote_client', {action:{kind:'status'}});
 export const remoteResume = () => invoke<void>('remote_client', {action:{kind:'resume'}});
 export const remoteLink = (code:string,name:string) => invoke<string>('remote_client',{action:{kind:'link',code,name}});

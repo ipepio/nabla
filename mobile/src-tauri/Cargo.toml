@@ -9,13 +9,25 @@ publish = false
 name = "nabla_mobile_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["local-voice"]
+local-voice = []
+
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 nabla-remote = { path = "../../crates/nabla-remote" }
-tauri = "2"
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Same pinned engines as desktop. No desktop host, ptts, shell or cpal on iOS.
+[target.'cfg(target_os = "ios")'.dependencies]
+base64 = "0.23"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "coreml", "tls-rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 tauri-plugin-barcode-scanner = "2.5.3"

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(not(target_os = "ios"))]
 use std::process::Command;
 
 /// Maximum phoneme token length Kokoro v1.0 style matrices support (510 rows).
@@ -62,6 +63,13 @@ pub fn text_to_phonemes(text: &str, language: &str) -> String {
     }
 }
 
+// The iPhone uses the built-in phonemizers and never launches a process.
+#[cfg(target_os = "ios")]
+fn try_espeak_ng(_: &str, _: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "ios"))]
 fn try_espeak_ng(text: &str, voice: &str) -> Option<String> {
     let mut cmd = Command::new("espeak-ng");
     cmd.args(["-q", "--ipa=3", "-v", voice, text]);

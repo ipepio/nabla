@@ -11,6 +11,7 @@ use ort::value::Tensor;
 
 use super::catalog::{VoiceModelKind, find_model_spec, model_dir};
 use super::g2p::{load_kokoro_vocab, phonemes_to_kokoro_ids, text_to_phonemes};
+#[cfg(not(target_os = "ios"))]
 use super::phonon::LoadedPhonon;
 use super::shared_ort_env;
 
@@ -35,6 +36,7 @@ struct LoadedKokoro {
 
 enum LoadedTts {
     Kokoro(LoadedKokoro),
+    #[cfg(not(target_os = "ios"))]
     Phonon(LoadedPhonon),
 }
 
@@ -42,6 +44,7 @@ impl LoadedTts {
     fn model_id(&self) -> &str {
         match self {
             LoadedTts::Kokoro(k) => &k.model_id,
+            #[cfg(not(target_os = "ios"))]
             LoadedTts::Phonon(p) => &p.model_id,
         }
     }
@@ -103,6 +106,7 @@ impl VoiceTtsEngine {
 
         let base = model_dir(data_dir, VoiceModelKind::Tts, &spec.id);
 
+        #[cfg(not(target_os = "ios"))]
         if spec.engine == "phonon-gguf" {
             let inferred_lang = language
                 .filter(|l| !l.trim().is_empty())
@@ -246,16 +250,17 @@ fn resolve_kokoro_onnx(base: &Path) -> Result<PathBuf, String> {
         base.join("onnx/model.onnx"),
         base.join("model.onnx"),
     ];
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| "Kokoro ONNX model not installed. Download it in Settings → Voice.".to_string())
+    candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        "Kokoro ONNX model not installed. Download it in Settings → Voice.".to_string()
+    })
 }
 
 fn resolve_voice_path(base: &Path, voice_id: &str) -> Result<PathBuf, String> {
     let clean = voice_id.trim();
     if clean.is_empty() {
-        return Err("No TTS voice selected. Choose a downloaded voice in Settings → Voice.".to_string());
+        return Err(
+            "No TTS voice selected. Choose a downloaded voice in Settings → Voice.".to_string(),
+        );
     }
     let path = base.join("voices").join(format!("{clean}.bin"));
     if path.is_file() {
@@ -269,7 +274,10 @@ fn resolve_voice_path(base: &Path, voice_id: &str) -> Result<PathBuf, String> {
 fn read_voice_bin(path: &Path) -> Result<Vec<f32>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read voice file: {e}"))?;
     if bytes.len() < VOICE_EMBED_DIM * 4 || bytes.len() % 4 != 0 {
-        return Err(format!("corrupt voice embedding file ({} bytes)", bytes.len()));
+        return Err(format!(
+            "corrupt voice embedding file ({} bytes)",
+            bytes.len()
+        ));
     }
     let mut floats = Vec::with_capacity(bytes.len() / 4);
     for chunk in bytes.as_chunks::<4>().0 {
@@ -336,9 +344,20 @@ mod tests {
         let data_dir = PathBuf::from(home).join("Library/Application Support/com.ipepio.nabla");
         let engine = VoiceTtsEngine::new();
         let res = engine
-            .synthesize(&data_dir, "kokoro-82m", "ef_dora", "Hola mundo desde Nabla.", 1.0, Some("es"))
+            .synthesize(
+                &data_dir,
+                "kokoro-82m",
+                "ef_dora",
+                "Hola mundo desde Nabla.",
+                1.0,
+                Some("es"),
+            )
             .expect("kokoro synthesize");
-        assert!(res.duration_ms > 200, "expected audible duration, got {}ms", res.duration_ms);
+        assert!(
+            res.duration_ms > 200,
+            "expected audible duration, got {}ms",
+            res.duration_ms
+        );
         assert!(!res.wav_base64.is_empty());
     }
 }
