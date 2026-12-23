@@ -1,8 +1,35 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref } from 'vue';
+import { computed, onMounted, onBeforeUnmount, provide, ref, watch } from 'vue';
 import RemotePanel from './components/remote/RemotePanel.vue';
-import { t } from './lib/i18n';
+import MobileLock from './components/mobile/MobileLock.vue';
+import MobileSettings from './components/mobile/MobileSettings.vue';
+import { remoteResume } from './contracts/commands';
+import { MOBILE_CHAT } from './lib/mobile-context';
+import type { ForegroundGate } from './lib/mobile-foreground';
+import { appLock, chatContext, settings } from './lib/mobile-app';
+import { textScale } from './lib/mobile-settings';
 
+const props = defineProps<{ gate: ForegroundGate }>();
+provide(MOBILE_CHAT, chatContext);
+
+// Settings sit beside the remote screens, which stay mounted (drafts, scroll, open chat).
+const view = ref<'remote' | 'settings'>('remote');
+const panel = ref<InstanceType<typeof RemotePanel> | null>(null);
+// Leaving settings by choosing a workstation (or pairing, with '') opens it in the panel.
+function showWorkstation(peerId: string) {
+  panel.value?.show(peerId);
+  view.value = 'remote';
+}
+const locked = computed(() => appLock.status.value !== 'unlocked');
+// Nothing remote mounts, polls or reconnects before the first unlock.
+const opened = ref(!locked.value);
+watch(locked, isLocked => {
+  if (isLocked) return;
+  if (!opened.value) { opened.value = true; void remoteResume().catch(() => {}); }
+  props.gate.release();
+});
+
+// Track the visual viewport so the composer rides above the iOS keyboard.
 const viewport = window.visualViewport;
 const height = ref(viewport?.height ?? innerHeight);
 const top = ref(viewport?.offsetTop ?? 0);
@@ -17,22 +44,23 @@ onMounted(()=>{
 onBeforeUnmount(()=>{
   viewport?.removeEventListener('resize',resize);
   viewport?.removeEventListener('scroll',resize);
+  props.gate.dispose();
 });
 </script>
 <template>
-  <main class="fixed inset-x-0 flex flex-col gap-3 bg-background text-foreground" :style="{height:`${height}px`,top:`${top}px`}">
-    <header class="flex items-baseline gap-2">
-      <h1 class="text-xl font-semibold tracking-tight">Nabla</h1>
-      <span class="text-sm text-muted-foreground">{{ t('remote.title') }}</span>
-    </header>
-    <RemotePanel mobile />
+  <main class="nabla-mobile fixed inset-x-0 flex flex-col overflow-hidden bg-background text-foreground antialiased"
+    :class="{'m-compact':height<520}" :style="{height:`${height}px`,top:`${top}px`,'--m-scale':textScale(settings.textSize)}">
+    <div class="flex min-h-0 flex-1 flex-col" :inert="locked" :aria-hidden="locked">
+      <RemotePanel v-if="opened" v-show="view==='remote'" ref="panel" mobile @settings="view='settings'" />
+      <MobileSettings v-if="view==='settings'" :status="panel?.status ?? null" :failed="panel?.failed ?? false" @close="view='remote'" @show="showWorkstation" />
+    </div>
+    <MobileLock v-if="locked" />
   </main>
 </template>
 <style scoped>
+/* Side insets live here; top and bottom insets belong to the bars that touch them. */
 main {
-  padding: calc(env(safe-area-inset-top) + 12px) calc(env(safe-area-inset-right) + 14px)
-           max(10px, env(safe-area-inset-bottom)) calc(env(safe-area-inset-left) + 14px);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
 }
-main :deep(input),main :deep(textarea) {font-size:16px;}
-main :deep(button) {min-height:44px;}
 </style>

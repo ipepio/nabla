@@ -5,7 +5,8 @@ import { remoteCall, onRemoteEvent } from '@/contracts/commands';
 import type { HistoryCursor, RemoteEvent, RemoteMethods, RemoteState, RemoteTarget, TranscriptMessage } from '@/contracts/types';
 import { acceptsUpdate } from '@/lib/remote-routing';
 
-export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:boolean;foreground:number}) {
+export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:boolean;foreground:number},
+  onHiddenReady?: () => void) {
   const {peerId,target}=props;
   const messages=ref<TranscriptMessage[]>([]);
   const before=ref<HistoryCursor|null>(null);
@@ -89,7 +90,14 @@ export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:bo
     },180);
   }
   function receive(e:RemoteEvent){
-    if(disposed || e.peerId!==peerId || !props.online || document.hidden)return;
+    if(disposed || e.peerId!==peerId || !props.online)return;
+    if(document.hidden){
+      // A suspended client may miss this entirely. Never refresh or render a
+      // background transcript; only signal the open session's terminal status.
+      if(onHiddenReady && acceptsUpdate(peerId,target,e) && e.update.event.type==='status'
+         && e.update.event.status==='ready') onHiddenReady();
+      return;
+    }
     const {seq,event}=e.update;
     const missed=last>0 && seq!==last+1;
     last=seq;

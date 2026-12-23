@@ -1,0 +1,46 @@
+/* Mobile stylesheet entry. Vite's root for the iPhone build is `mobile/`, so
+   Tailwind's automatic source detection never saw the utilities used in `src/`
+   (the mobile bundle shipped without them). Import the shared theme once and
+   register `src/` explicitly; desktop keeps loading `assets/index.css` alone.
+   Look and feel come from the shared tokens and `components/ui`; this file only
+   adds what a touch screen needs. */
+@import "./assets/index.css";
+@source "./";
+
+.nabla-mobile {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+/* iOS zooms into fields under 16px. */
+.nabla-mobile :is(input, textarea, select) {
+  font-size: 16px;
+}
+
+/* Short visual viewport (keyboard open on a small iPhone): keep the thread,
+   the connection state and the composer; drop secondary chrome. The class is
+   toggled by MobileApp.vue and is unlayered so it beats the utilities. */
+.nabla-mobile.m-compact .m-hide-compact {
+  display: none;
+}
+
+.nabla-mobile.m-compact .m-composer-input {
+  max-height: 5rem;
+}
+
+/* Text size (device preference): every Tailwind text step scales with --m-scale,
+   set on the mobile root by MobileApp.vue. Spacing and touch targets do not shrink. */
+.nabla-mobile {
+  --m-scale: 1;
+  --text-xs: calc(0.75rem * var(--m-scale));
+  --text-sm: calc(0.875rem * var(--m-scale));
+  --text-base: calc(1rem * var(--m-scale));
+  --text-lg: calc(1.125rem * var(--m-scale));
+  --text-xl: calc(1.25rem * var(--m-scale));
+  font-size: var(--text-base);
+}
+
+.nabla-mobile :is(input, textarea, select) {
+  font-size: max(16px, var(--text-base));
+}
