@@ -205,6 +205,7 @@ test('a pack download keeps the installed selection usable; a first download doe
 
 function fakeAudio() {
   const played: string[] = [];
+  const rates: number[] = [];
   const ctx = {
     state: 'suspended',
     resumes: 0,
@@ -215,16 +216,28 @@ function fakeAudio() {
       const node = {
         buffer: null as unknown, onended: null as null | (() => void),
         connect() {}, disconnect() {},
-        start() { played.push(String(node.buffer)); queueMicrotask(() => node.onended?.()); },
+        playbackRate: { value: 1 },
+        start() { rates.push(node.playbackRate.value); played.push(String(node.buffer)); queueMicrotask(() => node.onended?.()); },
         stop() { node.onended?.(); },
       };
       return node;
     },
   };
-  return { ctx, played };
+  return { ctx, played, rates };
 }
 const b64 = (text: string) => Buffer.from(text).toString('base64');
 const options = { modelId: 'kokoro', voiceId: 'af_heart', speed: 1, language: 'en' };
+
+test('Phonon uses playback speed once; Kokoro applies speed during synthesis', async () => {
+  const { ctx, rates } = fakeAudio();
+  const player = createSpeechPlayer({
+    synthesize: async ({ text }) => ({ wavBase64: b64(text) }),
+    createContext: () => ctx, describe: String,
+  });
+  await player.speak('phonon', 'Hola.', { modelId: 'phonon-40m-es', voiceId: 'b6FvJAiokjdqIti4', language: 'es-ES', speed: 1.15 });
+  await player.speak('kokoro', 'Hello.', { ...options, speed: 1.15 });
+  assert.deepEqual(rates, [1.15, 1]);
+});
 
 test('player: prime resumes audio in the gesture and segments play in order', async () => {
   const { ctx, played } = fakeAudio();

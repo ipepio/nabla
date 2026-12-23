@@ -109,7 +109,7 @@ onBeforeUnmount(() => {
             <div class="flex items-start gap-2">
               <div class="min-w-0 flex-1">
                 <h3 class="font-medium break-words">{{ model.name }}</h3>
-                <p class="text-xs text-muted-foreground">{{ [model.variantLabel || model.params, formatBytes(model.approxBytes), model.languages.join(' · ')].filter(Boolean).join(' · ') }}</p>
+                <p class="text-xs text-muted-foreground">{{ [model.variantLabel || model.params, formatBytes(model.approxBytes), model.languages.join(' · '), model.license].filter(Boolean).join(' · ') }}</p>
               </div>
               <Badge v-if="model.id===voice.sttModel || model.id===voice.ttsModel">{{ t('settings.voice.active') }}</Badge>
               <Badge v-else-if="usable(model)" variant="outline">{{ t('mobile.voice.installed') }}</Badge>
@@ -133,7 +133,7 @@ onBeforeUnmount(() => {
               </Button>
               <template v-else>
                 <Button v-if="model.kind==='stt' && voice.sttModel!==model.id" class="h-11 flex-1" :disabled="blocked || !model.runtimeReady" @click="use({ voice: { sttModel: model.id } })">{{ t('settings.voice.use') }}</Button>
-                <Button v-if="model.kind==='tts' && voice.ttsModel!==model.id" class="h-11 flex-1" :disabled="blocked || !model.runtimeReady" @click="use({ voice: chooseTtsModel(model, voice) })">{{ t('settings.voice.use') }}</Button>
+                <Button v-if="model.kind==='tts' && voice.ttsModel!==model.id" class="h-11 flex-1" :disabled="blocked || !model.runtimeReady || !model.voices.some(v => v.installed)" @click="use({ voice: chooseTtsModel(model, voice) })">{{ t('settings.voice.use') }}</Button>
                 <Button variant="ghost" class="h-11 text-destructive" :disabled="busy(model)" @click="remove(model)"><Trash2Icon />{{ t('common.delete') }}</Button>
               </template>
             </div>

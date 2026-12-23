@@ -51,14 +51,6 @@ pub fn stt_supported(id: &str) -> bool {
     matches!(id, "moonshine-tiny-es" | "moonshine-tiny-en")
 }
 
-pub const TTS: &str = "kokoro-82m";
-pub fn supported_voice(id: &str) -> bool {
-    matches!(
-        id,
-        "ef_dora" | "em_alex" | "em_santa" | "af_heart" | "am_adam" | "bf_emma" | "bm_george"
-    )
-}
-
 impl MobileSettings {
     fn validate(&self) -> Result<(), String> {
         let v = &self.voice;
@@ -67,8 +59,7 @@ impl MobileSettings {
             || !matches!(self.text_size.as_str(), "small" | "normal" | "large")
             || !(0.5..=2.0).contains(&v.tts_speed)
             || (!v.stt_model.is_empty() && !stt_supported(&v.stt_model))
-            || (!v.tts_model.is_empty() && v.tts_model != TTS)
-            || (!v.tts_voice.is_empty() && (v.tts_model != TTS || !supported_voice(&v.tts_voice)))
+            || !crate::phone_catalog::valid_selection(&v.tts_model, &v.tts_voice)
         {
             return Err("Unsupported phone preference or voice".into());
         }
@@ -117,6 +108,20 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         assert!(MobileSettings::load(&path).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn phonon_persists_only_with_its_own_packs() {
+        let mut settings = MobileSettings::default();
+        settings.voice.tts_model = "phonon-40m-es".into();
+        settings.voice.tts_voice = "b6FvJAiokjdqIti4".into();
+        assert!(settings.validate().is_ok());
+        settings.voice.tts_voice = "ef_dora".into();
+        assert!(settings.validate().is_err());
+        settings.voice.tts_model = "kokoro-82m".into();
+        assert!(settings.validate().is_ok());
+        settings.voice.tts_voice = "b6FvJAiokjdqIti4".into();
+        assert!(settings.validate().is_err());
     }
 
     #[test]

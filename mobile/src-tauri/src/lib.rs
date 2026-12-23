@@ -1,6 +1,5 @@
 //! Client-only. No desktop supervisor, account settings, MCP, local workspaces or inbound grants.
 mod device;
-#[cfg(any(test, target_os = "ios"))]
 mod phone_catalog;
 mod preferences;
 #[cfg(target_os = "ios")]

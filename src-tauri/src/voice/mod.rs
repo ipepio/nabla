@@ -3,7 +3,7 @@
 //! - `catalog`: Curated & custom model catalog under `<data_dir>/models/{tts,stt}/<model-id>/`
 //! - `download`: Streaming HTTPS downloader with progress events & cancellation
 //! - `g2p`: Pure-Rust Spanish/English IPA phonemizer for Kokoro-82M
-//! - `tts`: In-process Kokoro-82M ONNX synthesis (`ort`)
+//! - `tts`: In-process Kokoro-82M ONNX (`ort`) and Phonon 40M (`ptts`) synthesis
 //! - `stt`: In-process Moonshine ONNX transcription (`ort`)
 
 pub mod catalog;
@@ -12,7 +12,7 @@ pub mod download;
 pub mod g2p;
 #[cfg(feature = "local-voice")]
 pub mod parakeet;
-#[cfg(all(feature = "local-voice", not(target_os = "ios")))]
+#[cfg(feature = "local-voice")]
 pub mod phonon;
 #[cfg(all(feature = "local-voice", not(target_os = "ios")))]
 pub mod recorder;

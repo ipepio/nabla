@@ -11,7 +11,6 @@ use ort::value::Tensor;
 
 use super::catalog::{VoiceModelKind, find_model_spec, model_dir};
 use super::g2p::{load_kokoro_vocab, phonemes_to_kokoro_ids, text_to_phonemes};
-#[cfg(not(target_os = "ios"))]
 use super::phonon::LoadedPhonon;
 use super::shared_ort_env;
 
@@ -36,7 +35,6 @@ struct LoadedKokoro {
 
 enum LoadedTts {
     Kokoro(LoadedKokoro),
-    #[cfg(not(target_os = "ios"))]
     Phonon(LoadedPhonon),
 }
 
@@ -44,7 +42,6 @@ impl LoadedTts {
     fn model_id(&self) -> &str {
         match self {
             LoadedTts::Kokoro(k) => &k.model_id,
-            #[cfg(not(target_os = "ios"))]
             LoadedTts::Phonon(p) => &p.model_id,
         }
     }
@@ -106,7 +103,6 @@ impl VoiceTtsEngine {
 
         let base = model_dir(data_dir, VoiceModelKind::Tts, &spec.id);
 
-        #[cfg(not(target_os = "ios"))]
         if spec.engine == "phonon-gguf" {
             let inferred_lang = language
                 .filter(|l| !l.trim().is_empty())

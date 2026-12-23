@@ -3,7 +3,7 @@
 use crate::{
     device::Device,
     phone_catalog::specs,
-    preferences::{TTS, stt_supported, supported_voice},
+    preferences::stt_supported,
     voice::{self, catalog},
 };
 use std::{
@@ -238,7 +238,11 @@ pub async fn voice_synthesize_segment(
     let id = model_id.unwrap_or(prefs.tts_model);
     let pack = voice_id.unwrap_or(prefs.tts_voice);
     let speed = speed.unwrap_or(prefs.tts_speed);
-    if id != TTS || !supported_voice(&pack) || !(0.5..=2.0).contains(&speed) || text.len() > 8192 {
+    if pack.is_empty()
+        || !crate::phone_catalog::valid_selection(&id, &pack)
+        || !(0.5..=2.0).contains(&speed)
+        || text.len() > 8192
+    {
         return Err("Unsupported voice or segment".into());
     }
     let speech = Arc::clone(speech.inner());

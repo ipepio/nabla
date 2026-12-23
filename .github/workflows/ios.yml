@@ -40,9 +40,10 @@ jobs:
           tree="$RUNNER_TEMP/tree.txt"
           cargo tree --locked -p nabla-mobile --target aarch64-apple-ios \
             --prefix none > "$tree"
-          # ONNX is shared only for on-device speech.
+          # Both local voice engines, without the desktop host or recorder.
           grep -E '^ort v' "$tree"
-          desktop='^(nabla|gtk|portable-pty|rusqlite|ptts|cpal) v'
+          grep -E '^ptts v' "$tree"
+          desktop='^(nabla|gtk|portable-pty|rusqlite|cpal) v'
           if grep -E "$desktop" "$tree"; then exit 1; fi
       - name: Build the client without Apple credentials
         working-directory: mobile

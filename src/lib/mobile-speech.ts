@@ -7,7 +7,15 @@ import { prepareTextForSpeech, splitTextForSpeech } from './voice-text';
 
 export interface SpeechOptions { modelId: string; voiceId: string; speed: number; language: string | null }
 
-interface SourceLike { buffer: unknown; onended: (() => void) | null; connect(dest: unknown): void; disconnect(): void; start(when?: number): void; stop(): void }
+interface SourceLike {
+  buffer: unknown;
+  playbackRate: { value: number };
+  onended: (() => void) | null;
+  connect(dest: unknown): void;
+  disconnect(): void;
+  start(when?: number): void;
+  stop(): void;
+}
 export interface AudioContextLike {
   state: string;
   destination: unknown;
@@ -76,6 +84,8 @@ export function createSpeechPlayer(deps: {
         await new Promise<void>(resolve => {
           const node = audio.createBufferSource();
           node.buffer = buffer;
+          // Phonon produces fixed-rate PCM; Kokoro already applies speed in the model.
+          if (options.modelId === 'phonon-40m-es') node.playbackRate.value = options.speed;
           node.connect(audio.destination);
           source = node;
           node.onended = () => {
