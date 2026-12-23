@@ -105,7 +105,11 @@ fn detect_total_ram_gb() -> Option<u32> {
             .output()
             .ok()?;
         let bytes: u64 = String::from_utf8(out.stdout).ok()?.trim().parse().ok()?;
-        Some(((bytes as f64) / (1024.0 * 1024.0 * 1024.0)).round().max(1.0) as u32)
+        Some(
+            ((bytes as f64) / (1024.0 * 1024.0 * 1024.0))
+                .round()
+                .max(1.0) as u32,
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -121,9 +125,15 @@ fn detect_total_ram_gb() -> Option<u32> {
             .output()
             .ok()?;
         let text = String::from_utf8(out.stdout).ok()?;
-        let line = text.lines().find(|l| l.starts_with("TotalPhysicalMemory="))?;
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("TotalPhysicalMemory="))?;
         let bytes: u64 = line.split('=').nth(1)?.trim().parse().ok()?;
-        Some(((bytes as f64) / (1024.0 * 1024.0 * 1024.0)).round().max(1.0) as u32)
+        Some(
+            ((bytes as f64) / (1024.0 * 1024.0 * 1024.0))
+                .round()
+                .max(1.0) as u32,
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -776,11 +786,8 @@ pub fn inspect_model(
     host: &HostHardwareInfo,
 ) -> VoiceModelEntry {
     let base = model_dir(data_dir, spec.kind, &spec.id);
-    let core_installed = !spec.files.is_empty()
-        && spec
-            .files
-            .iter()
-            .all(|f| base.join(&f.rel_path).is_file());
+    let core_installed =
+        !spec.files.is_empty() && spec.files.iter().all(|f| base.join(&f.rel_path).is_file());
 
     let status = if downloading_ids.contains(&spec.id) {
         "downloading"
@@ -846,10 +853,7 @@ pub fn inspect_model(
 }
 
 /// Lists all models (curated + custom) with their current installation status.
-pub fn list_catalog(
-    data_dir: &Path,
-    downloading_ids: &HashSet<String>,
-) -> Vec<VoiceModelEntry> {
+pub fn list_catalog(data_dir: &Path, downloading_ids: &HashSet<String>) -> Vec<VoiceModelEntry> {
     let host = detect_host_hardware();
     all_model_specs(data_dir)
         .iter()
@@ -903,9 +907,10 @@ fn parse_repo_or_url(raw: &str) -> Result<(String, Option<String>), String> {
     }
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() == 2
-        && parts
-            .iter()
-            .all(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        && parts.iter().all(|p| {
+            p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
     {
         return Ok((format!("{}/{}", parts[0], parts[1]), None));
     }
@@ -930,7 +935,10 @@ pub fn import_custom_model(
         VoiceModelKind::Tts => matches!(engine.as_str(), "kokoro" | "phonon-gguf"),
     };
     if !valid_engine {
-        return Err(format!("Unsupported engine '{engine}' for {:?}", draft.kind));
+        return Err(format!(
+            "Unsupported engine '{engine}' for {:?}",
+            draft.kind
+        ));
     }
     let (repo_id, direct_url) = parse_repo_or_url(&draft.repo_or_url)?;
     let slug = sanitize_slug(name);
@@ -1118,7 +1126,8 @@ pub fn delete_model(
 
     let mut removed = false;
     if base.is_dir() {
-        std::fs::remove_dir_all(&base).map_err(|e| format!("cannot remove model directory: {e}"))?;
+        std::fs::remove_dir_all(&base)
+            .map_err(|e| format!("cannot remove model directory: {e}"))?;
         removed = true;
     }
     if spec.custom {
@@ -1138,10 +1147,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nabla_voice_catalog_{}_{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nabla_voice_catalog_{}_{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -1177,19 +1184,44 @@ mod tests {
         let kokoro = entries.iter().find(|e| e.id == "kokoro-82m").unwrap();
         assert_eq!(kokoro.status, "installed");
         assert!(kokoro.installed_bytes >= 19);
-        assert!(kokoro.voices.iter().find(|v| v.id == "ef_dora").unwrap().installed);
-        assert!(!kokoro.voices.iter().find(|v| v.id == "em_alex").unwrap().installed);
+        assert!(
+            kokoro
+                .voices
+                .iter()
+                .find(|v| v.id == "ef_dora")
+                .unwrap()
+                .installed
+        );
+        assert!(
+            !kokoro
+                .voices
+                .iter()
+                .find(|v| v.id == "em_alex")
+                .unwrap()
+                .installed
+        );
 
         assert!(delete_model(&dir, "kokoro-82m", Some("ef_dora")).unwrap());
         let after = list_catalog(&dir, &HashSet::new());
         let kokoro_after = after.iter().find(|e| e.id == "kokoro-82m").unwrap();
         assert_eq!(kokoro_after.status, "installed");
-        assert!(!kokoro_after.voices.iter().find(|v| v.id == "ef_dora").unwrap().installed);
+        assert!(
+            !kokoro_after
+                .voices
+                .iter()
+                .find(|v| v.id == "ef_dora")
+                .unwrap()
+                .installed
+        );
 
         assert!(delete_model(&dir, "kokoro-82m", None).unwrap());
         let after_all = list_catalog(&dir, &HashSet::new());
         assert_eq!(
-            after_all.iter().find(|e| e.id == "kokoro-82m").unwrap().status,
+            after_all
+                .iter()
+                .find(|e| e.id == "kokoro-82m")
+                .unwrap()
+                .status,
             "not_installed"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1198,17 +1230,19 @@ mod tests {
     #[test]
     fn custom_model_import_validates_and_persists() {
         let dir = temp_dir("custom");
-        assert!(import_custom_model(
-            &dir,
-            CustomVoiceModelDraft {
-                kind: VoiceModelKind::Stt,
-                engine: "moonshine-streaming".to_string(),
-                name: "Bad HTTP".to_string(),
-                repo_or_url: "http://example.com/model.onnx".to_string(),
-                language: "es".to_string(),
-            },
-        )
-        .is_err());
+        assert!(
+            import_custom_model(
+                &dir,
+                CustomVoiceModelDraft {
+                    kind: VoiceModelKind::Stt,
+                    engine: "moonshine-streaming".to_string(),
+                    name: "Bad HTTP".to_string(),
+                    repo_or_url: "http://example.com/model.onnx".to_string(),
+                    language: "es".to_string(),
+                },
+            )
+            .is_err()
+        );
 
         let imported = import_custom_model(
             &dir,

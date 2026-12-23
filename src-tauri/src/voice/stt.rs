@@ -244,8 +244,9 @@ impl VoiceSttEngine {
                 config,
                 id_to_token,
             } => {
-                let ids =
-                    run_streaming(frontend, encoder, adapter, cross_kv, decoder_kv, config, &audio)?;
+                let ids = run_streaming(
+                    frontend, encoder, adapter, cross_kv, decoder_kv, config, &audio,
+                )?;
                 decode_token_ids(&ids, id_to_token)
             }
             LoadedSttBackend::Whisper(w) => w.transcribe(&audio)?,
@@ -440,7 +441,11 @@ fn run_streaming(
         let dims: Vec<usize> = inp
             .dtype()
             .tensor_shape()
-            .map(|s| s.iter().map(|&d| if d <= 0 { 1 } else { d as usize }).collect())
+            .map(|s| {
+                s.iter()
+                    .map(|&d| if d <= 0 { 1 } else { d as usize })
+                    .collect()
+            })
             .unwrap_or_else(|| vec![1]);
         let elem_type = inp.dtype().tensor_type();
         let dyn_val: ort::value::DynValue = match elem_type {
@@ -681,8 +686,8 @@ fn resample_linear(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 
 /// Parses `model.vocab` + `added_tokens` from Hugging Face `tokenizer.json`.
 pub fn load_id_to_token(path: &Path) -> Result<HashMap<i64, String>, String> {
-    let body = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read tokenizer.json: {e}"))?;
+    let body =
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read tokenizer.json: {e}"))?;
     let root: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("invalid tokenizer.json: {e}"))?;
     let mut map = HashMap::new();
@@ -769,8 +774,8 @@ mod tests {
     #[ignore]
     fn live_moonshine_small_es_runs_on_silence() {
         let home = std::env::var("HOME").expect("HOME");
-        let data_dir = std::path::PathBuf::from(home)
-            .join("Library/Application Support/com.ipepio.nabla");
+        let data_dir =
+            std::path::PathBuf::from(home).join("Library/Application Support/com.ipepio.nabla");
         let engine = VoiceSttEngine::new();
         let samples = vec![0.0f32; 16_000]; // 1 second of silence
         let res = engine

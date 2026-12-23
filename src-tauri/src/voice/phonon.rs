@@ -31,7 +31,9 @@ impl LoadedPhonon {
         let voice_path = resolve_voice_safetensors(base, voice_id)?;
 
         if !config_path.is_file() {
-            return Err("Phonon config.json not found — re-download in Settings → Voice.".to_string());
+            return Err(
+                "Phonon config.json not found — re-download in Settings → Voice.".to_string(),
+            );
         }
         if !tokenizer_path.is_file() {
             return Err(

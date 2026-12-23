@@ -103,9 +103,8 @@ fn capture_thread(
     // forgotten mic capture cannot exhaust RAM, and use `try_lock` inside the
     // real-time audio callback to avoid blocking the OS audio thread.
     let max_samples = (sample_rate as usize).saturating_mul(300);
-    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(
-        (sample_rate as usize) * 10,
-    )));
+    let samples: Arc<Mutex<Vec<f32>>> =
+        Arc::new(Mutex::new(Vec::with_capacity((sample_rate as usize) * 10)));
     let err_fn = |err: cpal::StreamError| {
         eprintln!("[nabla-voice] microphone stream error: {err}");
     };

@@ -402,6 +402,9 @@ mod tests {
             "!".to_string(),
             "<blk>".to_string(),
         ];
-        assert_eq!(decode_parakeet_tokens(&[0, 3, 1, 2], &vocab, 3), "Hello world!");
+        assert_eq!(
+            decode_parakeet_tokens(&[0, 3, 1, 2], &vocab, 3),
+            "Hello world!"
+        );
     }
 }

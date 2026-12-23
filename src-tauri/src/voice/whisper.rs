@@ -201,7 +201,9 @@ impl LoadedWhisper {
             }
             // Prevent degenerate infinite repetition
             if generated.len() >= 8
-                && generated[generated.len() - 4..].iter().all(|&id| id == next_id)
+                && generated[generated.len() - 4..]
+                    .iter()
+                    .all(|&id| id == next_id)
             {
                 break;
             }
@@ -329,10 +331,7 @@ fn build_empty_whisper_kv(decoder: &Session) -> HashMap<String, ArrayD<f32>> {
     map
 }
 
-fn merge_decoder_kv(
-    cache: &mut HashMap<String, ArrayD<f32>>,
-    next: HashMap<String, ArrayD<f32>>,
-) {
+fn merge_decoder_kv(cache: &mut HashMap<String, ArrayD<f32>>, next: HashMap<String, ArrayD<f32>>) {
     for (k, v) in next {
         // When `use_cache_branch = true`, Whisper merged decoder only updates `.decoder.` KV;
         // `.encoder.` outputs may be empty placeholders, so keep the step-0 encoder KV intact.
@@ -514,8 +513,8 @@ fn build_slaney_mel_filters(n_mels: usize, n_freqs: usize, sr: f32) -> Vec<Vec<f
 fn load_whisper_tokens(path: &Path) -> Result<WhisperTokens, String> {
     let body = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read Whisper tokenizer.json: {e}"))?;
-    let root: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| format!("invalid Whisper tokenizer.json: {e}"))?;
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("invalid Whisper tokenizer.json: {e}"))?;
 
     let mut id_to_piece = HashMap::new();
     let mut piece_to_id = HashMap::new();
@@ -543,7 +542,10 @@ fn load_whisper_tokens(path: &Path) -> Result<WhisperTokens, String> {
             };
             id_to_piece.insert(id, content.to_string());
             piece_to_id.insert(content.to_string(), id);
-            if item.get("special").and_then(|v| v.as_bool()).unwrap_or(false)
+            if item
+                .get("special")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
                 || (content.starts_with("<|") && content.ends_with("|>"))
             {
                 special_ids.insert(id);
