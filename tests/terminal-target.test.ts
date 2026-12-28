@@ -88,3 +88,73 @@ test("a close, workspace switch, failed or slow mount cannot redirect a pending 
     () => assert.fail("must not open"), () => true);
   assert.equal(disabled, null);
 });
+
+test("a background session's terminal request resolves in its own drawer", async () => {
+  const wsA = { path: "/session-a" };
+  const wsB = { path: "/session-b" };
+  const both = ["files", "terminal"];
+  dock.applyDock(wsA, both, "A");
+  dock.openTool("terminal", wsA, both);
+  const aPane = bindTerminal(dock.focusedId.value, () => {});
+  aPane.set("pty-a");
+
+  // B is the drawer on screen, with its own terminal.
+  dock.applyDock(wsB, both, "B");
+  dock.openTool("terminal", wsB, both);
+  const bPane = bindTerminal(dock.focusedId.value, () => {});
+  bPane.set("pty-b");
+
+  const request = (intent: string, sessionId: string | null = null) =>
+    resolveTerminal(
+      { intent, sessionId, drawerSessionId: "A", workspace: wsA },
+      wsB, both,
+      () => { throw new Error("a background request must not reveal the drawer"); },
+      () => true,
+      100,
+    );
+
+  assert.equal((await request("list")).sessionId, "pty-a");
+  assert.equal((await request("write", "pty-a")).sessionId, "pty-a");
+  assert.equal((await request("write", "pty-b")), null);
+  // B stayed the active drawer; A's focused terminal did not change.
+  assert.equal(dock.activeDockKey.value, "session:B");
+  assert.equal((await request("list")).workspaceSessions.includes("pty-b"), false);
+  aPane.dispose();
+  bPane.dispose();
+});
+
+test("a background session with no drawer yet can open a terminal on write without touching the visible drawer", async () => {
+  const wsBg = { path: "/session-bg-fresh" };
+  const wsVisible = { path: "/session-visible" };
+  const both = ["files", "terminal"];
+
+  dock.applyDock(wsVisible, both, "visible-chat");
+  dock.openTool("files", wsVisible, both);
+  const visibleTabsBefore = dock.tabs.value.map((t) => t.id);
+
+  // `bg-fresh` has never opened its drawer yet; a `write` without sessionId
+  // must create its own background dock and terminal without revealing the screen.
+  const writing = resolveTerminal(
+    { intent: "write", sessionId: null, drawerSessionId: "bg-fresh", workspace: wsBg },
+    wsVisible, both,
+    () => { throw new Error("must not reveal the visible drawer"); },
+    () => true,
+    200,
+  );
+  await nextTick();
+  const bgDock = dock.dockForSession("bg-fresh", wsBg);
+  assert.ok(bgDock !== undefined);
+  const bgPane = dock.focusedPaneIn(bgDock, "terminal");
+  assert.ok(bgPane !== undefined);
+  const binding = bindTerminal(bgPane.id, () => {
+    throw new Error("must not steal keyboard focus from the visible session");
+  });
+  binding.set("pty-bg-fresh");
+
+  const reply = await writing;
+  assert.equal(reply?.sessionId, "pty-bg-fresh");
+  assert.equal(dock.activeDockKey.value, "session:visible-chat");
+  assert.deepEqual(dock.tabs.value.map((t) => t.id), visibleTabsBefore);
+  binding.dispose();
+  dock.forgetSessionDock("bg-fresh");
+});

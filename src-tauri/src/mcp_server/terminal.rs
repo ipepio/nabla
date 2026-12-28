@@ -18,6 +18,7 @@ fn contains_sudo(input: &str) -> bool {
 
 fn resolve_terminal_id(
     driver: &dyn TerminalAccess,
+    session: Option<&str>,
     shells: &ShellSessions,
     intent: Intent,
     arguments: &Value,
@@ -27,7 +28,7 @@ fn resolve_terminal_id(
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
         _ => return Err("Invalid terminal sessionId; no input sent.".into()),
     };
-    let target = driver.terminal_target(intent, asked)?;
+    let target = driver.terminal_target(session, intent, asked)?;
     let id = target
         .session_id
         .ok_or("No terminal selected in this workspace.")?;
@@ -42,13 +43,14 @@ fn resolve_terminal_id(
 
 pub(super) fn open_terminal_result(
     driver: &dyn TerminalAccess,
+    session: Option<&str>,
     id: &Value,
     arguments: &Value,
 ) -> Value {
     let Some(shells) = driver.shells() else {
         return tool_result(id, "terminal registry is unavailable", true);
     };
-    match resolve_terminal_id(driver, &shells, Intent::Open, arguments) {
+    match resolve_terminal_id(driver, session, &shells, Intent::Open, arguments) {
         Ok(sid) => tool_result(
             id,
             &json!({"sessionId":sid,"selected":true}).to_string(),
@@ -58,11 +60,15 @@ pub(super) fn open_terminal_result(
     }
 }
 
-pub(super) fn terminal_list_result(driver: &dyn TerminalAccess, id: &Value) -> Value {
+pub(super) fn terminal_list_result(
+    driver: &dyn TerminalAccess,
+    session: Option<&str>,
+    id: &Value,
+) -> Value {
     let Some(shells) = driver.shells() else {
         return tool_result(id, "terminal registry is unavailable", true);
     };
-    let target = match driver.terminal_target(Intent::List, None) {
+    let target = match driver.terminal_target(session, Intent::List, None) {
         Ok(target) => target,
         Err(msg) => return tool_result(id, &msg, true),
     };
@@ -86,13 +92,15 @@ pub(super) fn terminal_list_result(driver: &dyn TerminalAccess, id: &Value) -> V
 
 pub(super) fn terminal_read_result(
     driver: &dyn TerminalAccess,
+    session: Option<&str>,
     id: &Value,
     arguments: &Value,
 ) -> Value {
     let Some(shells) = driver.shells() else {
         return tool_result(id, "terminal registry is unavailable", true);
     };
-    let session_id = match resolve_terminal_id(driver, &shells, Intent::Read, arguments) {
+    let session_id =
+        match resolve_terminal_id(driver, session, &shells, Intent::Read, arguments) {
         Ok(sid) => sid,
         Err(msg) => return tool_result(id, &msg, true),
     };
@@ -120,6 +128,7 @@ pub(super) fn terminal_read_result(
 
 pub(super) fn terminal_write_result(
     driver: &dyn TerminalAccess,
+    session: Option<&str>,
     id: &Value,
     arguments: &Value,
 ) -> Value {
@@ -166,7 +175,7 @@ pub(super) fn terminal_write_result(
     if contains_sudo(&payload) {
         return tool_result(
             id,
-            "Nothing sent. Use admin_action for supported operations, or one standalone sudo command via Pi bash for Nabla's graphical approval. Never enter credentials in a terminal or chat. Do not retry if authorization was refused.",
+            "Nothing sent. Use admin_action for supported operations, admin_sudo for standalone host-side graphical sudo, or one standalone sudo command via Pi bash. Never enter credentials in a terminal or chat. Do not retry if authorization was refused.",
             true,
         );
     }
@@ -175,10 +184,11 @@ pub(super) fn terminal_write_result(
     }
     // Validate before revealing or creating a pane. Never replay a write on
     // another PTY if the chosen shell disappears during the handoff.
-    let session_id = match resolve_terminal_id(driver, &shells, Intent::Write, arguments) {
-        Ok(sid) => sid,
-        Err(msg) => return tool_result(id, &msg, true),
-    };
+    let session_id =
+        match resolve_terminal_id(driver, session, &shells, Intent::Write, arguments) {
+            Ok(sid) => sid,
+            Err(msg) => return tool_result(id, &msg, true),
+        };
     // The human may have changed mode during startup of an async pane.
     if let Err(message) = driver.allow_terminal_write() {
         return tool_result(id, &message, true);

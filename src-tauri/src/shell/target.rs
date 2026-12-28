@@ -21,7 +21,20 @@ pub enum Intent {
 pub struct Request {
     pub request_id: String,
     pub intent: Intent,
+    /// The terminal shell session id named by the tool call (or chosen by the UI).
     pub session_id: Option<String>,
+    /// Nabla session whose drawer owns the terminal, when the caller was attributed.
+    pub drawer_session_id: Option<String>,
+    /// That session's workspace snapshot, so a background call can resolve its own
+    /// dock without touching the visible one.
+    pub workspace: Option<crate::store::Workspace>,
+}
+
+/// Who one terminal request belongs to: the calling session and its workspace.
+#[derive(Clone)]
+pub struct Caller {
+    pub drawer_session_id: String,
+    pub workspace: Option<crate::store::Workspace>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +54,7 @@ impl Requests {
         &self,
         intent: Intent,
         session_id: Option<&str>,
+        caller: Option<Caller>,
         emit: impl FnOnce(Request) -> bool,
         timeout: Duration,
     ) -> Result<Reply, String> {
@@ -54,6 +68,8 @@ impl Requests {
             request_id: request_id.clone(),
             intent,
             session_id: session_id.map(str::to_owned),
+            drawer_session_id: caller.as_ref().map(|c| c.drawer_session_id.clone()),
+            workspace: caller.and_then(|c| c.workspace),
         });
         let result = sent.then(|| rx.recv_timeout(timeout).ok()).flatten();
         lock(&self.pending).remove(&request_id);
@@ -112,6 +128,7 @@ mod tests {
             .resolve(
                 Intent::Write,
                 None,
+                None,
                 |request| {
                     assert!(!requests.answer("unrelated", None));
                     assert!(requests.answer(
@@ -131,7 +148,7 @@ mod tests {
         for sent in [true, false] {
             assert!(
                 requests
-                    .resolve(Intent::Open, None, |_| sent, Duration::ZERO)
+                    .resolve(Intent::Open, None, None, |_| sent, Duration::ZERO)
                     .is_err()
             );
             assert!(lock(&requests.pending).is_empty());
@@ -140,6 +157,7 @@ mod tests {
             requests
                 .resolve(
                     Intent::Read,
+                    None,
                     None,
                     |req| requests.answer(&req.request_id, None),
                     Duration::ZERO

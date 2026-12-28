@@ -25,7 +25,12 @@ impl TerminalAccess for Dock {
             .then_some(())
             .ok_or_else(|| "read mode".into())
     }
-    fn terminal_target(&self, _: Intent, _: Option<&str>) -> Result<Reply, String> {
+    fn terminal_target(
+        &self,
+        _: Option<&str>,
+        _: Intent,
+        _: Option<&str>,
+    ) -> Result<Reply, String> {
         assert!(
             self.writable,
             "read-only writes must fail before asking the dock to create a shell"
@@ -58,13 +63,14 @@ fn terminal_writes_only_to_selected_pty_and_pauses_at_private_prompt() {
         writable: true,
     };
     let id = json!(1);
-    let open = open_terminal_result(&dock, &id, &json!({}));
+    let open = open_terminal_result(&dock, None, &id, &json!({}));
     assert_eq!(
         serde_json::from_str::<Value>(text(&open)).unwrap()["sessionId"],
         second
     );
     let stale = terminal_write_result(
         &dock,
+        None,
         &id,
         &json!({"sessionId":first, "text":"wrong", "pressEnter":true}),
     );
@@ -74,11 +80,11 @@ fn terminal_writes_only_to_selected_pty_and_pauses_at_private_prompt() {
         "cd .; sudo -- /usr/bin/example",
         "/usr/bin/sudo -S test",
     ] {
-        let denied = terminal_write_result(&dock, &id, &json!({"text":command,"pressEnter":true}));
+        let denied = terminal_write_result(&dock, None, &id, &json!({"text":command,"pressEnter":true}));
         assert_eq!(denied["result"]["isError"], true);
         assert!(text(&denied).contains("Nothing sent"));
     }
-    let result = terminal_write_result(&dock, &id, &json!({"text":"mock-sudo", "pressEnter":true}));
+    let result = terminal_write_result(&dock, None, &id, &json!({"text":"mock-sudo", "pressEnter":true}));
     assert_eq!(result["result"]["isError"], false);
     for _ in 0..100 {
         if shells.awaiting_auth(&second) {
@@ -94,18 +100,18 @@ fn terminal_writes_only_to_selected_pty_and_pauses_at_private_prompt() {
             .unwrap()
             .contains("received:mock-sudo")
     );
-    let listed: Value = serde_json::from_str(text(&terminal_list_result(&dock, &id))).unwrap();
+    let listed: Value = serde_json::from_str(text(&terminal_list_result(&dock, None, &id))).unwrap();
     assert_eq!(listed[0]["selected"], false);
     assert_eq!(listed[1]["selected"], true);
     assert_eq!(listed[1]["awaitingAuth"], true);
-    let read = terminal_read_result(&dock, &id, &json!({"raw":true}));
+    let read = terminal_read_result(&dock, None, &id, &json!({"raw":true}));
     assert!(text(&read).contains("private input"));
     assert!(!text(&read).contains("sample"));
-    let blocked = terminal_write_result(&dock, &id, &json!({"text":"retry", "pressEnter":true}));
+    let blocked = terminal_write_result(&dock, None, &id, &json!({"text":"retry", "pressEnter":true}));
     assert_eq!(blocked["result"]["isError"], true);
     dock.writable = false;
     assert_eq!(
-        terminal_write_result(&dock, &id, &json!({"text":"x"}))["result"]["isError"],
+        terminal_write_result(&dock, None, &id, &json!({"text":"x"}))["result"]["isError"],
         true
     );
     shells.close_all();
