@@ -1,6 +1,12 @@
 import type { Ref } from "vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { commandErrorMessage, debugLog, getSettings, saveSettings } from "@/contracts/commands";
+import {
+  commandErrorMessage,
+  debugLog,
+  getSettings,
+  saveSettings,
+  subscribeAcpCatalogUpdated,
+} from "@/contracts/commands";
 import type { AppSettings, SessionDto } from "@/contracts/types";
 import { useAppearance } from "@/lib/appearance";
 import { takeBootSettings } from "@/lib/boot-settings";
@@ -304,8 +310,22 @@ export function useChatModels(
     }
   }
 
+  let disposed = false;
+  let unlistenAcpCatalog: (() => void) | null = null;
+
   onMounted(() => {
     window.addEventListener("focus", handleWindowFocus);
+    void subscribeAcpCatalogUpdated(() => {
+      void refreshProviderModels({ force: true });
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenAcpCatalog = unlisten;
+        }
+      })
+      .catch(() => {});
     // Presentation-only additions (S5): the header needs the active space's name
     // (already a prop) plus the provider-grouped models and the persisted choice.
     // The models are read through the shared store, so a write of the settings pane
@@ -314,7 +334,14 @@ export function useChatModels(
     void loadSettings();
   });
 
-  onUnmounted(() => window.removeEventListener("focus", handleWindowFocus));
+  onUnmounted(() => {
+    disposed = true;
+    window.removeEventListener("focus", handleWindowFocus);
+    if (unlistenAcpCatalog !== null) {
+      unlistenAcpCatalog();
+      unlistenAcpCatalog = null;
+    }
+  });
 
   return {
     settings,

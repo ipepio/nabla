@@ -227,6 +227,11 @@ pub struct Settings {
     /// command checks this field server-side on every call.
     #[serde(default)]
     pub suggest_next_prompt: bool,
+    /// Optional `provider/model` used for AI next-prompt suggestions across
+    /// both Pi and ACP sessions. `None` inherits the Pi session's model (or
+    /// native ACP `prompt_suggestions_update` where supported).
+    #[serde(default)]
+    pub suggest_next_prompt_model: Option<String>,
     /// Offline completions while typing are independent of AI follow-ups.
     #[serde(default = "default_true")]
     pub predictive_text: bool,
@@ -339,6 +344,7 @@ impl Default for Settings {
             show_response_metrics: false,
             show_chat_previews: default_true(),
             suggest_next_prompt: false,
+            suggest_next_prompt_model: None,
             predictive_text: true,
             acp: AcpPreferences::default(),
         }
@@ -567,15 +573,25 @@ pub fn compaction_projection_path(data_dir: &Path) -> PathBuf {
     data_dir.join("compaction.json")
 }
 
+/// Parses a `provider/modelId` setting into trimmed `(provider, model)` halves.
+/// Rejects blank halves and `acp:*` providers so Pi-only helpers never try to
+/// invoke an ACP agent id through Pi's `ModelRuntime`.
+pub fn parse_pi_model_pair(raw: Option<&str>) -> Option<(String, String)> {
+    let raw = raw?.trim();
+    let (provider, model) = raw.split_once('/')?;
+    let (provider, model) = (provider.trim(), model.trim());
+    if provider.is_empty() || model.is_empty() || provider.starts_with("acp:") {
+        return None;
+    }
+    Some((provider.to_string(), model.to_string()))
+}
+
 /// Accepts only a `provider/modelId` pair with both halves non-empty. The
 /// provider never contains a slash, while a model id may contain more, so the
 /// first separator is the boundary. Anything else means "inherit the session's
 /// model", never a guessed model id.
 pub fn normalize_compaction_model(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    let (provider, model) = raw.split_once('/')?;
-    let (provider, model) = (provider.trim(), model.trim());
-    (!provider.is_empty() && !model.is_empty()).then(|| format!("{provider}/{model}"))
+    parse_pi_model_pair(raw).map(|(provider, model)| format!("{provider}/{model}"))
 }
 
 /// One atomic snapshot for Pi. Never expose the full settings file to a hook.
@@ -1706,6 +1722,28 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn suggest_next_prompt_model_defaults_to_none_and_parses_pi_pairs_only() {
+        let default = Settings::default();
+        assert_eq!(default.suggest_next_prompt_model, None);
+        let json = serde_json::to_value(&default).unwrap();
+        assert_eq!(json["suggestNextPromptModel"], serde_json::Value::Null);
+
+        assert_eq!(
+            parse_pi_model_pair(Some(" nan / deepseek-v4-flash ")),
+            Some(("nan".to_string(), "deepseek-v4-flash".to_string()))
+        );
+        assert_eq!(
+            parse_pi_model_pair(Some("openrouter/meta/llama")),
+            Some(("openrouter".to_string(), "meta/llama".to_string()))
+        );
+        assert_eq!(parse_pi_model_pair(Some("acp:claude-code/opus")), None);
+        assert_eq!(parse_pi_model_pair(Some("acp:antigravity/gemini-4-neon")), None);
+        assert_eq!(parse_pi_model_pair(Some("only-provider/")), None);
+        assert_eq!(parse_pi_model_pair(Some("/only-model")), None);
+        assert_eq!(parse_pi_model_pair(None), None);
     }
 
     #[test]

@@ -236,3 +236,71 @@ fn suggest_next_prompt_has_no_model_substitution_without_a_session_model() {
         "global default model must not be substituted for a session model"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn suggest_next_prompt_uses_configured_model_for_acp_and_pi_sessions() {
+    let fixture = SessionFixture::new("suggest_configured_model");
+    let row = fixture.add_session("acp.jsonl", true, "acp transcript\n");
+    fixture
+        .store
+        .set_session_model(row.id, "acp:antigravity", "gemini-4-neon")
+        .expect("acp pair");
+    let capture = fixture.path("suggest-request.json");
+    let sdk = suggestion_fake_node(&fixture, &capture.to_string_lossy(), "follow up");
+    let (env, _) = suggestion_env(&fixture, sdk, true);
+    settings::save(
+        &settings_file(&fixture.config_dir()),
+        &Settings {
+            provider: "global-provider".to_string(),
+            model: "global-model".to_string(),
+            suggest_next_prompt: true,
+            suggest_next_prompt_model: Some(" nan / deepseek-v4-flash ".to_string()),
+            ..Settings::default()
+        },
+    )
+    .expect("save configured model");
+
+    let answer = suggest_next_prompt_core(
+        &env,
+        fixture.workspace_id,
+        row.id,
+        "user question",
+        "assistant answer",
+    )
+    .expect("configured model suggestion for ACP");
+    assert_eq!(answer, Some("follow up".to_string()));
+    let sent: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&capture).expect("captured")).expect("json");
+    assert_eq!(sent["provider"], "nan");
+    assert_eq!(sent["modelId"], "deepseek-v4-flash");
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("acp.jsonl")).expect("read transcript"),
+        "acp transcript\n",
+        "suggestion never mutates ACP transcript"
+    );
+
+    // An `acp:*` value in `suggest_next_prompt_model` is rejected safely.
+    let _ = std::fs::remove_file(&capture);
+    settings::save(
+        &settings_file(&fixture.config_dir()),
+        &Settings {
+            provider: "global-provider".to_string(),
+            model: "global-model".to_string(),
+            suggest_next_prompt: true,
+            suggest_next_prompt_model: Some("acp:claude-code/opus".to_string()),
+            ..Settings::default()
+        },
+    )
+    .expect("save invalid acp suggestion model");
+    let rejected = suggest_next_prompt_core(
+        &env,
+        fixture.workspace_id,
+        row.id,
+        "user question",
+        "assistant answer",
+    )
+    .expect("invalid acp suggestion model degrades to null");
+    assert_eq!(rejected, None);
+    assert!(!capture.exists());
+}

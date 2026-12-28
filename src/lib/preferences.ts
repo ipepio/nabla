@@ -45,6 +45,9 @@ export const showReasoning = ref(true);
 export const showToolDetails = ref(false);
 export const nextPromptEnabled = ref(false);
 
+/** Optional `provider/model` used for AI next-prompt suggestions (Pi & ACP). */
+export const nextPromptModel = ref<string | null>(null);
+
 /**
  * Local inline predictive text in the composer (offline phrases and recent
  * prompts). Default `true`, matching Rust; AI follow-ups have their own
@@ -112,6 +115,13 @@ export async function setCompactionModel(next: string | null): Promise<void> {
   if (value === compactionModel.value) return;
   compactionModel.value = value;
   await persist({ compactionModel: value });
+}
+
+export async function setNextPromptModel(next: string | null): Promise<void> {
+  const value = next === null || next.trim() === "" ? null : next.trim();
+  if (value === nextPromptModel.value) return;
+  nextPromptModel.value = value;
+  await persist({ suggestNextPromptModel: value });
 }
 
 /**
@@ -270,6 +280,7 @@ export function applyPreferences(settings: AppSettings | null): void {
   showReasoning.value = settings?.showReasoning ?? true;
   showToolDetails.value = settings?.showToolDetails ?? false;
   nextPromptEnabled.value = settings?.suggestNextPrompt ?? false;
+  nextPromptModel.value = settings?.suggestNextPromptModel?.trim() || null;
   predictiveTextEnabled.value = settings?.predictiveText ?? true;
   showResponseMetrics.value = settings?.showResponseMetrics ?? false;
   showChatPreviews.value = settings?.showChatPreviews ?? true;

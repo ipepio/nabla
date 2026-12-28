@@ -92,22 +92,35 @@ pub(super) fn suggest_next_prompt_core(
     }
 
     let row = ensure_session_in_workspace(&env.store, workspace_id, session_id)?;
-    let key = row.id.to_string();
-    if env.acp.has_session(&key) {
-        return Ok(None);
-    }
     let Some(context) = crate::suggest_next_prompt::bound_context(user_text, assistant_text) else {
         return Ok(None);
     };
-    let Some(pair) = resolve_suggestion_session_model(&env.store, &env.runtime, &row)? else {
-        return Ok(None);
-    };
-    if pair.provider.trim().is_empty()
-        || pair.model.trim().is_empty()
-        || crate::acp::catalog::acp_agent_id(&pair.provider).is_some()
+
+    // When the human explicitly selected a dedicated Pi model for next-prompt
+    // suggestions in Settings, use it for both Pi and ACP sessions (no silent
+    // substitution: this is an explicit preference). Otherwise keep the strict
+    // rule: Pi sessions use their own session model and ACP sessions do not
+    // substitute an unrelated Pi model (they can use native ACP suggestions).
+    let pair = if let Some((provider, model)) =
+        settings::parse_pi_model_pair(settings.suggest_next_prompt_model.as_deref())
     {
-        return Ok(None);
-    }
+        SessionModelPair { provider, model }
+    } else {
+        let key = row.id.to_string();
+        if env.acp.has_session(&key) {
+            return Ok(None);
+        }
+        let Some(pair) = resolve_suggestion_session_model(&env.store, &env.runtime, &row)? else {
+            return Ok(None);
+        };
+        if pair.provider.trim().is_empty()
+            || pair.model.trim().is_empty()
+            || crate::acp::catalog::acp_agent_id(&pair.provider).is_some()
+        {
+            return Ok(None);
+        }
+        pair
+    };
 
     let Some(sdk) = env
         .sdk
@@ -152,10 +165,11 @@ pub(super) fn suggest_next_prompt_core(
 ///
 /// Server-side opt-in is the first check: when `settings.suggestNextPrompt` is
 /// false this returns `null` without spawning anything. The child is a bounded
-/// one-shot Node helper using the embedded Pi SDK, the session's actual Pi model
-/// (never ACP and never the global default), no tools and no session history
-/// mutation. Only the two supplied turn excerpts cross to it, never the composer
-/// draft.
+/// one-shot Node helper using the embedded Pi SDK with either the explicitly
+/// configured `settings.suggestNextPromptModel` (works for both Pi and ACP
+/// sessions) or the session's actual Pi model (never ACP and never the global
+/// chat default), no tools and no session history mutation. Only the two
+/// supplied turn excerpts cross to it, never the composer draft.
 #[tauri::command]
 pub async fn suggest_next_prompt(
     state: State<'_, AppState>,

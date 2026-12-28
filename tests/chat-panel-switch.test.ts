@@ -355,3 +355,34 @@ test("a failed direct send keeps the newer draft intact and restores the failed 
   assert.deepEqual(panel.files.value.map((file) => file.name), ["first.txt"]);
   assert.deepEqual(panel.intents.value, ["browser"]);
 });
+
+test("native ACP prompt suggestions stay per-session, drop late busy frames and clear on turn or exit", async () => {
+  await store.ensureSessionEvents();
+  // Idle sessions accept native suggestions independently (including background sessions).
+  stub.emitAgentEvent("701", { type: "prompt_suggestion", suggestion: "Run cargo test" });
+  stub.emitAgentEvent("702", { type: "prompt_suggestion", suggestion: "Open the diff" });
+  assert.equal(store.sessionPromptSuggestion("701"), "Run cargo test");
+  assert.equal(store.sessionPromptSuggestion("702"), "Open the diff");
+
+  // Starting a turn clears the suggestion and drops a late frame arriving while busy.
+  stub.emitAgentEvent("701", { type: "agent_start" });
+  assert.equal(store.sessionPromptSuggestion("701"), null);
+  stub.emitAgentEvent("701", { type: "prompt_suggestion", suggestion: "Stale from previous turn" });
+  assert.equal(store.sessionPromptSuggestion("701"), null);
+  assert.equal(store.sessionPromptSuggestion("702"), "Open the diff", "background session unaffected");
+
+  // Ending the turn allows a fresh suggestion, and an empty frame withdraws it.
+  stub.emitAgentEvent("701", { type: "agent_end", messages: [] });
+  stub.emitAgentEvent("701", { type: "prompt_suggestion", suggestion: "Fresh follow-up" });
+  assert.equal(store.sessionPromptSuggestion("701"), "Fresh follow-up");
+  stub.emitAgentEvent("701", { type: "prompt_suggestion" });
+  assert.equal(store.sessionPromptSuggestion("701"), null);
+
+  // Process stop / crash / exit clears any held suggestion.
+  stub.emitAgentEvent("702", { type: "process_status", status: "stopped" });
+  assert.equal(store.sessionPromptSuggestion("702"), null);
+  stub.emitAgentEvent("702", { type: "prompt_suggestion", suggestion: "Before exit" });
+  assert.equal(store.sessionPromptSuggestion("702"), "Before exit");
+  stub.emitAgentEvent("702", { type: "process_exit", code: 0, stderrTail: [] });
+  assert.equal(store.sessionPromptSuggestion("702"), null);
+});

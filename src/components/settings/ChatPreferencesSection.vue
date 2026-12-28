@@ -5,7 +5,9 @@ import {
   compactionModel,
   contextOptions,
   nextPromptEnabled,
+  nextPromptModel,
   predictiveTextEnabled,
+  setNextPromptModel,
   setPredictiveText,
   preventiveCompaction,
   queueMessages,
@@ -39,10 +41,21 @@ const compactionModelUnknown = computed(
     providerModels.value.length > 0 &&
     !knownModels.value.has(compactionModel.value),
 );
+const nextPromptModelUnknown = computed(
+  () =>
+    nextPromptModel.value !== null &&
+    providerModels.value.length > 0 &&
+    !knownModels.value.has(nextPromptModel.value),
+);
 
 function handleCompactionModel(event: Event) {
   const next = (event.target as HTMLSelectElement).value;
   void setCompactionModel(next === "" ? null : next);
+}
+
+function handleNextPromptModel(event: Event) {
+  const next = (event.target as HTMLSelectElement).value;
+  void setNextPromptModel(next === "" ? null : next);
 }
 
 // Keep the live refs, not a snapshot. AI suggestions still use the form's verified opt-in.
@@ -132,6 +145,49 @@ const rows = [
         </option>
         <option v-if="compactionModelUnknown" :value="compactionModel ?? ''">
           {{ compactionModel }} · {{ t("settings.general.compactionModel.unavailable") }}
+        </option>
+        <optgroup v-for="group in modelGroups" :key="group.provider" :label="group.name">
+          <option v-for="option in group.options" :key="option.value" :value="option.value">
+            {{ option.label }}
+          </option>
+        </optgroup>
+      </select>
+    </div>
+
+    <div class="flex flex-wrap items-start justify-between gap-3 border-t border-sidebar-border pt-2.5">
+      <div class="min-w-0">
+        <label
+          :for="`${id}-next-prompt-model`"
+          class="block text-xs font-medium text-foreground"
+        >
+          {{ t("settings.general.nextPromptModel") }}
+        </label>
+        <p
+          :id="`${id}-next-prompt-model-hint`"
+          class="mt-0.5 text-[11px] text-muted-foreground"
+        >
+          {{ t("settings.general.nextPromptModel.description") }}
+        </p>
+        <p
+          v-if="nextPromptModelUnknown"
+          class="mt-0.5 text-[11px] text-warning"
+        >
+          {{ t("settings.general.nextPromptModel.unknown") }}
+        </p>
+      </div>
+      <select
+        :id="`${id}-next-prompt-model`"
+        :value="nextPromptModel ?? ''"
+        :aria-describedby="`${id}-next-prompt-model-hint`"
+        :disabled="saving"
+        class="h-8 min-w-[200px] max-w-64 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground disabled:opacity-50"
+        @change="handleNextPromptModel"
+      >
+        <option value="">
+          {{ t("settings.general.nextPromptModel.inherit") }}
+        </option>
+        <option v-if="nextPromptModelUnknown" :value="nextPromptModel ?? ''">
+          {{ nextPromptModel }} · {{ t("settings.general.compactionModel.unavailable") }}
         </option>
         <optgroup v-for="group in modelGroups" :key="group.provider" :label="group.name">
           <option v-for="option in group.options" :key="option.value" :value="option.value">

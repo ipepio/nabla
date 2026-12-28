@@ -202,6 +202,9 @@ pub fn run_helper(
     }
     command.env("PI_CODING_AGENT_DIR", &runtime.agent_dir);
     command.env("PI_OFFLINE", "1");
+    // The helper is not a chat session; keeps the MCP registration's session
+    // header resolvable if the helper ever loads the profile's mcp.json.
+    command.env("NABLA_SESSION_ID", "cli");
     command.env(
         "NABLA_PI_CODING_AGENT_ENTRY",
         runtime.coding_agent_entry.to_string_lossy().to_string(),

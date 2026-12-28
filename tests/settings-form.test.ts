@@ -242,3 +242,45 @@ test("the compaction model selector offers the catalogue and persists the chosen
   assert.equal(compactionModel.value, "nan/fast");
   assert.equal(select.value, "nan/fast");
 });
+
+test("the next-prompt model selector offers the Pi catalogue and persists the chosen pair", async t => {
+  const { elements } = await mountChatPreferences(t);
+  const { nextPromptModel } = await import("@/lib/preferences");
+  const { providerModels } = await import("@/lib/provider-models");
+  t.after(() => {
+    nextPromptModel.value = null;
+    providerModels.value = [];
+  });
+  nextPromptModel.value = null;
+  providerModels.value = [
+    {
+      provider: "nan",
+      name: "NaN",
+      models: [{
+        id: "flash", name: "Flash", contextWindow: 128000, maxTokens: null,
+        inputCost: null, outputCost: null, modalities: ["text"], reasoning: false,
+        enabled: true, hidden: false, source: "configured",
+      }],
+    },
+    {
+      provider: "acp:claude-code",
+      name: "Claude Code",
+      models: [{
+        id: "opus", name: "Opus 5.6", contextWindow: null, maxTokens: null,
+        inputCost: null, outputCost: null, modalities: ["text"], reasoning: null,
+        enabled: true, hidden: false, source: "catalog",
+      }],
+    },
+  ];
+  await nextTick();
+
+  const select = elements.find(
+    el => el.tag === "select" && String(el.id ?? "").endsWith("-next-prompt-model"),
+  );
+  assert.ok(select, "the chat preferences expose a next-prompt model select");
+  assert.equal(select.value, "");
+  select.onChange({ target: { value: "nan/flash" } });
+  await nextTick();
+  assert.equal(nextPromptModel.value, "nan/flash");
+  assert.equal(select.value, "nan/flash");
+});

@@ -109,11 +109,14 @@ async function choose(level: ThinkingLevel): Promise<void> {
     if (session === null) {
       await setThinkingLevel(level);
     } else {
-      thinkingLevel.value = await setSessionThinkingLevel(
+      const applied = await setSessionThinkingLevel(
         session.workspaceId,
         Number(session.sessionId),
         level,
       );
+      if ((THINKING_LEVELS as readonly string[]).includes(applied)) {
+        thinkingLevel.value = applied;
+      }
     }
   } catch {
     // A failed apply changed nothing, and the level on screen comes from pi's own
