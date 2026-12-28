@@ -147,8 +147,17 @@ The two features ship off because both leave your machine:
   apply to the **next** session, not the running one.
 
 The permission chip in the composer is the other switch worth knowing: `read` blocks
-shell and file edits, `write` allows edits and asks before commands, `yolo` allows
-everything.
+shell and file edits, `write` allows edits and asks before commands, and `yolo`
+skips ordinary confirmations. Administrative actions still require explicit local
+approval, even in YOLO. Review the exact command in its originating desktop chat.
+**Allow once** grants only that operation; cancellation, stopping the turn or a
+60-second timeout denies it. Only the operating system may ask for a password in
+a separate secure window. Linked devices cannot approve these requests.
+
+For an agent's multiple-choice question, choose **Other answer…** to type an
+alternative without cancelling the turn. Enter sends it, Shift+Enter adds a line,
+and Escape returns to the choices with the draft intact. Confirmations and ACP
+permission lists never accept a write-in.
 
 **The composer's `+` menu** attaches an image or a PDF, or marks a per-turn tool
 request. A PDF is extracted locally by `pdftotext`, page by page, and travels with
@@ -219,11 +228,20 @@ CARGO_BUILD_JOBS=3 cargo build --locked -p nabla --no-default-features --bin nab
 dbus-run-session -- node scripts/remote-smoke/run.mjs
 ```
 
-This opens two real Tauri processes on virtual GTK displays with private temporary profiles. The Pi fixture only speaks NDJSON and writes synthetic conversations and Task results. Unlike the offline unit tests, the smoke can use public Iroh discovery and relays. It checks read denial, Task question privacy, manual runs, cancellation, pause, closed-run isolation, explicit control, streaming, a queued item, approval, client process restart during the turn, history recovery and revocation. It does not test a second physical network.
+This opens two real Tauri processes on virtual GTK displays with private temporary profiles. The Pi fixture only speaks NDJSON and writes synthetic conversations and Task results. Unlike the offline unit tests, the smoke can use public Iroh discovery and relays. It also mounts the phone UI on the isolated client to test workspace admission and model selection over real remote RPCs. The smoke supplies a temporary root instead of invoking a native system picker. It checks read denial, folder grant and removal, duplicate registration, model readback after stop, Task question privacy, manual runs, cancellation, pause, closed-run isolation, explicit control, streaming, a queued item, approval, client process restart during the turn, history recovery and revocation. It does not test a second physical network.
+
+**On iPhone:** the home screen shows up to three recent conversations from the last connected workspace. `last-workspace.json` on the phone stores only the peer and workspace IDs, never titles or messages. Open **…** on a computer to inspect its ID or confirm unlinking. Swipe from the left edge to go back and pull down at the top to refresh. Refresh never resends a command. The model and reasoning picker is beside Send. Tap the queue count to expand it, or long-press a reply for its actions. Pending confirmations have separate accept and reject buttons with no default. The Tasks badge counts runs awaiting input on the displayed page; `+` indicates additional pages, not an exact total. Cancelling a run is separate from dismissing a question.
+
+**Changing a model (#13):** in a linked conversation with Control, tap the model beside Send. The phone loads enabled, visible models from the workstation before opening the native selector. It only confirms a switch when the session reports the selected provider and model ID. The workstation's default for other conversations stays unchanged. If no alternatives appear, enable a model in the computer's provider settings, then reload the catalogue on the phone. A running process is not necessarily a busy turn.
+
+**Opening a workspace (#14):** update both ends. On the computer, go to **Settings → Linked devices → Devices with access**, grant **Control**, then **Choose a folder to allow** and confirm it for that device. Control by itself does not grant folder access. On the phone, tap the folder button next to Workspace, browse an allowed root or its visible subfolders, and choose **Open this folder in Nabla**. This registers an existing directory, never creates files or starts an agent. The workspace is immediately selected on the phone and appears in the computer's sidebar. Opening it again preserves its alias and ID.
+
+- A computer can allow up to eight folders per device. Remove an individual grant there; downgrading to Read, revoking or re-pairing clears that device's grants. Grants are local inbound policy in `paired-devices.json`. A moved or replaced root must be selected again. Remove grants before downgrading to a desktop build that predates the new policy format.
+- The picker returns names, not absolute paths or files. It excludes dot-prefixed subfolders and symbolic links, limits traversal to 16 levels and scans at most 4,096 entries per directory, returning 64 names per page. This permission limits the **picker**, not the OS rights of an agent. Added workspaces remain visible to all linked devices under the workstation-wide trust policy, even if folder access is later revoked.
 
 **iPhone settings:** the gear opens phone-only language, theme, text size, device authentication and optional generic local notices. Device authentication uses Face ID, Touch ID or the iPhone passcode. Notifications are best effort while the process can receive events, not remote push. Linking grants no access to phone audio or the other machine's settings file.
 
-**On-device voice:** open **Settings → Voice** before pairing or while connected. Download a Moonshine Tiny model for dictation (Spanish or English) and either Kokoro 82M or Phonon 40M Multilingual (Q8) for reading, then select an installed model and voice. Phonon uses the desktop's 31 curated Spanish and English voices. Its model (~75 MB, CC BY-NC 4.0) and one matching voice download on request; additional packs download individually. The first download uses Hugging Face; speech then runs locally. The phone cache is independent of the desktop and iOS can reclaim it. Dictation captures at most 30 seconds in memory; review the transcript before sending. Playback and dictation are interrupted when leaving the app. No audio is sent to the workstation. Try the voice previews in airplane mode after installation. Custom imports and the larger desktop models are not in the iPhone catalog.
+**On-device voice:** open **Settings → Voice** before pairing or while connected. Download a Moonshine Tiny model for dictation (Spanish or English) and either Kokoro 82M or Phonon 40M Multilingual (Q8) for reading, then select an installed model and voice. Phonon uses the desktop's 31 curated Spanish and English voices. Its model (~75 MB, CC BY-NC 4.0) and one matching voice download on request; additional packs download individually. The first download uses Hugging Face; speech then runs locally. The phone cache is independent of the desktop and iOS can reclaim it. Open a model to search its voices, filter by language or installed status, and preview or remove packs. The storage view counts installed files including packs. Dictation captures at most 30 seconds in memory; review the transcript before sending. The level indicator receives only a peak value. Opening Settings cancels chat dictation and playback without discarding typed text. Playback and dictation are interrupted when leaving the app. No audio is sent to the workstation. Try the voice previews in airplane mode after installation. Custom imports and the larger desktop models are not in the iPhone catalog.
 
 **Unsigned iPhone build on a Mac:** use Xcode with the iOS SDK and an installed simulator runtime, XcodeGen, CocoaPods, stable Rust, Node 24 and the project's pinned pnpm. Run from the repository root. Generate icons and initialize the native project on first checkout. Run `prepare-ios.mjs` after each initialization and after icon or native framework changes: it replaces the template icon in the actual Apple catalog and regenerates the linker inputs.
 

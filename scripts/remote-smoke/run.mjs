@@ -48,6 +48,18 @@ function launch(role, display) {
   const config=join(home,'.config','com.ipepio.nabla');
   mkdirSync(config,{recursive:true});
   writeFileSync(join(home,'.remote-smoke'),'');
+  if(role==='host'){
+    const agent=join(home,'.local/share/com.ipepio.nabla/pi-agent');
+    mkdirSync(agent,{recursive:true});
+    mkdirSync(join(home,'Shared projects','Reports','February'),{recursive:true});
+    mkdirSync(join(home,'Shared projects','.hidden'),{recursive:true});
+    writeFileSync(join(home,'Shared projects','private.txt'),'fixture');
+    writeFileSync(join(agent,'models.json'),JSON.stringify({providers:{
+      fixture:{baseUrl:'http://127.0.0.1:1/v1',api:'openai-completions',models:[
+        {id:'qa-only',name:'Offline fixture'}, {id:'disabled',name:'Disabled',enabled:false},
+      ]},
+    }}));
+  }
   writeFileSync(join(config,'settings.json'),JSON.stringify({theme:'dark',piBinary:bin,language:'en',permissionMode:'read'}));
   return start(binary,[],{HOME:home,XDG_CONFIG_HOME:join(home,'.config'),XDG_DATA_HOME:join(home,'.local/share'),
     XDG_CACHE_HOME:join(home,'.cache'),BROADWAY_DISPLAY:display});

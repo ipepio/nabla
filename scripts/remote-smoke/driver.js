@@ -1,5 +1,6 @@
 // Loaded only by the smoke server in isolated WebKit windows. Exercise Vue controls and the public IPC seam.
-import { getSettings, listWorkspaces, liveSessionIds, onRemoteEvent, remoteCall, remoteStatus, saveTask, listTasks, runTask, endTask } from '/src/contracts/commands.ts';
+import { checkMobile } from './mobile.js';
+import { getSettings, listWorkspaces, liveSessionIds, onRemoteEvent, remoteCall, remoteStatus, remoteWorkspaceFolder, saveTask, listTasks, runTask, endTask } from '/src/contracts/commands.ts';
 
 const sleep = n => new Promise(resolve => setTimeout(resolve, n));
 const button = name => [...document.querySelectorAll('button')].find(el =>
@@ -59,8 +60,19 @@ export async function run(root, exchange) {
     await endTask(workspace.id, initial.id, true);
     await click('Control');
     await report('granted control');
+    await shared('wantFolders');
+    // The test supplies the isolated directory instead of opening a native OS picker.
+    await remoteWorkspaceFolder(pending.peerId,{kind:'share',path:`${root}/host/Shared projects`});
+    await exchange('allowedFolders',true);
+    await shared('openedFolder');
+    assert((await listWorkspaces()).filter(w=>w.path===`${root}/host/Shared projects/Reports/February`).length===1,'host index mismatch');
+    await click('Remove permission');
+    await wait('folder permission removed',async()=>!(await remoteStatus()).config.inboundPeers[0].workspaceRoots?.length);
+    await exchange('foldersRevoked',true);
+    await shared('mobileChecked');
     const finished=await wait('finished task',async()=> (await listTasks(workspace.id)).runs.find(r=>r.status==='completed'));
     await exchange('closedTaskId',finished.sessionId);
+    await shared('answeredWriteIn');
     await shared('resumed');
     await click('Revoke');
     await wait('revoked',async()=>!(await remoteStatus()).config.inboundPeers.length);
@@ -82,6 +94,8 @@ export async function run(root, exchange) {
   const ws=(await remoteCall(id,'workspaces.list',null))[0].id;
   if(!restart){
     assert(await refused(()=>remoteCall(id,'sessions.start',{workspaceId:ws})),'read could start a turn');
+    assert(await refused(()=>remoteCall(id,'workspaces.folders',{rootId:null,parts:[],offset:0})),'read could browse');
+    assert(await refused(()=>remoteCall(id,'sessions.setModel',{target:{workspaceId:ws,sessionId:1},provider:'fixture',modelId:'qa-only'})),'read could switch models');
     assert((await remoteCall(id,'sessions.list',{workspaceId:ws})).length===0,'unexpected session');
     const board=await remoteCall(id,'tasks.list',{workspaceId:ws,before:null});
     const task=board.definitions[0];
@@ -99,6 +113,10 @@ export async function run(root, exchange) {
     const s=await remoteStatus();
     return s.connected.includes(id)&&s.config.outboundPeers[0]?.scope==='control';
   });
+  if(!restart){
+    await checkMobile({id,exchange,shared,wait,assert,refused,report});
+    await exchange('mobileChecked',true);
+  }
   const select=await wait('peer option',()=>document.querySelector(`select option[value="${id}"]`)?.parentElement);
   select.value=id;
   select.dispatchEvent(new Event('change',{bubbles:true}));
@@ -138,13 +156,36 @@ export async function run(root, exchange) {
     const off=await onRemoteEvent(({peerId,update})=>{
       if(peerId===id && update.sessionId===String(sessionId) && update.event.type==='text_delta') deltas.push(update.event.delta);
     });
-    await wait('session ready',async()=>(await remoteCall(id,'sessions.state',target)).status==='ready');
+    await wait('session ready',async()=>{
+      const state=await remoteCall(id,'sessions.state',target);
+      return !state.busy && ['ready','running'].includes(state.status);
+    });
     type(input,'test turn');
     await click('Send');
     await wait('streamed response',()=>document.body.textContent.includes('streaming from host')&&deltas.join('')==='streaming from host');
     off();
     await report('turn started on host and rendered live on client');
+    const other=()=>[...document.querySelectorAll('[role=option]')].find(row=>row.textContent.includes('Other answer…'));
+    const selectRequest=await wait('conversation selection',async()=>(await remoteCall(id,'sessions.state',target)).questions[0]);
+    assert(selectRequest.allowCustom===true,'missing write-in flag on selection');
+    await report('write-in option advertised by host');
+    (await wait('write-in option',other)).click();
+    const write=()=>document.querySelector('textarea[aria-label="Other answer…"]');
+    const draft=await wait('answer text field',write);
+    await report('write-in field mounted');
+    type(draft,'Different answer\nsecond line');
+    draft.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    await sleep(220);
+    assert(other(),'Escape closed the remote dialog or cancelled the question');
+    (await wait('return to options',other)).click();
+    assert((await wait('preserved draft',write)).value==='Different answer\nsecond line','draft was lost');
+    await report('write-in returned from Escape');
+    await click('Send answer');
+    await report('write-in submitted');
     await wait('approval card',()=>field('Continue smoke test?'));
+    await exchange('answeredWriteIn',true);
+    assert(!other(),'confirmation accepts free text');
+    await report('write-in survived Escape and resumed the same turn; confirmation is fixed');
     await remoteCall(id,'sessions.sendPrompt',{...target,text:'remove this',images:[]});
     await click('Remove from queue');
     await wait('queue cancellation',async()=>!(await remoteCall(id,'sessions.state',target)).queued.length);

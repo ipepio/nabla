@@ -12,15 +12,22 @@ if (!args.includes('--session')) {
 const file = args[args.indexOf('--session') + 1];
 const dir = process.env.HOME;
 if (!existsSync(join(dir, '.remote-smoke')) || !file.startsWith(dir + '/')) process.exit(2);
-const model = { provider: 'nan', id: 'deepseek-v4-flash', name: 'Smoke', input: ['text'] };
+let model = { provider: 'nan', id: 'deepseek-v4-flash', name: 'Smoke', input: ['text'] };
 const emit = frame => console.log(JSON.stringify(frame));
 function record(role, content) {
   appendFileSync(file, JSON.stringify({ type: 'message', message: { role, content } }) + '\n');
 }
 const task = file.includes('/task-');
 let waiting = false;
+let answered = false;
 for await (const line of createInterface({input: process.stdin})) {
-  const { id, type, message, confirmed } = JSON.parse(line);
+  const { id, type, message, confirmed, provider, modelId, value, cancelled } = JSON.parse(line);
+  if(type==='set_model'){
+    if(task || waiting || provider!=='fixture' || modelId!=='qa-only')process.exit(7);
+    model={provider,id:modelId,name:'Offline fixture',input:['text']};
+    emit({type:'response',id,command:type,success:true,data:model});
+    continue;
+  }
   if (type === 'extension_ui_response') {
     if (task) {
       if (!waiting || id !== 'task-check' || confirmed !== true) process.exit(5);
@@ -32,7 +39,13 @@ for await (const line of createInterface({input: process.stdin})) {
       emit({type:'agent_settled'});
       continue;
     }
-    if (!waiting || id !== 'check-1' || confirmed !== true) process.exit(3);
+    if (id === 'write-in') {
+      if (!waiting || answered || cancelled || value !== 'Different answer\nsecond line') process.exit(8);
+      answered = true;
+      emit({type:'extension_ui_request',id:'check-1',method:'confirm',title:'Continue smoke test?',message:'No command runs.'});
+      continue;
+    }
+    if (!answered || !waiting || id !== 'check-1' || confirmed !== true) process.exit(3);
     waiting = false;
     writeFileSync(join(dir, 'approved'), 'yes');
     const timer = setInterval(() => {
@@ -66,5 +79,5 @@ for await (const line of createInterface({input: process.stdin})) {
   for (const [i,delta] of ['streaming ', 'from host'].entries()) {
     setTimeout(() => emit({ type: 'message_update', assistantMessageEvent: {type:'text_delta',contentIndex:0,delta} }), 200 + 400 * i);
   }
-  setTimeout(() => emit({ type:'extension_ui_request', id:'check-1',method:'confirm',title:'Continue smoke test?',message:'No command runs.' }), 1100);
+  setTimeout(() => emit({ type:'extension_ui_request', id:'write-in',method:'select',title:'[nabla:ask_select] Choose a response',options:['First','Second'] }), 1100);
 }
