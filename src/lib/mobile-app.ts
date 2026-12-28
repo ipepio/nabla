@@ -107,11 +107,20 @@ export function backgrounded() {
   dictation.cancel();
 }
 
+// Settings hide, but do not unmount, the remote view. Keep the draft, never the microphone.
+let chatVisible = true;
+export function setChatVisible(visible: boolean) {
+  chatVisible = visible;
+  if (!visible) {
+    dictation.cancel();
+    player.stop();
+  }
+}
 const unlocked = () => appLock.status.value === 'unlocked';
 
 export function speakReply(key: string, text: string) {
   const voice = settings.value.voice;
-  if (!canSpeak(voice) || !unlocked()) return;
+  if (!chatVisible || document.hidden || !canSpeak(voice) || !unlocked() || dictation.state.value !== 'idle') return;
   void player.speak(key, text, {
     modelId: voice.ttsModel, voiceId: voice.ttsVoice, speed: voice.ttsSpeed,
     language: voiceLanguage(voiceModels.value, voice),
@@ -120,6 +129,7 @@ export function speakReply(key: string, text: string) {
 
 let autoReads = 0;
 export const chatContext: MobileChatContext = {
+  visible: () => chatVisible,
   canDictate: computed(() => canDictate(settings.value.voice)),
   canSpeak: computed(() => canSpeak(settings.value.voice)),
   dictation,
@@ -129,7 +139,7 @@ export const chatContext: MobileChatContext = {
     if (shouldNotifyTurnEnd(previous, current, { enabled: settings.value.notifications, hidden: document.hidden, locked: !unlocked() })) {
       void mobileNotify().catch(() => {});
     }
-    return turnEnded(previous, current) && settings.value.voice.autoRead;
+    return chatVisible && turnEnded(previous, current) && settings.value.voice.autoRead;
   },
   primeForAutoRead() {
     if (settings.value.voice.autoRead && canSpeak(settings.value.voice)) player.prime();

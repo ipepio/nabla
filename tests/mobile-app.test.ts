@@ -157,6 +157,24 @@ test('auto-read is opt-in, needs a voice and never plays while hidden or locked'
   await app.updateMobileSettings({ voice: { autoRead: false, ttsModel: '', ttsVoice: '' } });
 });
 
+test('opening Settings silences the still-mounted chat, discards capture and blocks new auto-reads', async () => {
+  await app.updateMobileSettings({ voice: { autoRead: true } });
+  await app.dictation.start(() => assert.fail('hidden chat received text'));
+  app.player.speaking.value = 'auto:1';
+  try {
+    app.setChatVisible(false);
+    assert.equal(app.dictation.state.value, 'idle');
+    assert.equal(stub.recorder.at(-1), 'cancel');
+    assert.equal(app.player.speaking.value, null);
+    assert.equal(app.chatContext.turnChanged(true, false), false);
+    app.setChatVisible(true);
+    assert.equal(app.chatContext.turnChanged(true, false), true);
+  } finally {
+    app.dictation.cancel();
+    await app.updateMobileSettings({ voice: { autoRead: false } });
+  }
+});
+
 test('download events: one subscription, the end refreshes the catalog and keeps the error', async () => {
   await Promise.all([app.watchVoiceDownloads(), app.watchVoiceDownloads()]);
   assert.equal(stub.subscriptions, 1);

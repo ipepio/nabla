@@ -100,6 +100,8 @@ export function createDictation(engine: {
   const error = ref<string | null>(null);
   const elapsed = ref(0);
   let run = 0;
+  let starting = false;
+  let discarding: Promise<void> | null = null;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let deliver: (text: string) => void = () => {};
 
@@ -107,15 +109,26 @@ export function createDictation(engine: {
 
   /** `onText` receives the transcript whether the owner stops or the limit does. */
   async function start(onText: (text: string) => void): Promise<boolean> {
-    if (state.value !== 'idle') return false;
+    if (state.value !== 'idle' || starting || discarding) return false;
     const id = ++run;
+    starting = true;
     deliver = onText;
     error.value = null;
     elapsed.value = 0;
     state.value = 'recording';
-    try { await engine.start(); }
-    catch (cause) { if (id === run) { state.value = 'idle'; error.value = engine.describe(cause); } return false; }
-    if (id !== run || state.value !== 'recording') return false;
+    try {
+      await engine.start();
+      if (id !== run) {
+        // Cancellation may have overtaken the IPC start. Drain it before another
+        // screen can own the recorder, then discard a late native success as well.
+        await discarding;
+        await engine.cancel();
+        return false;
+      }
+    } catch (cause) {
+      if (id === run) { state.value = 'idle'; error.value = engine.describe(cause); }
+      return false;
+    } finally { starting = false; }
     ticker = setInterval(() => {
       if (id !== run) return halt();
       elapsed.value++;
@@ -126,6 +139,7 @@ export function createDictation(engine: {
 
   async function stop(): Promise<void> {
     if (state.value !== 'recording') return;
+    if (starting) { cancel(); return; }
     halt();
     const id = run;
     state.value = 'transcribing';
@@ -143,7 +157,7 @@ export function createDictation(engine: {
     halt();
     run++;
     state.value = 'idle';
-    void engine.cancel().catch(() => {});
+    discarding = engine.cancel().catch(() => {}).finally(() => { discarding = null; });
   }
 
   return { state, error, elapsed, limit: limitSeconds, start, stop, cancel };

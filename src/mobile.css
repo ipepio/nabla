@@ -25,16 +25,17 @@
   display: none;
 }
 
-.nabla-mobile.m-compact .m-composer-input {
-  max-height: 5rem;
-}
+/* The queue and long approval descriptions scroll independently of the thread. */
+.nabla-mobile .m-composer { max-height: 78%; }
+.nabla-mobile.m-compact .m-composer { padding-bottom: 6px; }
+.nabla-mobile.m-compact .m-composer-input { max-height: 4rem; }
 
 /* Text size (device preference): every Tailwind text step scales with --m-scale,
    set on the mobile root by MobileApp.vue. Spacing and touch targets do not shrink. */
 .nabla-mobile {
   --m-scale: 1;
-  --text-xs: calc(0.75rem * var(--m-scale));
-  --text-sm: calc(0.875rem * var(--m-scale));
+  --text-xs: calc(0.8125rem * var(--m-scale));
+  --text-sm: calc(0.9375rem * var(--m-scale));
   --text-base: calc(1rem * var(--m-scale));
   --text-lg: calc(1.125rem * var(--m-scale));
   --text-xl: calc(1.25rem * var(--m-scale));
@@ -43,4 +44,30 @@
 
 .nabla-mobile :is(input, textarea, select) {
   font-size: max(16px, var(--text-base));
+}
+
+.nabla-mobile .m-body-type { font: -apple-system-body; }
+.nabla-mobile.m-large [role='tablist'] { height: auto !important; flex-wrap: wrap; }
+.nabla-mobile.m-large [role='tab'] { min-height: 44px; height: auto; flex-basis: auto; white-space: normal; }
+.nabla-mobile.m-large .grid-cols-2 { grid-template-columns: minmax(0, 1fr); }
+.nabla-mobile.m-large button:not([data-size^='icon']) { white-space: normal; height: auto; min-height: 44px; }
+.nabla-mobile .m-reply button[data-size='icon-xs'] { width: 44px; height: 44px; }
+.nabla-mobile .m-reply pre { overscroll-behavior-inline: contain; }
+.nabla-mobile .m-reply { -webkit-touch-callout: none; }
+.nabla-mobile .m-reply pre { -webkit-touch-callout: default; }
+.nabla-mobile .m-row { display:flex; align-items:center; gap:0.75rem; min-height:3.75rem; width:100%; padding:0.75rem 1rem; text-align:start; }
+.nabla-mobile .m-row:active:not(:disabled) { background:var(--accent); }
+.nabla-mobile .m-icon { flex:none; display:grid; place-items:center; height:2.5rem; width:2.5rem; border-radius:0.875rem; background:color-mix(in oklab, var(--primary) 10%, transparent); color:var(--primary); }
+.nabla-mobile .m-caption { font-size:var(--text-xs); font-weight:500; color:var(--muted-foreground); }
+.nabla-mobile .m-heading { font-size:var(--text-base); font-weight:600; letter-spacing:-.02em; }
+.nabla-mobile .m-card { border:1px solid var(--border); border-radius:1rem; background:var(--card); overflow:hidden; }
+.nabla-mobile .m-inset { padding-bottom:max(24px,env(safe-area-inset-bottom)); }
+@media (prefers-reduced-motion:no-preference) {
+  .nabla-mobile .m-push { animation:m-enter .19s ease-out; }
+  .nabla-mobile .m-sheet[open] { animation:m-lift .18s ease-out; }
+  @keyframes m-enter { from { opacity:.55; translate:12px 0; } }
+  @keyframes m-lift { from { opacity:.6; translate:0 12%; } }
+}
+@media (prefers-reduced-motion:reduce) {
+  .nabla-mobile *, .nabla-mobile *::before, .nabla-mobile *::after { animation-duration:.01ms!important; animation-iteration-count:1!important; transition-duration:.01ms!important; }
 }

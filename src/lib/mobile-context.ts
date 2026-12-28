@@ -5,6 +5,7 @@ import type { Dictation } from './mobile-voice';
 import type { SpeechPlayer } from './mobile-speech';
 
 export interface MobileChatContext {
+  visible: () => boolean;
   canDictate: ComputedRef<boolean>;
   canSpeak: ComputedRef<boolean>;
   dictation: Dictation;

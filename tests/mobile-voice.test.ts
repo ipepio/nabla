@@ -156,6 +156,27 @@ test('dictation: stopping during permission cannot restart the timer', async (t)
   assert.equal(dictation.elapsed.value, 0);
 });
 
+test('an in-flight start cannot resurrect audio after the owner leaves, or cancel the next owner', async () => {
+  const permission = Promise.withResolvers<void>();
+  let recording = false;
+  const dictation = voice.createDictation({
+    start: async () => { await permission.promise; recording = true; },
+    stop: async () => ({ text: '' }),
+    cancel: async () => { recording = false; },
+    describe: String,
+  });
+  const late = dictation.start(() => assert.fail('stale audio'));
+  dictation.cancel();
+  assert.equal(dictation.state.value, 'idle');
+  assert.equal(await Promise.race([dictation.start(() => {}), Promise.resolve('second request')]), false);
+  permission.resolve();
+  assert.equal(await late, false);
+  assert.equal(recording, false);
+  assert.equal(await dictation.start(() => {}), true);
+  assert.equal(recording, true);
+  dictation.cancel();
+});
+
 test('dictation: microphone denial is reported and leaves it idle', async () => {
   const dictation = voice.createDictation({
     start: async () => { throw new Error('Microphone permission denied'); },

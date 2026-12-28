@@ -8,7 +8,7 @@ const emit = defineEmits<{ back: [] }>();
 <template>
   <header class="shrink-0 border-b bg-background px-2 pb-2 pt-[calc(env(safe-area-inset-top)+4px)]">
     <div class="flex min-h-11 items-center gap-1">
-      <Button variant="ghost" class="h-11 min-w-0 gap-1 px-2 text-primary" @click="emit('back')">
+      <Button data-m-back variant="ghost" class="h-11 min-w-0 gap-1 px-2 text-primary" @click="emit('back')">
         <ChevronLeftIcon class="size-5" /><span class="truncate">{{ back }}</span>
       </Button>
       <span class="flex-1" />
