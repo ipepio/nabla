@@ -1,6 +1,7 @@
 name: iOS client (unsigned)
 on:
   workflow_dispatch:
+  workflow_call:
   pull_request:
     paths:
       - 'mobile/**'
@@ -52,14 +53,44 @@ jobs:
             --output src-tauri/icons
           npm run tauri -- ios init --ci
           node ../scripts/prepare-ios.mjs
-          npm run tauri -- ios build --ci --no-sign
-          ipa=$(find src-tauri/gen/apple -name '*.ipa' -type f -print -quit)
-          test -s "$ipa"
-          unzip -tq "$ipa"
-          cp "$ipa" "$RUNNER_TEMP/Nabla-unsigned.ipa"
+          npm run tauri -- ios build --ci --no-sign -t aarch64
+      - name: Package an ad-hoc IPA for personal re-signing
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./src-tauri/tauri.conf.json").version')
+          build=$(node -p 'require("./src-tauri/tauri.conf.json").bundle.iOS.bundleVersion')
+          stage=$(mktemp -d)
+          mkdir "$stage/Payload"
+          # --no-sign may leave the device archive without an exported IPA.
+          app=$(find src-tauri/gen/apple -type d -path '*.xcarchive/Products/Applications/*.app' -print -quit)
+          if [[ -n "$app" ]]; then
+            ditto "$app" "$stage/Payload/$(basename "$app")"
+          else
+            ipa=$(find src-tauri/gen/apple -name '*.ipa' -type f -print -quit)
+            test -s "$ipa"
+            ditto -x -k "$ipa" "$stage"
+          fi
+          cd "$stage"
+          apps=(Payload/*.app)
+          test "${#apps[@]}" = 1
+          app="${apps[0]}"
+          plist="$app/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = 'com.ipepio.nabla.mobile'
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$version"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = "$build"
+          test "$(plutil -extract DTPlatformName raw "$plist")" = iphoneos
+          for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSFaceIDUsageDescription NSLocalNetworkUsageDescription; do
+            plutil -extract "$key" raw "$plist" > /dev/null
+          done
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          output="$RUNNER_TEMP/Nabla_Mobile_${version}_aarch64.ipa"
+          ditto -c -k --norsrc --keepParent Payload "$output"
+          unzip -tq "$output"
       - uses: actions/upload-artifact@v4
         with:
           name: Nabla-unsigned-iOS
-          path: ${{ runner.temp }}/Nabla-unsigned.ipa
+          path: ${{ runner.temp }}/Nabla_Mobile_*_aarch64.ipa
           if-no-files-found: error
           retention-days: 7

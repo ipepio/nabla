@@ -1,175 +1,131 @@
 name: Release
 
-# Desktop bundles for the non-macOS targets: an NSIS installer (.exe) for
-# Windows, a .deb and .AppImage for Linux, and a native nabla-bin pacman package
-# built from that .deb in an Arch container. Triggered by pushing a tag `v*`, so
-# publishing stays an explicit human decision — a normal push to main never
-# releases.
-
+# Build every installer from the tag. Only the final job can publish; a failed
+# or partial matrix must not make an incomplete release visible to the updater.
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  ios:
+    uses: ./.github/workflows/ios.yml
+
   bundle:
     strategy:
       fail-fast: false
-      # One leg at a time: both legs attach to the same tag's release, and two
-      # concurrent "create if missing" calls race on that tag. Serialising
-      # costs a few minutes and removes the 422 that would otherwise lose a
-      # bundle.
-      max-parallel: 1
       matrix:
-        include:
-          - platform: windows-latest
-            args: '--config src-tauri/tauri.bundle.conf.json --bundles nsis'
-          - platform: ubuntu-24.04
-            args: '--config src-tauri/tauri.bundle.conf.json --bundles deb,appimage'
+        platform: [windows-latest, ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.platform }}
-    timeout-minutes: 60
-
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-
-      # package.json pins `packageManager: pnpm@12.18.0`; corepack is the only
-      # source of that version, exactly as in ci.yml.
-      - name: Enable corepack
-        run: corepack enable
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      # Tauri on Linux builds against the webkit/gtk stack; the rest are helpers
-      # the .deb bundler and tauri icon tooling invoke.
+          node-version: 24
+      - name: Install pinned dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          cargo metadata --locked --format-version 1 --no-deps > /dev/null
       - name: Linux system packages
-        if: matrix.platform == 'ubuntu-24.04'
+        if: runner.os == 'Linux'
         run: >
           sudo apt-get update &&
           sudo apt-get install -y
-          libwebkit2gtk-4.1-dev
-          libgtk-3-dev
-          libayatana-appindicator3-dev
-          librsvg2-dev
-          librsvg2-bin
-          libasound2-dev
-          pkg-config
-          file
-          patchelf
-          python3-pip
-          dpkg
-          libfuse2t64
-          squashfs-tools
-
-      - name: Install Tauri CLI
-        run: pnpm dlx @tauri-apps/cli --version || true
-
-      - uses: pnpm/action-setup@v4
-        with:
-          run_install: false
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Prepare embedded pi runtime (Node 22 + pi-coding-agent)
+          libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+          librsvg2-dev librsvg2-bin libasound2-dev pkg-config file patchelf
+          python3-pip dpkg libfuse2t64 squashfs-tools
+      - name: Prepare embedded Node 22 and Pi
+        if: runner.os != 'macOS'
         run: node scripts/prepare-pi-runtime.mjs
-
-      # Build the app and attach the bundles to the tag's GitHub release. A
-      # third-party action is justified here: it is the documented bundling path
-      # for the platform matrix and only wraps `tauri build --bundles`.
-      - name: Tauri bundle
-        uses: tauri-apps/tauri-action@v0
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        run: pnpm exec tauri build --config src-tauri/tauri.bundle.conf.json --bundles nsis
+      - name: Build Linux installers and native Arch package
+        if: runner.os == 'Linux'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: 'true'
           APPIMAGE_EXTRACT_AND_RUN: '1'
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Nabla ${{ github.ref_name }}'
-          releaseBody: >-
-            Standalone installers with embedded Node 22 and the pi runtime —
-            no external pi installation required. Assets: macOS Apple silicon
-            (.dmg, unsigned: right-click → Open the first time) built locally
-            on the tag, plus Windows (.exe, NSIS) and Linux (.deb, .AppImage &
-            Arch .pkg.tar.zst, amd64) built by this tag's workflow. Arch
-            native installs use `sudo pacman -U` on the verified package.
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
-
-      # The run keeps the bundle it produced, in addition to the release
-      # attachment above: `if-no-files-found: error` turns a leg that bundled
-      # nothing into a red build instead of a release missing an installer.
-      - name: Keep the bundle as a run artifact
-        uses: actions/upload-artifact@v4
+        run: |
+          set -euo pipefail
+          pnpm exec tauri build --config src-tauri/tauri.bundle.conf.json --bundles deb,appimage
+          deb=$(find src-tauri/target/release/bundle/deb -name '*.deb' -type f -print -quit)
+          test -s "$deb"
+          dpkg-deb --field "$deb" Depends | grep -F 'libasound2'
+          node scripts/build-arch-package.mjs --deb "$deb" --version "${GITHUB_REF_NAME#v}" --out dist-arch
+      - name: Build and verify Apple silicon DMG
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          pnpm run tauri:build:macos-dmg
+          hdiutil verify src-tauri/target/release/bundle/dmg/*.dmg
+      - uses: actions/upload-artifact@v4
         with:
           name: nabla-${{ github.ref_name }}-${{ matrix.platform }}
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/dmg/*.dmg
+            dist-arch/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 30
 
-  arch-package:
-    # The Arch package is repacked from the .deb this run already built, inside
-    # an Arch container with an unprivileged makepkg user. Needs the bundle leg
-    # so the tag release exists before `gh release upload` attaches the asset.
-    needs: bundle
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-
+  publish:
+    needs: [bundle, ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-
-      - name: Download Linux bundle artifact
-        uses: actions/download-artifact@v4
+          node-version: 24
+      - uses: actions/download-artifact@v4
         with:
-          name: nabla-${{ github.ref_name }}-ubuntu-24.04
-          path: release-bundle
-
-      - name: Build native Arch package in Arch container
+          path: packages
+      - name: Check all six assets and render release notes
         run: |
           set -euo pipefail
-          deb="$(find release-bundle -type f -name '*.deb' -print -quit)"
-          if [ -z "$deb" ]; then
-            echo "no .deb found in the Linux bundle artifact" >&2
-            exit 1
-          fi
-          node scripts/build-arch-package.mjs --deb "$deb" --version "${GITHUB_REF_NAME#v}" --out dist-arch
-
-      - name: Render release notes from the bundled changelog
-        run: |
-          set -euo pipefail
-          node scripts/release-notes.mjs --version "${GITHUB_REF_NAME#v}" --out release-notes.md
-
-      - name: Attach Arch package and publish release
+          version="${GITHUB_REF_NAME#v}"
+          test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          node scripts/release-notes.mjs --version "$version" --out release-notes.md
+          mkdir assets
+          for suffix in _x64-setup.exe _amd64.deb _amd64.AppImage _aarch64.dmg -1-x86_64.pkg.tar.zst _aarch64.ipa; do
+            mapfile -t matches < <(find packages -type f -name "*${version}${suffix}")
+            if [[ ${#matches[@]} != 1 ]]; then echo "Expected one $suffix"; exit 1; fi
+            test -s "${matches[0]}"
+            cp "${matches[0]}" assets/
+          done
+          (cd assets && sha256sum * > SHA256SUMS && sha256sum --check SHA256SUMS)
+      - name: Publish the verified tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$GITHUB_REF_NAME" dist-arch/nabla-bin-*.pkg.tar.zst --clobber
-          gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md --draft=false
-
-      - name: Keep the Arch package as a run artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: nabla-${{ github.ref_name }}-arch
-          path: dist-arch/*.pkg.tar.zst
-          if-no-files-found: error
-          retention-days: 30
+          if ! gh release view "$GITHUB_REF_NAME" --json isDraft > release.json; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Nabla $GITHUB_REF_NAME" --notes-file release-notes.md
+          else
+            jq -e '.isDraft' release.json
+          fi
+          gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md --draft=false --latest

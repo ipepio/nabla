@@ -3,11 +3,12 @@ import vue from "@vitejs/plugin-vue";
 import tailwindcss from "@tailwindcss/vite";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
+// @ts-expect-error Node types are not a frontend dependency.
+import { fileURLToPath } from "node:url";
 const host = process.env.TAURI_DEV_HOST;
 
-// `@/…` resolves to `src/…` (shadcn-vue convention). Built from this file's URL
-// so the config needs no extra Node typings.
-const srcAlias = new URL("./src", import.meta.url).pathname;
+// Decode spaces and use native drive-letter paths on the Windows release runner.
+const srcAlias = fileURLToPath(new URL("./src", import.meta.url));
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
