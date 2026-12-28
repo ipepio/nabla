@@ -214,7 +214,7 @@ export function useChatQuestions(
    * "answer" instead of "send a prompt".
    */
   function asksForText(question: PendingQuestion): boolean {
-    return question.options.length === 0 && question.method !== "confirm";
+    return question.method === 'input' || question.method === 'editor';
   }
 
   return {

@@ -17,9 +17,8 @@
 // `input` field's own Enter bubbles up here, which is why one handler covers the
 // picker and the field alike.
 //
-// The strings are literal English rather than `t(...)` keys: the catalogue
-// (`src/locales/`) is out of this feature's edit surface, and inventing keys it
-// does not carry would break `vue-tsc` (a missing key is a build error).
+// A write-in is part of the same ask_select exchange. It must not turn a
+// confirmation or a provider's permission options into a text field.
 import { computed, nextTick, onMounted, ref } from "vue";
 import { ArrowUpIcon, MessageCircleQuestionIcon } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
@@ -99,18 +98,28 @@ const choices = computed<string[]>(() => {
  * (`:key` in ChatPanel), so the highlight can never arrive already walked.
  */
 const highlight = ref(0);
+const canWrite = computed(() => props.question.method === 'select' &&
+  props.question.allowCustom === true && !props.question.id.startsWith('acp-perm-'));
+const writing = ref(canWrite.value && !!props.modelValue);
+const rows = computed(() => canWrite.value ? [...choices.value, t('chat.question.other')] : choices.value);
+const picking = computed(() => offersChoices.value && !writing.value);
+function goBack() {
+  writing.value = false;
+  focusOwnControl();
+}
 
 /** The submit control is live only when the click has somewhere to go. */
 const canSubmit = computed(() => {
   if (props.busy) return false;
-  if (offersChoices.value) return choices.value.length > 0;
+  if (picking.value) return rows.value.length > 0;
   return props.modelValue.trim() !== "";
 });
 
 /** The keys that work right now, spelled out: the picker must not be a secret. */
 const hint = computed(() => {
   const walk = props.total > 1 ? "Tab next question · " : "";
-  return offersChoices.value
+  if (writing.value) return t('chat.question.hint');
+  return picking.value
     ? `↑↓ move · Enter choose · ${walk}Esc cancel`
     : `Enter answer · ${walk}Esc cancel`;
 });
@@ -128,6 +137,11 @@ function toAnswer(choice: string): UiAnswer {
 /** Answers with one row of the picker. */
 function choose(index: number): void {
   if (props.busy) return;
+  if (canWrite.value && index === choices.value.length) {
+    writing.value = true;
+    focusOwnControl();
+    return;
+  }
   const choice = choices.value[index];
   if (choice === undefined) return;
   emit("answer", toAnswer(choice));
@@ -135,9 +149,10 @@ function choose(index: number): void {
 
 /** Moves the highlight, wrapping at both ends like a terminal menu. */
 function move(delta: number): void {
-  const count = choices.value.length;
+  const count = rows.value.length;
   if (count === 0) return;
   highlight.value = (highlight.value + delta + count) % count;
+  void nextTick(() => root.value?.querySelector('[role=option][aria-selected=true]')?.scrollIntoView({block:'nearest'}));
 }
 
 /**
@@ -147,7 +162,7 @@ function move(delta: number): void {
  */
 function submit(): void {
   if (props.busy) return;
-  if (offersChoices.value) {
+  if (picking.value) {
     choose(highlight.value);
     return;
   }
@@ -157,11 +172,13 @@ function submit(): void {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
-  if (props.busy) return;
+  if (props.busy || event.isComposing) return;
+  if (event.key === 'Enter' && event.target instanceof HTMLElement && event.target.closest('button')) return;
   switch (event.key) {
     case "Escape":
       event.preventDefault();
-      emit("cancel");
+      if (writing.value) goBack();
+      else emit("cancel");
       return;
     case "Enter":
       // Shift+Enter is a line break the human typed, not a submit.
@@ -184,7 +201,7 @@ function handleKeydown(event: KeyboardEvent): void {
     case "ArrowUp":
     case "ArrowDown":
       // Only the picker owns the arrows; the field keeps its own cursor keys.
-      if (!offersChoices.value) return;
+      if (!picking.value) return;
       event.preventDefault();
       move(event.key === "ArrowDown" ? 1 : -1);
       return;
@@ -222,11 +239,11 @@ function keepFocus(event: MouseEvent): void {
  */
 function focusOwnControl(): void {
   void nextTick(() => {
-    if (offersChoices.value) {
+    if (picking.value) {
       root.value?.focus();
       return;
     }
-    field.value?.querySelector("input")?.focus();
+    field.value?.querySelector<HTMLElement>('input, textarea')?.focus();
   });
 }
 
@@ -249,6 +266,7 @@ onMounted(focusOwnControl);
   <div
     v-else
     ref="root"
+    data-nabla-question
     class="mx-auto w-full min-w-0 rounded-2xl border border-border bg-card/60 shadow-sm outline-none focus-visible:border-ring"
     :style="{ maxWidth: `${maxWidth}px`, minWidth: `${COMPOSER_MIN_WIDTH}px` }"
     role="group"
@@ -287,7 +305,7 @@ onMounted(focusOwnControl);
     <!-- The picker: the agent's options as rows, the highlighted one ready to be
          confirmed with Enter. -->
     <ul
-      v-if="choices.length > 0"
+      v-if="picking && rows.length > 0"
       role="listbox"
       class="mt-2 flex max-h-48 cursor-pointer flex-col gap-0.5 overflow-y-auto px-2"
       :aria-label="headline"
@@ -296,8 +314,8 @@ onMounted(focusOwnControl);
            list, so Tab stays free for the pending-question stack and never lands
            on a row. -->
       <li
-        v-for="(choice, index) in choices"
-        :key="choice"
+        v-for="(choice, index) in rows"
+        :key="index"
         role="option"
         tabindex="-1"
         :aria-selected="index === highlight"
@@ -314,19 +332,26 @@ onMounted(focusOwnControl);
         <span class="w-3 shrink-0 text-[10px] tabular-nums" aria-hidden="true">
           {{ index === highlight ? "›" : "" }}
         </span>
-        <span class="min-w-0 flex-1 break-words">{{ choice }}</span>
+        <span class="min-w-0 flex-1 break-words" :class="{ 'font-medium text-primary': canWrite && index === choices.length }">{{ choice }}</span>
       </li>
     </ul>
 
     <!-- A `select` that carried no options has nothing to pick from; cancelling
          is the only way forward, and saying so is better than an empty box. -->
     <p
-      v-else-if="offersChoices"
+      v-else-if="picking"
       class="mt-2 px-3.5 text-xs text-muted-foreground"
     >
       This question offers no options. Cancel it so the agent can carry on.
     </p>
 
+    <div v-else-if="writing" ref="field" class="mt-2 space-y-1 px-3.5">
+      <textarea :value="modelValue" rows="2" maxlength="4096" :disabled="busy"
+        :aria-label="t('chat.question.other')" :placeholder="t('chat.question.placeholder')"
+        class="block max-h-40 min-h-16 w-full resize-y rounded-xl border bg-background px-3 py-2 text-sm focus-visible:outline-ring"
+        @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)" />
+      <Button type="button" variant="ghost" size="sm" :disabled="busy" @click="goBack">{{ t('chat.question.back') }}</Button>
+    </div>
     <!-- `ask_input`: the composer *is* the answer field. -->
     <div v-else ref="field" class="mt-2 px-3.5">
       <Input
@@ -354,7 +379,7 @@ onMounted(focusOwnControl);
         <Button
           size="icon-sm"
           class="rounded-full"
-          :aria-label="offersChoices ? 'Choose option' : 'Answer question'"
+          :aria-label="picking ? t('chat.question.choose') : t('chat.question.send')"
           :disabled="!canSubmit"
           @click="submit"
         >

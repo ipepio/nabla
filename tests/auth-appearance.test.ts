@@ -19,6 +19,13 @@ test("only a plain one-command confirmation gets the approval presentation", () 
   }
 });
 
+test('host-issued chat approvals show the exact operation, never an editable request', () => {
+  const local = { ...question,method:'local_admin',message:'/usr/bin/resolvectl flush-caches' };
+  assert.equal(adminCommand(local),local.message);
+  assert.equal(adminCommand({...local,method:'confirm'}),null);
+  assert.equal(adminCommand({...local,options:['A','B']}),null);
+});
+
 test("native authentication palettes use existing tokens, not arbitrary resource directives", () => {
   const dark = nativeAuthStyles("dark", { VITE_COLOR_PRIMARY: "#123456" });
   const light = nativeAuthStyles("light", { VITE_COLOR_LIGHT_PRIMARY: "#123456\n*other: 1" });
@@ -77,6 +84,19 @@ test("Nabla offers consent, not a credential field; the command is literal and c
   assert.doesNotMatch(html, /<input|<textarea|autofocus|<untrusted>/);
   assert.match(html, /common.cancel.*chat.admin.allow/s);
   assert.equal(((await render(true)).match(/ disabled/g) ?? []).length, 2);
+});
+
+test('only conversational selects offer a write-in and display the submitted text in history', async () => {
+  const {default:Prompt}=await import('../src/components/chat/QuestionPrompt.vue');
+  const {default:Card}=await import('../src/components/chat/QuestionCard.vue');
+  const q={id:'q',method:'select',title:'Choose',options:['A','B'],message:null,placeholder:null,allowCustom:true};
+  const render = change => renderToString(h(Prompt,{question:{...q,...change},busy:false,position:1,total:1,modelValue:'',maxWidth:700}));
+  assert.match(await render({}),/chat.question.other/);
+  assert.doesNotMatch(await render({allowCustom:false}),/chat.question.other/);
+  assert.doesNotMatch(await render({method:'confirm',options:[]}),/chat.question.other/);
+  assert.doesNotMatch(await render({id:'acp-perm-1'}),/chat.question.other/);
+  const settled=await renderToString(h(Card,{question:{...q,answer:{value:'My own <answer>'}}}));
+  assert.match(settled,/My own &lt;answer&gt;/);
 });
 
 test("the composer owns the only live action and the transcript records approval, not command success", async () => {

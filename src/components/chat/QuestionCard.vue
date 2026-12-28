@@ -161,7 +161,7 @@ const choices = computed<string[]>(() => {
         </ul>
         <!-- A typed answer has no option to mark, so it is the line itself. -->
         <p
-          v-else-if="answerText !== ''"
+          v-if="answerText !== '' && !choices.includes(answerText)"
           class="mt-2 text-xs font-medium break-words whitespace-pre-wrap text-primary"
         >
           {{ answerText }}

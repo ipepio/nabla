@@ -2,7 +2,15 @@ import type { UiAnswer } from "../../contracts/types";
 import { type SettledQuestion, type PendingQuestion, type SessionBuffer } from "./types";
 import { nextMessageId, sessionBuffer } from "./state";
 
-// ── the agent's questions (S3 of `agent-question-bridge.md`) ────────────────
+// A request-centre read can return an older snapshot after expiry/answer. Keep
+// a bounded set of retired, unique host tickets, never their command text.
+const retired = new Set<string>();
+function retire(id: string) {
+  if (!id.startsWith('local-admin:')) return;
+  retired.add(id);
+  if (retired.size > 128) retired.delete(retired.values().next().value!);
+}
+export function retiredApproval(id: string) { return retired.has(id); }
 
 /**
  * Normalizes one wire request into the shape the card renders. The optional
@@ -14,12 +22,14 @@ export function normalizeQuestion(event: {
   method: string;
   title?: string;
   options?: string[];
+  allowCustom?: boolean;
   message?: string;
   placeholder?: string;
 }): PendingQuestion {
   return {
     id: event.id,
     method: event.method,
+    ...(event.allowCustom === true && event.method === 'select' && !event.id.startsWith('acp-perm-') ? { allowCustom: true } : {}),
     title: event.title ?? "",
     // A copy of pi's array: the card renders it, and the store never hands out a
     // reference into the event the bridge created.
@@ -117,6 +127,7 @@ export function resolveQuestion(
   requestId: string,
   answer: UiAnswer,
 ): void {
+  retire(requestId);
   const buffer = sessionBuffer(sessionId);
   if (buffer === null || sessionId === null) return;
   const index = buffer.questions.findIndex(
@@ -141,6 +152,7 @@ export function resolveQuestion(
 export function clearQuestions(sessionId: string, buffer: SessionBuffer): void {
   if (buffer.questions.length === 0) return;
   for (const question of [...buffer.questions]) {
+    retire(question.id);
     settleQuestion(sessionId, buffer, question, { cancelled: true });
   }
   buffer.questions.splice(0, buffer.questions.length);

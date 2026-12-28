@@ -58,6 +58,7 @@ export {
   sessionGeneration,
   sessionBuffer,
   sessionThinkingLevel,
+  sessionPromptSuggestion,
   isTranscriptLoading,
   refreshLiveSessions,
 } from "./session/state";

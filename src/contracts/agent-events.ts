@@ -60,6 +60,7 @@ export interface AssistantMessageEvent {
  * pi's, not ours, so they are passed through and narrowed at the use site.
  */
 export type AgentEvent =
+  | { type: "local_approval_expired"; id: string }
   | { type: "compaction_status"; status: CompactionStatus }
   | { type: "agent_start" }
   /** Boundary only: the IPC projection omits already delivered message bodies. */
@@ -126,6 +127,8 @@ export type AgentEvent =
        * deliberately not modeled either: Nabla never sets one (S4).
        */
       type: "extension_ui_request";
+      /** First-party conversational selections only. Never for a permission. */
+      allowCustom?: boolean;
       /** pi's request id; the answer echoes it verbatim. */
       id: string;
       method: string;
@@ -145,6 +148,15 @@ export type AgentEvent =
        */
       type: "thinking_level_changed";
       level: ThinkingLevel;
+    }
+  | {
+      /**
+       * Native follow-up prompt suggestion pushed by an ACP agent after a turn
+       * (`prompt_suggestions_update`). Absent `suggestion` clears any stale
+       * hint held for this session. Mirrors `AgentEvent::PromptSuggestion`.
+       */
+      type: "prompt_suggestion";
+      suggestion?: string;
     }
   | {
       /** Synthetic Nabla event: a lifecycle transition (S4). */

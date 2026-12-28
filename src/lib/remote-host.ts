@@ -8,8 +8,11 @@ import { queueMessages } from './preferences';
 import { answerOnce, decideDelivery, queueIndex } from './remote-queue';
 
 const sending = new Set<string>();
+function remoteQuestion(q:RemoteQuestion){
+  return q.method!=='local_admin' && !q.id.startsWith('local-admin:');
+}
 function sameQuestion(a:RemoteQuestion,b:RemoteQuestion) {
-  return a.id===b.id && a.method===b.method && a.message===b.message && a.title===b.title &&
+  return remoteQuestion(a) && a.allowCustom===b.allowCustom && a.id===b.id && a.method===b.method && a.message===b.message && a.title===b.title &&
     a.placeholder===b.placeholder && JSON.stringify(a.options)===JSON.stringify(b.options);
 }
 
@@ -29,7 +32,7 @@ export async function executeJob({target:{sessionId,workspaceId},task}: RemoteJo
       busy: Boolean(buffer?.busy || buffer?.compacting || sending.has(key)),
       text: buffer?.streamingText.slice(-131072) ?? '', thinking: buffer?.streamingReasoning.slice(-65536) ?? '',
       level:buffer?.thinkingLevel ?? null,
-      questions:buffer?.questions.slice(0,16) ?? [],
+      questions:buffer?.questions.filter(remoteQuestion).slice(0,16) ?? [],
       tools:buffer?.tools.filter(t=>t.state==='running').slice(-16).map(t=>t.toolName.slice(0,128)) ?? [],
       queued:buffer?.queue.slice(0,16).map(q=>({id:q.id,text:(q.display??q.text).slice(0,160)})) ?? [],
     };

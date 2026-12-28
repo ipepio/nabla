@@ -133,6 +133,14 @@ export function sessionThinkingLevel(
   return sessions.get(sessionId)?.thinkingLevel ?? null;
 }
 
+/** Native follow-up prompt suggestion pushed by an ACP session, or `null`. */
+export function sessionPromptSuggestion(
+  sessionId: string | null,
+): string | null {
+  if (sessionId === null) return null;
+  return sessions.get(sessionId)?.promptSuggestion ?? null;
+}
+
 /** S3: the transcript of a session that is being read for the first time. */
 export function isTranscriptLoading(sessionId: string | null): boolean {
   if (sessionId === null) return false;
@@ -279,6 +287,7 @@ export function ensureBuffer(sessionId: string, workspaceId: number | null = nul
     // S2 of `composer-inputs.md`: nothing is claimed about the level until pi
     // reports one.
     thinkingLevel: null,
+    promptSuggestion: null,
   });
   sessions.set(sessionId, created);
   return created;

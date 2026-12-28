@@ -289,3 +289,7 @@ export async function getUsageSnapshot(onProgress?: (update: unknown) => void): 
   if (usageSnapshotError !== null) throw new Error(usageSnapshotError);
   return nextUsageSnapshot;
 }
+
+export async function subscribeAcpCatalogUpdated(_handler: () => void): Promise<() => void> {
+  return () => {};
+}

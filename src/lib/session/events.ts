@@ -6,7 +6,7 @@ import { liveIds, compactInactiveImages, isLive, writeRuntimeStatus, ensureBuffe
 import { snapshotPreview } from "./history";
 import { ensureLiveMessageId, timingOf, attachTurnMetrics, flushStreaming, recordInterruption } from "./messages";
 import { drainQueue, turnState } from "./queue";
-import { normalizeQuestion, clearQuestions } from "./questions";
+import { normalizeQuestion, clearQuestions, resolveQuestion, retiredApproval } from "./questions";
 import { applyToolEvent } from "./tools";
 
 /**
@@ -39,9 +39,25 @@ function finishTurn(sessionId: string, buffer: SessionBuffer): void {
 
 /** Applies one forwarded pi event to the buffer of the session it belongs to. */
 export function applyEvent(sessionId: string, event: AgentEvent): void {
+  if (event.type === 'local_approval_expired') {
+    resolveQuestion(sessionId, event.id, { cancelled: true });
+    return;
+  }
   const buffer = ensureBuffer(sessionId);
   if (event.type === "compaction_status") {
     buffer.compactionStatus = event.status;
+    return;
+  }
+  // Native ACP prompt suggestions arrive after a turn ends (never a turn
+  // boundary). Drop non-empty late arrivals if a new turn is already running
+  // so a previous turn's prediction never leaks onto newer work.
+  if (event.type === "prompt_suggestion") {
+    const next = event.suggestion?.trim() || null;
+    if (next === null) {
+      buffer.promptSuggestion = null;
+    } else if (!buffer.busy && !turnState(buffer).awaitingRunStart) {
+      buffer.promptSuggestion = next;
+    }
     return;
   }
   // Compaction is a phase, not a turn boundary. In particular it can occur
@@ -89,6 +105,7 @@ export function applyEvent(sessionId: string, event: AgentEvent): void {
     case "agent_start":
     case "turn_start": {
       buffer.compacting = false;
+      buffer.promptSuggestion = null;
       const timing = timingOf(sessionId);
       timing.startedAt = Date.now();
       timing.firstTokenAt = null;
@@ -129,7 +146,7 @@ export function applyEvent(sessionId: string, event: AgentEvent): void {
       // One card per request id: pi allows concurrent dialogs, so the list is a
       // stack, but a duplicated frame (a stale hot-reload listener) must never
       // ask the same question twice.
-      if (buffer.questions.some((question) => question.id === event.id)) return;
+      if (retiredApproval(event.id) || buffer.questions.some((question) => question.id === event.id)) return;
       buffer.questions.push(normalizeQuestion(event));
       return;
     }
@@ -170,6 +187,7 @@ export function recordSessionStatus(
     // blocked on an answer that can never arrive, so each one settles as
     // cancelled instead of disappearing.
     buffer.busy = false;
+    buffer.promptSuggestion = null;
     turnState(buffer).awaitingRunStart = false;
     turnState(buffer).agentEndDue = false;
     clearQuestions(sessionId, buffer);
@@ -235,6 +253,7 @@ function applyTerminalEvent(
       // settles as cancelled instead of waiting for a human who cannot be heard.
       if (event.status === "stopped" || event.status === "crashed") {
         buffer.compacting = false;
+        buffer.promptSuggestion = null;
         turnState(buffer).awaitingRunStart = false;
         turnState(buffer).agentEndDue = false;
         clearQuestions(sessionId, buffer);
@@ -250,6 +269,7 @@ function applyTerminalEvent(
     }
     case "process_exit":
       buffer.compacting = false;
+      buffer.promptSuggestion = null;
       buffer.exitCode = event.code ?? null;
       turnState(buffer).awaitingRunStart = false;
       turnState(buffer).agentEndDue = false;

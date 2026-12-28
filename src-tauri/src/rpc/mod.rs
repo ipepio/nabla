@@ -272,6 +272,9 @@ pub enum AgentEvent {
         /// `select` only: the items the human chooses from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<Vec<String>>,
+        /// Derived from the bundled ask tool below. Never accept a raw RPC flag.
+        #[serde(rename = "allowCustom", skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+        allow_custom: bool,
         /// `confirm` only: the text under the title.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
@@ -279,6 +282,9 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placeholder: Option<String>,
     },
+    /// A one-shot local host ticket timed out or its owner stopped. Not a Pi frame.
+    #[serde(skip_deserializing)]
+    LocalApprovalExpired { id: String },
     /// pi confirmed the thinking level (effort) it is now using (S2 of
     /// `composer-inputs.md`): `set_thinking_level` clamps the request to what the
     /// model accepts, so this event — never the value the UI sent — is what the
@@ -289,6 +295,12 @@ pub enum AgentEvent {
     /// rather than an enum so a word from a newer pi still reaches the selector
     /// instead of demoting the frame to `Other` and leaving it stale.
     ThinkingLevelChanged { level: String },
+    /// Native follow-up prompt suggestion pushed by an ACP agent after a turn
+    /// (`prompt_suggestions_update`). `None` withdraws any stale suggestion.
+    PromptSuggestion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestion: Option<String>,
+    },
     /// Any pi event Nabla does not model yet, kept by its wire `type` so a newer
     /// pi degrades to "unhandled" instead of "dropped without a trace".
     Other { kind: String },
@@ -610,14 +622,22 @@ impl FrameCodec {
             msg.remove("content");
         }
         match serde_json::from_value::<AgentEvent>(value) {
-            Ok(event) => {
+            Ok(mut event) => {
                 // `extension_ui_request` is one wire type for ten methods. Only
                 // the dialogs are modeled; the fire-and-forget ones keep falling
                 // through to `Other`, exactly as they did before the bridge.
-                if let AgentEvent::ExtensionUiRequest { method, .. } = &event
-                    && !is_dialog_ui_method(method)
-                {
-                    return Some(Frame::Event(AgentEvent::Other { kind }));
+                if let AgentEvent::ExtensionUiRequest { id, method, title, allow_custom, .. } = &mut event {
+                    if !is_dialog_ui_method(method) || id.starts_with(crate::privilege::chat::PREFIX) {
+                        return Some(Frame::Event(AgentEvent::Other { kind }));
+                    }
+                    // Pi transports only title + options for select. The first-party
+                    // extension opts in; ACP permissions never use this decoder.
+                    if method == "select" && !id.starts_with("acp-perm-")
+                        && let Some(label) = title.as_deref().and_then(|v| v.strip_prefix("[nabla:ask_select] "))
+                    {
+                        *title = Some(label.to_owned());
+                        *allow_custom = true;
+                    }
                 }
                 Some(Frame::Event(with_turn_report(event)))
             }
@@ -892,6 +912,24 @@ mod tests {
     }
 
     #[test]
+    fn write_in_is_an_explicit_nabla_selection_not_an_arbitrary_rpc_flag() {
+        let mut codec=FrameCodec::new();
+        let line=concat!(
+            r#"{"type":"extension_ui_request","id":"q","method":"select","title":"[nabla:ask_select] ¿Cuál?","options":["A","B"]}"#,"\n",
+            r#"{"type":"extension_ui_request","id":"other","method":"select","title":"Permission","allowCustom":true,"options":["Allow","Deny"]}"#,"\n",
+            r#"{"type":"extension_ui_request","id":"x","method":"local_admin","title":"not a host request"}"#,"\n",
+        );
+        let frames=codec.push_bytes(line.as_bytes());
+        let Frame::Event(first)=&frames[0] else {panic!("missing question")};
+        let question=serde_json::to_value(first).unwrap();
+        assert_eq!(question["title"],"¿Cuál?");
+        assert_eq!(question["allowCustom"],true);
+        let Frame::Event(other)=&frames[1] else {panic!("missing fixed choice")};
+        assert!(serde_json::to_value(other).unwrap().get("allowCustom").is_none());
+        assert!(matches!(frames[2],Frame::Event(AgentEvent::Other{..})));
+    }
+
+    #[test]
     fn decode_extension_ui_request_select_keeps_the_options() {
         let mut codec = FrameCodec::new();
         let line = concat!(
@@ -909,6 +947,7 @@ mod tests {
             method: "select".into(),
             title: Some("Allow dangerous command?".into()),
             options: Some(vec!["Allow".into(), "Block".into()]),
+            allow_custom: false,
             message: None,
             placeholder: None,
         };
@@ -1312,6 +1351,21 @@ mod tests {
                 reason
             );
         }
+    }
+
+    #[test]
+    fn prompt_suggestion_serializes_with_optional_text() {
+        assert_eq!(
+            serde_json::to_value(AgentEvent::PromptSuggestion {
+                suggestion: Some("Run the tests".into()),
+            })
+            .unwrap(),
+            json!({ "type": "prompt_suggestion", "suggestion": "Run the tests" })
+        );
+        assert_eq!(
+            serde_json::to_value(AgentEvent::PromptSuggestion { suggestion: None }).unwrap(),
+            json!({ "type": "prompt_suggestion" })
+        );
     }
 
     #[test]

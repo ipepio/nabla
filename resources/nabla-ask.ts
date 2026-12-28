@@ -63,7 +63,7 @@ export default function nablaAsk(pi: ExtensionAPI) {
     description:
       "Ask the human to pick one of a few named options. The person sees the " +
       "question as a card in the Nabla chat and answers it there; this tool " +
-      "returns the option they picked. Use it when a real decision is needed and " +
+      "returns the option they picked or their own written answer. Use it when a real decision is needed and " +
       "the alternatives can be listed — not for open-ended questions (use " +
       "ask_input) and not for a yes/no (use ask_confirm). It waits for the human " +
       "with no timeout. If they cancel, this tool says so: never guess an answer.",
@@ -94,9 +94,12 @@ export default function nablaAsk(pi: ExtensionAPI) {
       if (!ctx.hasUI) return askResult(NO_UI, null, false);
       if (signal?.aborted) return askResult(CANCELLED, null, true);
       // No timeout option on purpose (S4): the human sets the pace.
-      const choice = await ctx.ui.select(params.title, options);
-      if (typeof choice !== "string") return askResult(CANCELLED, null, true);
-      return askResult(`The human chose: ${choice}`, choice, false);
+      // Pi only forwards title/options. The host strips this marker and offers a
+      // write-in for this conversational tool, never for a permission picker.
+      const choice = await ctx.ui.select(`[nabla:ask_select] ${params.title}`, options);
+      if (typeof choice !== "string" || !choice.trim()) return askResult(CANCELLED, null, true);
+      const verb = options.includes(choice) ? "chose" : "wrote";
+      return askResult(`The human ${verb}: ${choice}`, choice, false);
     },
   });
 

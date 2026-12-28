@@ -111,6 +111,14 @@ test("a remote turn reaches its workstation chat without changing local selectio
   assert.equal(await executeJob({target,task}),true);
   assert.equal(await executeJob({target,task}),null);
   assert.equal(activeSessionId.value,'99202');
+  const admin={id:'local-admin:abc',method:'local_admin',message:'fixed operation',options:[],title:'Review',placeholder:null};
+  stub.emitAgentEvent('99201',{type:'extension_ui_request',...admin});
+  assert.equal((await executeJob({target,task:{kind:'state'}})).questions.length,0);
+  assert.equal(await executeJob({target,task:{...task,question:admin}}),null);
+  assert.equal(sessionBuffer('99201')?.questions.length,1);
+  stub.emitAgentEvent('99201',{type:'local_approval_expired',id:admin.id});
+  stub.emitAgentEvent('99201',{type:'extension_ui_request',...admin});
+  assert.equal(sessionBuffer('99201')?.questions.length,0,'delayed inbox replay cannot resurrect an expired ticket');
   stub.emitAgentEvent('99201',{type:'agent_end',messages:[]});
 });
 

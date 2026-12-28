@@ -224,6 +224,8 @@ export interface QueuedPrompt {
  * two method-specific fields, empty or absent rather than undefined.
  */
 export interface PendingQuestion {
+  /** Only the first-party ask_select tool opts into a write-in. */
+  allowCustom?: boolean;
   /** pi's request id; the answer must echo it verbatim. */
   id: string;
   /** pi's wire discriminator: `select` | `confirm` | `input` | `editor`. */
@@ -338,4 +340,9 @@ export interface SessionBuffer {
    * selector shows as the persisted default rather than inventing a value.
    */
   thinkingLevel: string | null;
+  /**
+   * Native follow-up prompt suggestion pushed by an ACP agent after the last
+   * completed turn (`prompt_suggestion`), or `null` when none is held.
+   */
+  promptSuggestion: string | null;
 }
