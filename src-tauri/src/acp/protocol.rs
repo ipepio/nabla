@@ -14,19 +14,37 @@ pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 /// Builds the ACP `initialize` JSON-RPC request.
 pub fn build_initialize_request(id: u64) -> Value {
+    build_initialize_request_with_options(id, false)
+}
+
+/// Builds the ACP `initialize` JSON-RPC request, optionally advertising
+/// `clientCapabilities.session.promptSuggestions` so ACP v1 adapters (such as
+/// Claude Agent ACP) emit native `prompt_suggestions_update` frames.
+pub fn build_initialize_request_with_options(id: u64, prompt_suggestions: bool) -> Value {
+    let mut client_capabilities = json!({
+        "fs": {
+            "readTextFile": false,
+            "writeTextFile": false
+        },
+        "terminal": false
+    });
+    if prompt_suggestions
+        && let Some(obj) = client_capabilities.as_object_mut()
+    {
+        obj.insert(
+            "session".to_string(),
+            json!({
+                "promptSuggestions": {}
+            }),
+        );
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "initialize",
         "params": {
             "protocolVersion": ACP_PROTOCOL_VERSION,
-            "clientCapabilities": {
-                "fs": {
-                    "readTextFile": false,
-                    "writeTextFile": false
-                },
-                "terminal": false
-            },
+            "clientCapabilities": client_capabilities,
             "clientInfo": {
                 "name": "Nabla",
                 "title": "Nabla",
@@ -67,6 +85,51 @@ pub fn agent_supports_http_mcp(init_result: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the ACP agent advertised lightweight `session/options` discovery in
+/// `initialize` (`agentCapabilities.sessionCapabilities.options`).
+pub fn agent_supports_session_options(init_result: &Value) -> bool {
+    init_result
+        .get("agentCapabilities")
+        .and_then(|caps| caps.get("sessionCapabilities"))
+        .and_then(|sc| sc.get("options"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+}
+
+/// Whether the ACP agent advertised `session/close` in `initialize`.
+pub fn agent_supports_session_close(init_result: &Value) -> bool {
+    init_result
+        .get("agentCapabilities")
+        .and_then(|caps| caps.get("sessionCapabilities"))
+        .and_then(|sc| sc.get("close"))
+        .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+}
+
+/// Builds the ACP v1 `session/options` JSON-RPC request for sessionless model
+/// and effort discovery.
+pub fn build_session_options_request(id: u64, cwd: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/options",
+        "params": {
+            "cwd": cwd
+        }
+    })
+}
+
+/// Builds the ACP v1 `session/close` JSON-RPC request to dispose a temporary
+/// discovery session cleanly.
+pub fn build_session_close_request(id: u64, acp_session_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/close",
+        "params": {
+            "sessionId": acp_session_id
+        }
+    })
+}
+
 /// Builds the ACP `session/new` JSON-RPC request, injecting Nabla's embedded
 /// MCP server (`nabla-browser`) over HTTP or Nabla's built-in stdio bridge so
 /// every ACP agent inherits Browser, Terminal, Drawer, Document, Web Search,
@@ -77,39 +140,52 @@ pub fn build_session_new_request_with_transport(
     mcp: Option<&Endpoint>,
     transport: AcpMcpTransport,
     bridge: Option<&StdioBridgeInvocation>,
+    session_key: Option<&str>,
 ) -> Value {
     let mut mcp_servers = Vec::new();
     if let Some(ep) = mcp {
         match transport {
             AcpMcpTransport::Http => {
+                let mut headers = vec![json!({
+                    "name": "Authorization",
+                    "value": format!("Bearer {}", ep.token)
+                })];
+                if let Some(session_key) = session_key {
+                    headers.push(json!({
+                        "name": "X-Nabla-Session",
+                        "value": session_key
+                    }));
+                }
                 mcp_servers.push(json!({
                     "type": "http",
                     "name": crate::mcp_server::SERVER_NAME,
                     "url": ep.url,
-                    "headers": [
-                        {
-                            "name": "Authorization",
-                            "value": format!("Bearer {}", ep.token)
-                        }
-                    ]
+                    "headers": headers
                 }));
             }
             AcpMcpTransport::Stdio => {
                 if let Some(bridge) = bridge {
+                    let mut env = vec![
+                        json!({
+                            "name": crate::mcp_server::STDIO_BRIDGE_URL_ENV,
+                            "value": ep.url
+                        }),
+                        json!({
+                            "name": crate::mcp_server::STDIO_BRIDGE_TOKEN_ENV,
+                            "value": ep.token
+                        }),
+                    ];
+                    if let Some(session_key) = session_key {
+                        env.push(json!({
+                            "name": "NABLA_SESSION_ID",
+                            "value": session_key
+                        }));
+                    }
                     mcp_servers.push(json!({
                         "name": crate::mcp_server::SERVER_NAME,
                         "command": bridge.program.to_string_lossy(),
                         "args": bridge.args,
-                        "env": [
-                            {
-                                "name": crate::mcp_server::STDIO_BRIDGE_URL_ENV,
-                                "value": ep.url
-                            },
-                            {
-                                "name": crate::mcp_server::STDIO_BRIDGE_TOKEN_ENV,
-                                "value": ep.token
-                            }
-                        ]
+                        "env": env
                     }));
                 }
             }
@@ -135,7 +211,7 @@ pub fn build_session_new_request(id: u64, cwd: &str, mcp: Option<&Endpoint>) -> 
     } else {
         AcpMcpTransport::None
     };
-    build_session_new_request_with_transport(id, cwd, mcp, transport, None)
+    build_session_new_request_with_transport(id, cwd, mcp, transport, None, None)
 }
 
 /// Builds the ACP `session/set_model` JSON-RPC request to switch models live
@@ -150,6 +226,142 @@ pub fn build_session_set_model_request(id: u64, acp_session_id: &str, model_id: 
             "modelId": model_id
         }
     })
+}
+
+/// Builds the ACP v1 `session/set_config_option` JSON-RPC request used by modern
+/// adapters (e.g. `@agentclientprotocol/claude-agent-acp`) for model and mode
+/// switches.
+pub fn build_session_set_config_option_request(
+    id: u64,
+    acp_session_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": acp_session_id,
+            "configId": config_id,
+            "value": value
+        }
+    })
+}
+
+/// Extracts the `configOptions` id that controls model selection from a
+/// `session/new` response, when the agent advertises config options instead of
+/// (or in addition to) legacy `session/set_model`.
+pub fn model_config_option_id(session_result: &Value) -> Option<String> {
+    let options = session_result.get("configOptions")?.as_array()?;
+    options
+        .iter()
+        .find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
+        .and_then(|opt| opt.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// Returns `true` when the `model` configOption explicitly lists `target`
+/// among its selectable option values (e.g. Claude Code's `"default"`).
+pub fn model_option_supports_value(session_result: &Value, target: &str) -> bool {
+    let Some(options) = session_result
+        .get("configOptions")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    options
+        .iter()
+        .find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
+        .and_then(|opt| opt.get("options"))
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|c| c.get("value").and_then(Value::as_str) == Some(target))
+        })
+}
+
+/// Parsed ACP v1 `category: "thought_level"` config option (e.g. Claude Code's
+/// `effort`, Codex's `reasoning_effort`, Antigravity's `thought_level`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortConfigOption {
+    pub id: String,
+    pub current_value: Option<String>,
+    pub values: Vec<String>,
+}
+
+/// Extracts the effort / thought-level configOption from a `session/new`,
+/// `session/options`, or `session/set_config_option` result payload.
+pub fn effort_config_option(payload: &Value) -> Option<EffortConfigOption> {
+    let options = payload.get("configOptions")?.as_array()?;
+    let opt = options.iter().find(|opt| {
+        opt.get("category").and_then(Value::as_str) == Some("thought_level")
+            || matches!(
+                opt.get("id").and_then(Value::as_str),
+                Some("effort" | "reasoning_effort" | "thought_level")
+            )
+    })?;
+    let id = opt.get("id").and_then(Value::as_str)?.to_string();
+    let current_value = opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let values = opt
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(|c| c.get("value").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(EffortConfigOption {
+        id,
+        current_value,
+        values,
+    })
+}
+
+/// When an ACP adapter starts in an autonomous permission mode (such as
+/// Claude Agent ACP's `"auto"` default) while also exposing `"default"`
+/// (ask-client via `session/request_permission`), returns the `(config_id,
+/// "default")` pair needed so Nabla's permission gate remains authoritative.
+pub fn manual_mode_config_option(session_result: &Value) -> Option<(String, &'static str)> {
+    let options = session_result.get("configOptions")?.as_array()?;
+    let mode_opt = options.iter().find(|opt| {
+        opt.get("category").and_then(Value::as_str) == Some("mode")
+            || opt.get("id").and_then(Value::as_str) == Some("mode")
+    })?;
+    let id = mode_opt.get("id").and_then(Value::as_str)?;
+    let current = mode_opt
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if current == "default" {
+        return None;
+    }
+    let has_default = mode_opt
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|c| c.get("value").and_then(Value::as_str) == Some("default"))
+        });
+    has_default.then(|| (id.to_string(), "default"))
 }
 
 /// Builds the ACP `session/prompt` JSON-RPC request.
@@ -360,8 +572,52 @@ pub fn translate_session_update(
                 ),
             }
         }
+        "prompt_suggestions_update" => (
+            vec![AgentEvent::PromptSuggestion {
+                suggestion: extract_prompt_suggestion(update.get("suggestions")),
+            }],
+            None,
+        ),
+        "session_info_update" => {
+            if let Some(meta_suggestions) = update
+                .get("_meta")
+                .and_then(|m| m.get("promptSuggestions"))
+            {
+                (
+                    vec![AgentEvent::PromptSuggestion {
+                        suggestion: extract_prompt_suggestion(meta_suggestions.get("suggestions")),
+                    }],
+                    None,
+                )
+            } else {
+                (Vec::new(), None)
+            }
+        }
         _ => (Vec::new(), None),
     }
+}
+
+fn extract_prompt_suggestion(suggestions_field: Option<&Value>) -> Option<String> {
+    let entries = suggestions_field?.as_array()?;
+    for entry in entries {
+        if let Some(prompt_parts) = entry.get("prompt").and_then(Value::as_array) {
+            let mut joined = String::new();
+            for part in prompt_parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    joined.push_str(text);
+                }
+            }
+            if let Some(clean) = crate::suggest_next_prompt::normalize_suggestion(&joined) {
+                return Some(clean);
+            }
+        }
+        if let Some(text) = entry.get("text").and_then(Value::as_str)
+            && let Some(clean) = crate::suggest_next_prompt::normalize_suggestion(text)
+        {
+            return Some(clean);
+        }
+    }
+    None
 }
 
 fn extract_chunk_text(update: &Value) -> String {
@@ -567,6 +823,55 @@ pub fn is_mutating_or_exec_request(req: &ParsedPermissionRequest) -> bool {
     mutating_markers.iter().any(|m| lower_title.contains(m))
 }
 
+/// Checks whether a shell command string invokes `sudo` as a standalone command
+/// token (never matching substrings like `admin_sudo` or `mock-sudo`).
+fn text_invokes_sudo(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '\n' | '\r' | '\'' | '"'))
+        .any(|token| matches!(token, "sudo" | "/bin/sudo" | "/usr/bin/sudo" | "sudo-rs" | "/usr/bin/sudo-rs"))
+}
+
+/// Returns `true` when an ACP permission request tries to run `sudo` directly
+/// inside the ACP agent's own shell/PTY (where Nabla cannot inject `-k -A` or
+/// graphical askpass). Never blocks Nabla's own `admin_sudo` / `admin_action`
+/// MCP tools.
+pub fn is_sudo_exec_request(req: &ParsedPermissionRequest) -> bool {
+    let lower_title = req.title.to_ascii_lowercase();
+    if lower_title.contains("nabla-browser")
+        || lower_title.contains("admin_sudo")
+        || lower_title.contains("admin_action")
+    {
+        return false;
+    }
+    if !is_mutating_or_exec_request(req) {
+        return false;
+    }
+    if text_invokes_sudo(&req.title) {
+        return true;
+    }
+    if let Some(raw) = req.raw_input.as_deref() {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+            for key in ["command", "CommandLine", "cmd", "script"] {
+                if let Some(s) = parsed.get(key).and_then(Value::as_str)
+                    && text_invokes_sudo(s)
+                {
+                    return true;
+                }
+            }
+            if let Some(arr) = parsed.get("args").and_then(Value::as_array)
+                && arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(text_invokes_sudo)
+            {
+                return true;
+            }
+        } else if text_invokes_sudo(raw) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Applies Nabla's permission mode and ACP orchestration policy to a permission
 /// request coming from an ACP child process.
 pub fn decide_permission(
@@ -586,6 +891,14 @@ pub fn decide_permission(
         return PermissionDecision::AutoDeny {
             option_id: pick_reject_option(&req.options),
             reason: "Blocked write or command execution in Read-only permission mode.".to_string(),
+        };
+    }
+
+    if is_sudo_exec_request(req) {
+        return PermissionDecision::AutoDeny {
+            option_id: pick_reject_option(&req.options),
+            reason: "Direct `sudo` in an ACP shell cannot use Nabla's graphical authorization. Use Nabla's `admin_action` or `admin_sudo` MCP tool instead. Never request credentials in chat."
+                .to_string(),
         };
     }
 
@@ -628,6 +941,7 @@ mod tests {
             Some(&ep),
             AcpMcpTransport::Stdio,
             Some(&bridge),
+            Some("7"),
         );
         let server = &req["params"]["mcpServers"][0];
         assert_eq!(server["name"], "nabla-browser");
@@ -638,7 +952,8 @@ mod tests {
             server["env"],
             json!([
                 { "name": "NABLA_MCP_URL", "value": "http://127.0.0.1:41234/mcp" },
-                { "name": "NABLA_MCP_TOKEN", "value": "secret-token" }
+                { "name": "NABLA_MCP_TOKEN", "value": "secret-token" },
+                { "name": "NABLA_SESSION_ID", "value": "7" }
             ])
         );
     }
@@ -660,8 +975,13 @@ mod tests {
         assert_eq!(sm["method"], "session/set_model");
         assert_eq!(sm["params"]["modelId"], "gemini-4-neon-medium");
 
+        let sc = build_session_set_config_option_request(4, "sid-1", "model", "sonnet");
+        assert_eq!(sc["method"], "session/set_config_option");
+        assert_eq!(sc["params"]["configId"], "model");
+        assert_eq!(sc["params"]["value"], "sonnet");
+
         let pr = build_session_prompt_request(
-            4,
+            5,
             "sid-1",
             "Continue",
             &[],
@@ -669,6 +989,74 @@ mod tests {
             Some("<conversation_history>prev</conversation_history>"),
         );
         assert_eq!(pr["params"]["prompt"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn inspects_session_new_config_options_for_model_and_manual_mode() {
+        let claude = json!({
+            "sessionId": "s1",
+            "configOptions": [
+                { "id": "model", "category": "model", "currentValue": "opus" },
+                {
+                    "id": "mode",
+                    "category": "mode",
+                    "currentValue": "auto",
+                    "options": [{ "value": "default" }, { "value": "auto" }]
+                }
+            ]
+        });
+        assert_eq!(model_config_option_id(&claude).as_deref(), Some("model"));
+        assert_eq!(
+            manual_mode_config_option(&claude),
+            Some(("mode".to_string(), "default"))
+        );
+
+        let codex = json!({
+            "sessionId": "s2",
+            "configOptions": [
+                { "id": "model", "category": "model", "currentValue": "gpt-6.3-astra" },
+                {
+                    "id": "mode",
+                    "category": "mode",
+                    "currentValue": "agent",
+                    "options": [{ "value": "read-only" }, { "value": "agent" }]
+                }
+            ]
+        });
+        assert_eq!(model_config_option_id(&codex).as_deref(), Some("model"));
+        assert_eq!(manual_mode_config_option(&codex), None);
+        assert_eq!(model_config_option_id(&json!({ "sessionId": "s3" })), None);
+
+        let with_effort = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "opus",
+                    "options": [{ "value": "default" }, { "value": "opus" }]
+                },
+                {
+                    "id": "effort",
+                    "category": "thought_level",
+                    "currentValue": "default",
+                    "options": [
+                        { "value": "default", "name": "Default" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        });
+        assert!(model_option_supports_value(&with_effort, "default"));
+        assert!(!model_option_supports_value(&with_effort, "missing"));
+        assert_eq!(
+            effort_config_option(&with_effort),
+            Some(EffortConfigOption {
+                id: "effort".to_string(),
+                current_value: Some("default".to_string()),
+                values: vec!["default".into(), "low".into(), "high".into()],
+            })
+        );
     }
 
     #[test]
@@ -683,6 +1071,75 @@ mod tests {
         let (events, chunk) = translate_session_update("42", &text_params);
         assert_eq!(chunk.as_deref(), Some("Hola"));
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn initialize_advertises_prompt_suggestions_only_when_requested() {
+        let without = build_initialize_request_with_options(1, false);
+        assert!(without["params"]["clientCapabilities"].get("session").is_none());
+
+        let with = build_initialize_request_with_options(1, true);
+        assert_eq!(
+            with["params"]["clientCapabilities"]["session"]["promptSuggestions"],
+            json!({})
+        );
+    }
+
+    #[test]
+    fn translates_native_acp_prompt_suggestions_and_withdrawals() {
+        let update = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "prompt_suggestions_update",
+                "suggestions": [
+                    { "prompt": [{ "type": "text", "text": "  Run cargo test  " }] }
+                ]
+            }
+        });
+        let (events, _) = translate_session_update("42", &update);
+        assert_eq!(
+            events,
+            vec![AgentEvent::PromptSuggestion {
+                suggestion: Some("Run cargo test".to_string())
+            }]
+        );
+
+        let cleared = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "prompt_suggestions_update",
+                "suggestions": []
+            }
+        });
+        let (events, _) = translate_session_update("42", &cleared);
+        assert_eq!(events, vec![AgentEvent::PromptSuggestion { suggestion: None }]);
+
+        let meta_update = json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": {
+                    "promptSuggestions": {
+                        "suggestions": [{ "text": "Deploy the build" }]
+                    }
+                }
+            }
+        });
+        let (events, _) = translate_session_update("42", &meta_update);
+        assert_eq!(
+            events,
+            vec![AgentEvent::PromptSuggestion {
+                suggestion: Some("Deploy the build".to_string())
+            }]
+        );
+
+        // Plain session_info_update without promptSuggestions produces no event.
+        let title_only = json!({
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "session_info_update", "title": "Chat" }
+        });
+        let (events, _) = translate_session_update("42", &title_only);
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -789,11 +1246,46 @@ mod tests {
             title: "Read file".into(),
             kind: "read".into(),
             raw_input: None,
-            options,
+            options: options.clone(),
         };
         assert_eq!(
             decide_permission("read", true, &read_req),
             PermissionDecision::AskUser
         );
+
+        // Direct `sudo` in an ACP shell is always auto-denied (even in yolo),
+        // steering the agent to Nabla's `admin_sudo` MCP tool.
+        let sudo_req = ParsedPermissionRequest {
+            title: "Run command".into(),
+            kind: "execute".into(),
+            raw_input: Some(r#"{"CommandLine":"sudo -- pacman -U /tmp/nabla.pkg.tar.zst"}"#.into()),
+            options: options.clone(),
+        };
+        assert!(matches!(
+            decide_permission("yolo", true, &sudo_req),
+            PermissionDecision::AutoDeny { ref reason, .. } if reason.contains("admin_sudo")
+        ));
+        assert!(matches!(
+            decide_permission("write", true, &sudo_req),
+            PermissionDecision::AutoDeny { ref reason, .. } if reason.contains("admin_sudo")
+        ));
+
+        // Nabla's own `admin_sudo` MCP tool is not blocked by the ACP shell sudo guard.
+        let mcp_sudo = ParsedPermissionRequest {
+            title: "mcp__nabla-browser__admin_sudo".into(),
+            kind: "execute".into(),
+            raw_input: Some(r#"{"program":"pacman","args":["-U","/tmp/nabla.pkg.tar.zst"]}"#.into()),
+            options: options.clone(),
+        };
+        assert!(!is_sudo_exec_request(&mcp_sudo));
+
+        // Benign commands mentioning `mock-sudo` are not misclassified as `sudo`.
+        let benign = ParsedPermissionRequest {
+            title: "Run command".into(),
+            kind: "execute".into(),
+            raw_input: Some(r#"{"command":"echo mock-sudo"}"#.into()),
+            options,
+        };
+        assert!(!is_sudo_exec_request(&benign));
     }
 }
