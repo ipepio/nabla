@@ -5,13 +5,14 @@ import { remoteCall, onRemoteEvent } from '@/contracts/commands';
 import type { HistoryCursor, RemoteEvent, RemoteMethods, RemoteState, RemoteTarget, TranscriptMessage } from '@/contracts/types';
 import { acceptsUpdate } from '@/lib/remote-routing';
 
-export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:boolean;foreground:number},
+export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:boolean;foreground:number;mobile?:boolean;control?:boolean},
   onHiddenReady?: () => void) {
   const {peerId,target}=props;
   const messages=ref<TranscriptMessage[]>([]);
   const before=ref<HistoryCursor|null>(null);
   const state=ref<RemoteState|null>(null);
   const error=ref(false);
+  const fresh=ref(false);
   const loading=ref(false);
   const info=ref<RemoteMethods['sessions.model'][1]|null>(null);
   const models=ref<RemoteMethods['models.list'][1]>([]);
@@ -41,6 +42,9 @@ export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:bo
   }
   async function check(){
     if(!props.online || document.hidden || disposed || checking || loading.value)return;
+    // A successful state poll alone cannot repair missing history/model data. Retry
+    // only the authoritative reads, and keep mutations disabled until they all land.
+    if(props.mobile && error.value) return load();
     const r=revision;
     checking=true;
     const wasBusy=state.value?.busy;
@@ -53,7 +57,7 @@ export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:bo
   async function load(older=false,details=true){
     if(!props.online || disposed || (older && (!before.value || loading.value)))return;
     const r=++revision;
-    error.value=false;
+    if(!props.mobile) error.value=false;
     loading.value=true;
     try {
       const page=await remoteCall(peerId,'sessions.historyPage',{target,before:older?before.value:null});
@@ -62,12 +66,15 @@ export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:bo
       before.value=page.before;
       if(older)return;
       await snapshot(r);
-      if(!valid(r) || (!details && info.value))return;
+      if(!valid(r) || (!details && info.value && (!props.mobile || fresh.value)))return;
       const [model,subagents]=await Promise.all([
         remoteCall(peerId,'sessions.model',target),
         remoteCall(peerId,'sessions.subagents',target),
       ]);
-      if(valid(r)){info.value=model;children.value=subagents;}
+      if(valid(r)){
+        info.value=model;children.value=subagents;
+        if(props.mobile){error.value=false;fresh.value=true;}
+      }
     }catch{if(valid(r))error.value=true;}
     finally{if(valid(r))loading.value=false;}
   }
@@ -122,10 +129,15 @@ export function useRemoteChat(props:{peerId:string;target:RemoteTarget;online:bo
       void load();
     }catch{error.value=true;}
   });
-  watch([()=>props.online,()=>props.foreground],()=>{
+  watch([()=>props.online,()=>props.foreground,()=>props.mobile && props.control],()=>{
+    if(props.mobile){
+      fresh.value=false;
+      models.value=[];
+      clearTimeout(timer);timer=undefined;detailsDue=false;
+    }
     revision++;last=0;loading.value=false;
     if(props.online) void load();
   });
   onBeforeUnmount(()=>{disposed=true;revision++;off?.();clearTimeout(timer);clearInterval(poll);});
-  return {state,info,models,children,messages,before,text,thinking,tool,error,loading,load,listModels};
+  return {state,info,models,children,messages,before,text,thinking,tool,error,loading,load,listModels,fresh};
 }

@@ -1,33 +1,50 @@
 <script setup lang="ts">
 import { computed,inject,nextTick,onBeforeUnmount,ref,watch } from 'vue';
 import { Button } from '@/components/ui/button';
+import { ArrowDownIcon } from '@lucide/vue';
+import MobileLevel from '../mobile/MobileLevel.vue';
+import { effortLabel } from '../mobile/mobile-effort';
+import MobileModel from '../mobile/MobileModel.vue';
+import MobileReply from '../mobile/MobileReply.vue';
+import { useMobileThread } from '../mobile/use-mobile-thread';
 import { ArrowUpIcon, ChevronDownIcon, CircleAlertIcon, ClockIcon, Loader2Icon, MicIcon, PaperclipIcon, PlayIcon, RefreshCwIcon, SendIcon, SquareIcon, Volume2Icon, XIcon } from '@lucide/vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import QuestionPrompt from '../chat/QuestionPrompt.vue';
+import MobileQuestion from '../mobile/MobileQuestion.vue';
 import AssistantText from '../chat/AssistantText.vue';
 import { t } from '@/lib/i18n';
-import { remoteCall } from '@/contracts/commands';
-import type { RemoteTarget, PromptImage, UiAnswer } from '@/contracts/types';
+import { mobileHaptic, remoteCall } from '@/contracts/commands';
+import type { RemoteTarget, PromptImage, UiAnswer, SessionModelInfo } from '@/contracts/types';
+import { phoneBusy, sameModel } from './mobile-actions';
 import { useRemoteChat } from './use-remote-chat';
 import { MOBILE_CHAT } from '@/lib/mobile-context';
 import { appendTranscript } from '@/lib/mobile-voice';
-const props=defineProps<{peerId:string;target:RemoteTarget;online:boolean;control:boolean;foreground:number;mobile?:boolean}>();
+const props=defineProps<{peerId:string;target:RemoteTarget;online:boolean;control:boolean;foreground:number;mobile?:boolean;modelSwitch?:boolean}>();
 const draft=defineModel<string>('draft',{default:''});
 const phone=props.mobile?inject(MOBILE_CHAT,undefined):undefined;
 let notified=false;
-const {state,info,models,children,messages,before,text,thinking,tool,error,loading,load,listModels}=useRemoteChat(props,phone ? () => {
+const {state,info,models,children,messages,before,text,thinking,tool,error,loading,load,listModels,fresh}=useRemoteChat(props,phone ? () => {
   if(!notified && busy.value){ notified=true; phone.turnChanged(true,false); }
 } : undefined);
 const {peerId,target}=props;
 const submitting=ref(false);
 const actionFailed=ref(false);
+const queueOpen=ref(false);
+const playing=computed(()=>phone?.player.speaking.value);
+async function refresh(){
+  actionFailed.value=false;
+  await load();
+}
+defineExpose({refresh,loading});
 const answer=ref('');
 const image=ref<PromptImage|null>(null);
 const thread=ref<HTMLElement|null>(null);
+const mobileThread=phone ? useMobileThread(thread,load) : undefined;
+if(mobileThread) watch(draft,mobileThread.fit,{flush:'post'});
 const question=computed(()=>state.value?.questions[0]);
-const busy=computed(()=>Boolean(state.value?.busy||state.value?.status==='running'||state.value?.status==='spawning'));
-const enabled=computed(()=>props.control && !submitting.value && !!state.value && !error.value);
+const busy=computed(()=>phone ? phoneBusy(state.value) : Boolean(state.value?.busy||state.value?.status==='running'||state.value?.status==='spawning'));
+const enabled=computed(()=>props.control && !submitting.value && !!state.value && !error.value && (!phone || fresh.value));
 watch(()=>question.value?.id,()=>{answer.value='';});
 watch([text,messages,thinking],async()=>{
   const el=thread.value;
@@ -39,7 +56,11 @@ watch([text,messages,thinking],async()=>{
 const dictating=computed(()=>phone?.dictation.state.value??'idle');
 const speakPrefix=`${peerId}:${target.workspaceId}:${target.sessionId}:`;
 const replyKey=(i:number)=>`${speakPrefix}${messages.value.length-i}`;
-const speakingReply=(i:number)=>phone?.player.speaking.value===replyKey(i);
+const speakingReply=(i:number)=>playing.value===replyKey(i) || (i===messages.value.length-1 && !!playing.value?.startsWith('auto:'));
+function speak(i:number,body:string){
+  if(speakingReply(i)) phone?.player.stop();
+  else phone?.speak(replyKey(i),body);
+}
 let readPending=false;
 let previousReply='';
 if(phone){
@@ -63,8 +84,13 @@ if(phone){
     phone?.autoRead(reply.text);
   }
   watch(messages,maybeRead);
+  watch([question,()=>props.control],([q,control])=>{
+    if((q || !control) && phone.visible()) phone.dictation.cancel();
+    if(q || !control)queueOpen.value=false;
+  });
+  watch(()=>state.value?.queued.length,n=>{if(!n)queueOpen.value=false;});
   onBeforeUnmount(()=>{
-    phone.dictation.cancel();
+    if(phone.visible())phone.dictation.cancel();
     const playing=phone.player.speaking.value;
     if(playing?.startsWith(speakPrefix) || playing?.startsWith('auto:'))phone.player.stop();
   });
@@ -72,8 +98,12 @@ if(phone){
 // The transcript (manual stop or the 30 s limit) joins this session's draft for review.
 function dictate(){
   if(!phone)return;
-  if(phone.dictation.state.value==='idle')void phone.dictation.start(heard=>{draft.value=appendTranscript(draft.value??'',heard);});
-  else void phone.dictation.stop();
+  if(phone.dictation.state.value==='idle'){
+    phone.player.stop();
+    void mobileHaptic();
+    queueOpen.value=false;
+    void phone.dictation.start(heard=>{draft.value=appendTranscript(draft.value??'',heard);});
+  } else void phone.dictation.stop();
 }
 async function act(op:()=>Promise<unknown>){
   if(!enabled.value)return;
@@ -89,6 +119,7 @@ function submit(){
   if(dictating.value!=='idle' || (!prompt.trim() && !file))return;
   void act(async()=>{
     await remoteCall(peerId,'sessions.sendPrompt',{...target,text:prompt,images:file?[file]:[]});
+    if(phone){void mobileHaptic();mobileThread?.latest();}
     if(draft.value===prompt)draft.value='';
     if(image.value===file)image.value=null;
   });
@@ -106,6 +137,29 @@ function pick(e:Event){
   reader.onload=()=>{image.value={mimeType:file.type,data:String(reader.result).split(',')[1]};};
   reader.readAsDataURL(file);
 }
+// Keep mobile catalogue reads independent of transcript refreshes. The host
+// confirms the switch; the subsequent session snapshot is the displayed truth.
+async function phoneCatalogue(){
+  if(!phone || !enabled.value || busy.value || props.modelSwitch===false)return [];
+  return remoteCall(peerId,'models.list',null);
+}
+async function changePhoneModel(choice:SessionModelInfo){
+  if(!phone || !enabled.value || busy.value || props.modelSwitch===false)return false;
+  submitting.value=true;
+  try {
+    const confirmed=await remoteCall(peerId,'sessions.setModel',{target,provider:choice.provider,modelId:choice.id});
+    // A competing snapshot can supersede load(). Confirm against the explicit
+    // readback for this target instead of inspecting potentially stale UI refs.
+    const current=await remoteCall(peerId,'sessions.model',target);
+    if(!props.online || !props.control || !fresh.value)return false;
+    info.value=current;
+    return sameModel(choice,confirmed) && sameModel(confirmed,current.model);
+  } catch {
+    // Even a lost acknowledgement may have applied. Read back; never resend.
+    await load();
+    return false;
+  } finally {submitting.value=false;}
+}
 function choose(e:Event){
   const select=e.target as HTMLSelectElement;
   const m=models.value[Number(select.value)];
@@ -120,42 +174,28 @@ function effort(e:Event){
 }
 </script>
 <template>
-  <div v-if="mobile" class="flex min-h-0 flex-1 flex-col text-sm">
-    <div class="m-hide-compact flex shrink-0 items-center gap-2 px-4 pt-3 pb-2">
-      <span v-if="control" class="relative block min-w-0 flex-1">
-        <select class="h-11 w-full min-w-0 appearance-none truncate rounded-md border border-input bg-transparent ps-3 pe-9 shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30" :aria-label="t('remote.model')" :disabled="busy||!enabled" :value="-1" @focus="listModels" @change="choose">
-          <option disabled :value="-1">{{ info?.model.name || t('remote.model') }}</option>
-          <option v-for="(m,i) in models" :key="i" :value="i">{{ m.provider }} · {{ m.name }}</option>
-        </select>
-        <ChevronDownIcon class="pointer-events-none absolute end-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-      </span>
-      <span v-else class="min-w-0 flex-1 truncate text-muted-foreground">{{ info?.model.name }}<template v-if="state?.level"> · {{ state.level }}</template></span>
-      <span v-if="control && info?.levels.length" class="relative block shrink-0">
-        <select :disabled="busy||!enabled" :value="state?.level??''" :aria-label="t('remote.effort')" class="h-11 max-w-32 appearance-none rounded-md border border-input bg-transparent ps-3 pe-8 shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30" @change="effort">
-          <option value="" disabled>{{ t('remote.effort') }}</option><option v-for="l in info.levels" :key="l">{{ l }}</option>
-        </select>
-        <ChevronDownIcon class="pointer-events-none absolute end-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-      </span>
-      <Button variant="ghost" size="icon-lg" class="size-11 text-muted-foreground" :disabled="loading||!online" :aria-label="t('remote.reload')" @click="load()">
-        <RefreshCwIcon :class="loading?'animate-spin':''" />
-      </Button>
+  <div v-if="mobile" class="m-push flex min-h-0 flex-1 flex-col text-sm">
+    <div v-if="!control && info" class="m-hide-compact px-4 pt-2 text-xs text-muted-foreground">
+      <p class="truncate">{{ info.model.name }}<template v-if="state?.level"> · {{ effortLabel(state.level) }}</template></p>
+      <p v-if="online">{{ t('mobile.model.read') }}</p>
     </div>
-    <Alert v-if="error||actionFailed" variant="destructive" class="mx-4 mb-2 w-auto shrink-0"><CircleAlertIcon /><AlertDescription>{{ t('remote.failed') }}</AlertDescription></Alert>
-    <Alert v-for="message in [phone?.dictation.error.value, phone?.player.error.value].filter(Boolean)" :key="message!" variant="destructive" class="mx-4 mb-2 w-auto shrink-0">
-      <CircleAlertIcon /><AlertDescription class="break-words">{{ message }}</AlertDescription>
-    </Alert>
+    <div v-if="playing" class="flex shrink-0 items-center gap-2 bg-primary/10 px-4 text-primary">
+      <Volume2Icon class="size-4" /><span role="status" class="min-w-0 flex-1 truncate text-xs">{{ t('mobile.chat.playing') }}</span>
+      <Button variant="ghost" class="h-11" @click="phone?.player.stop()"><SquareIcon class="fill-current" />{{ t('mobile.chat.stopListening') }}</Button>
+    </div>
+    <div v-if="error || actionFailed || phone?.dictation.error.value || phone?.player.error.value" class="max-h-[22%] shrink-0 overflow-y-auto px-4">
+      <Alert v-if="error||actionFailed" variant="destructive"><CircleAlertIcon /><AlertDescription>{{ t('remote.failed') }}</AlertDescription></Alert>
+      <Alert v-for="message in [phone?.dictation.error.value, phone?.player.error.value].filter(Boolean)" :key="message!" variant="destructive">
+        <CircleAlertIcon /><AlertDescription class="break-words">{{ message }}</AlertDescription>
+      </Alert>
+    </div>
 
-    <div ref="thread" class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 pt-2 break-words" :class="control || state?.queued.length ? 'pb-4' : 'pb-[calc(env(safe-area-inset-bottom)+20px)]'">
-      <Button v-if="before" variant="outline" class="mx-auto flex h-11" :disabled="loading||!online" @click="load(true)">{{ t('remote.older') }}</Button>
+    <div class="relative flex min-h-0 flex-1 flex-col">
+    <div ref="thread" @scroll.passive="mobileThread?.scroll()" class="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 pt-5 break-words" :class="control || state?.queued.length ? 'pb-4' : 'pb-[calc(env(safe-area-inset-bottom)+20px)]'">
+      <Button v-if="before" variant="outline" class="mx-auto flex h-11" :disabled="loading||!online" @click="mobileThread?.older()">{{ t('remote.older') }}</Button>
       <div v-for="(m,i) in messages" :key="i">
         <p v-if="m.role==='user'" class="ms-auto w-fit max-w-[85%] rounded-2xl rounded-br-sm border border-border bg-secondary px-4 py-2.5 leading-relaxed whitespace-pre-wrap text-secondary-foreground">{{ m.text }}</p>
-        <template v-else>
-          <AssistantText :text="m.text" :remote="true" />
-          <Button v-if="m.role==='assistant' && phone?.canSpeak.value" variant="ghost" size="sm" class="-ms-2 mt-1 h-11 text-muted-foreground" :aria-pressed="speakingReply(i)" @click="phone.speak(replyKey(i), m.text)">
-            <Loader2Icon v-if="speakingReply(i) && phone.player.loading.value" class="animate-spin" /><SquareIcon v-else-if="speakingReply(i)" class="fill-current" /><Volume2Icon v-else />
-            {{ speakingReply(i) ? t('mobile.chat.stopListening') : t('mobile.chat.listen') }}
-          </Button>
-        </template>
+        <MobileReply v-else :text="m.text" :speakable="m.role==='assistant' && phone?.canSpeak.value && dictating==='idle'" :playing="speakingReply(i)" @speak="speak(i,m.text)" />
       </div>
       <p v-if="thinking" class="border-s-2 ps-3 whitespace-pre-wrap text-muted-foreground italic">{{ thinking }}</p>
       <AssistantText v-if="text" :text="text" :remote="true" />
@@ -167,25 +207,30 @@ function effort(e:Event){
       </div>
     </div>
 
-    <div v-if="control || state?.queued.length" class="shrink-0 space-y-2 border-t bg-background px-3 pt-2.5 pb-[max(10px,env(safe-area-inset-bottom))]">
-      <div v-if="state?.queued.length" class="max-h-32 divide-y overflow-y-auto rounded-xl border bg-card">
+      <div v-if="queueOpen && state?.queued.length" class="absolute inset-x-3 bottom-0 max-h-full divide-y overflow-y-auto overscroll-contain rounded-xl border bg-card shadow-lg">
         <div v-for="item in state.queued" :key="item.id" class="flex items-center gap-2 ps-3 pe-1">
           <ClockIcon class="size-4 shrink-0 text-muted-foreground" />
           <span class="min-w-0 flex-1 truncate">{{ item.text }}</span>
           <Button v-if="control" variant="ghost" class="h-11 shrink-0 text-xs text-destructive" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.cancelQueued',{target,itemId:item.id}))">{{ t('remote.cancel') }}</Button>
         </div>
       </div>
+      <Button v-else-if="mobileThread?.away.value" variant="outline" class="absolute bottom-3 left-1/2 size-11 -translate-x-1/2 rounded-full bg-card shadow-lg" :aria-label="t('mobile.chat.latest')" @click="mobileThread.latest()"><ArrowDownIcon /></Button>
+    </div>
+    <div v-if="control || state?.queued.length" class="m-composer min-h-0 shrink-0 overflow-y-auto overscroll-contain border-t bg-background px-3 pt-1.5 pb-[max(8px,env(safe-area-inset-bottom))]">
+      <div v-if="state?.queued.length || (control && (busy || state?.status==='stopped'))" class="flex items-center justify-between gap-2">
+        <Button v-if="state?.queued.length" variant="ghost" class="h-11 text-xs" :aria-expanded="queueOpen" @click="queueOpen=!queueOpen">
+          <ClockIcon />{{ t('mobile.chat.queue',{count:state.queued.length}) }}<ChevronDownIcon :class="{'rotate-180':queueOpen}" />
+        </Button>
+        <Button v-if="control && busy" variant="ghost" class="ms-auto h-11" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.stop',target))"><SquareIcon class="fill-current" />{{ t('remote.stop') }}</Button>
+        <Button v-else-if="control && state?.status==='stopped'" variant="ghost" class="ms-auto h-11" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.open',target))"><PlayIcon />{{ t('remote.open') }}</Button>
+      </div>
       <template v-if="control">
-        <Button v-if="busy" variant="outline" class="h-11 w-full" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.stop',target))"><SquareIcon class="fill-current" />{{ t('remote.stop') }}</Button>
-        <Button v-else-if="state?.status==='stopped'" variant="outline" class="h-11 w-full" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.open',target))"><PlayIcon />{{ t('remote.open') }}</Button>
-        <QuestionPrompt v-if="question" :key="question.id" v-model="answer" :question="question" :busy="!enabled" :max-width="720" :position="1" :total="1" @answer="reply" @cancel="reply({cancelled:true})" />
-        <form v-else class="rounded-xl border border-border bg-card shadow-sm transition-colors focus-within:border-primary/45" @submit.prevent="phone?.primeForAutoRead(); submit()">
-          <div v-if="image" class="px-2 pt-2">
-            <Button type="button" variant="secondary" size="sm" class="h-11" :aria-label="`${image.mimeType} ×`" @click="image=null"><PaperclipIcon />{{ image.mimeType }}<XIcon /></Button>
-          </div>
-          <textarea v-model="draft" rows="1" :placeholder="t('remote.write')" :aria-label="t('remote.write')" class="m-composer-input block max-h-36 min-h-11 w-full resize-none bg-transparent px-3 pt-3 pb-1 leading-6 outline-none field-sizing-content placeholder:text-muted-foreground" @keydown.ctrl.enter.prevent="submit" />
+        <MobileQuestion v-if="question && fresh" :key="question.id" :question="question" :busy="!enabled" @answer="reply" />
+        <form v-else class="rounded-[1.4rem] border border-border bg-card shadow-sm transition-colors focus-within:border-primary/45" @submit.prevent="phone?.primeForAutoRead(); submit()">
+          <textarea :ref="mobileThread?.field" v-model="draft" @focus="queueOpen=false" rows="1" :placeholder="t('mobile.chat.write')" :aria-label="t('mobile.chat.write')" class="m-composer-input block max-h-36 min-h-11 w-full resize-none bg-transparent px-3 pt-3 pb-1 leading-6 outline-none field-sizing-content placeholder:text-muted-foreground" @keydown.ctrl.enter.prevent="submit" />
           <div class="flex items-center justify-between gap-1 p-1.5">
-            <label :title="t('remote.image')" class="inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors focus-within:ring-3 focus-within:ring-ring/50 active:bg-muted">
+            <Button v-if="image" type="button" variant="secondary" class="size-11 text-primary" :aria-label="t('mobile.chat.remove')" @click="image=null"><PaperclipIcon /><XIcon /></Button>
+            <label v-else :title="t('remote.image')" class="inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors focus-within:ring-3 focus-within:ring-ring/50 active:bg-muted">
               <PaperclipIcon class="size-5" /><input type="file" class="sr-only" :aria-label="t('remote.image')" accept="image/png,image/jpeg,image/webp,image/gif" @change="pick" />
             </label>
             <Button v-if="phone?.canDictate.value" type="button" variant="ghost" size="icon-lg" class="size-11" :class="dictating==='recording' ? 'text-destructive' : 'text-muted-foreground'"
@@ -193,8 +238,14 @@ function effort(e:Event){
               <Loader2Icon v-if="dictating==='transcribing'" class="size-5 animate-spin" /><SquareIcon v-else-if="dictating==='recording'" class="fill-current" /><MicIcon v-else class="size-5" />
             </Button>
             <Button v-if="dictating==='recording'" type="button" variant="ghost" size="icon-lg" class="size-11 text-muted-foreground" :aria-label="t('mobile.chat.cancelDictation')" @click="phone?.dictation.cancel()"><XIcon /></Button>
-            <span class="min-w-0 flex-1 truncate text-xs text-muted-foreground" role="status">{{ dictating==='recording' ? t('mobile.voice.recording',{seconds:phone?.dictation.elapsed.value??0,max:phone?.dictation.limit??0}) : dictating==='transcribing' ? t('mobile.voice.transcribing') : '' }}</span>
-            <Button type="submit" size="icon-lg" class="size-11 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90" :disabled="!enabled || dictating!=='idle' || (!draft.trim()&&!image)" :aria-label="t(busy?'remote.queue':'remote.send')">
+            <span v-if="dictating!=='idle'" class="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground" role="status">
+              <template v-if="dictating==='recording'"><MobileLevel /><span class="shrink-0 tabular-nums" :aria-label="t('mobile.chat.record')">{{ phone?.dictation.elapsed.value }}/{{ phone?.dictation.limit }} s</span></template>
+              <span v-else class="truncate">{{ t('mobile.voice.transcribing') }}</span>
+            </span>
+            <div v-else class="flex min-w-0 flex-1 justify-end">
+              <MobileModel :info="info" :level="state?.level" :busy="busy" :disabled="!enabled" :supported="modelSwitch" :catalogue="phoneCatalogue" :change="changePhoneModel" @effort="effort" />
+            </div>
+            <Button type="submit" size="icon-lg" class="size-11 rounded-full bg-primary text-primary-foreground hover:bg-primary/90" :disabled="!enabled || dictating!=='idle' || (!draft.trim()&&!image)" :aria-label="t(busy?'remote.queue':'remote.send')">
               <ArrowUpIcon class="size-5" />
             </Button>
           </div>
