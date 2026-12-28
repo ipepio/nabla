@@ -8,6 +8,8 @@ export type RemoteScope = 'read' | 'control';
 export interface RemotePeer {
   peerId: string; name: string; platform: string; scope: RemoteScope;
   pairedAt: number; lastSeenAt: number;
+  /** Local inbound configuration only, never part of a remote response. */
+  workspaceRoots?: {id:string; path:string; identity:string}[];
 }
 export interface RemoteStatus {
   nodeId: string | null;
@@ -18,6 +20,7 @@ export interface RemoteStatus {
 export interface RemoteOffer { code: string; expiresAt: number; qr: string }
 export interface RemoteTarget { workspaceId: number; sessionId: number }
 export interface RemoteQuestion {
+  allowCustom?: boolean;
   id: string; method: string; title: string; message: string | null; options: string[]; placeholder: string | null;
 }
 export interface RemoteJob {
@@ -67,8 +70,16 @@ export interface RemoteRunDetail {
   questions: RemoteQuestion[];
   expiresAt: number | null;
 }
+export type RemoteFolderChange = {kind:'share';path:string} | {kind:'remove';id:string};
+export interface RemoteFolderPage {
+  folders: {name:string;id?:string}[];
+  nextOffset: number | null;
+  truncated: boolean;
+}
 export interface RemoteMethods {
-  'host.info': [null, {name:string; scope:RemoteScope; version:number; tasks?:boolean}];
+  'host.info': [null, {name:string; scope:RemoteScope; version:number; tasks?:boolean; modelSwitch?:boolean; workspacePicker?:boolean; workspaceAccess?:boolean}];
+  'workspaces.folders': [{rootId:string|null;parts:string[];offset:number}, RemoteFolderPage];
+  'workspaces.openFolder': [{rootId:string;parts:string[]}, {id:number;name:string}];
   'tasks.list': [{workspaceId:number; before:string|null}, RemoteBoard];
   'tasks.historyPage': [{workspaceId:number; runId:string; before:HistoryCursor|null}, RemoteRunDetail];
   'tasks.run': [{workspaceId:number;taskId:string;revision:number;requestId:string}, RemoteRun];
@@ -504,6 +515,13 @@ export interface AppSettings {
    */
   suggestNextPrompt: boolean;
   /**
+   * Mirrors `Settings.suggest_next_prompt_model`: optional `provider/model`
+   * used for AI follow-up suggestions across both Pi and ACP sessions.
+   * Absent or `null` inherits the Pi session's model (or native ACP
+   * `prompt_suggestions_update` where supported).
+   */
+  suggestNextPromptModel?: string | null;
+  /**
    * Mirrors `Settings.predictiveText`: local inline composer completions while
    * typing. Rust defaults it to `true`, so an absent field keeps the feature on.
    */
@@ -521,6 +539,7 @@ export interface AcpPreferences {
 }
 
 /** Device only; never transmitted to a linked workstation. */
+export interface MobilePosition { peerId: string; workspaceId: number }
 export interface MobileSettings {
   language: "system" | "es" | "en";
   theme: "system" | "light" | "dark";
@@ -1092,7 +1111,15 @@ export interface ShellOutputEvent {
 export interface TerminalTargetRequest {
   requestId: string;
   intent: "list" | "read" | "open" | "write";
+  /** The terminal shell session id named by the tool call. */
   sessionId: string | null;
+  /**
+   * Nabla session whose drawer owns the terminal, when the caller was
+   * attributed. `null` keeps the legacy active-drawer resolution.
+   */
+  drawerSessionId: string | null;
+  /** That session's workspace snapshot, for resolving a background drawer. */
+  workspace: WorkspaceInfo | null;
 }
 
 export interface TerminalTargetReply {
@@ -1238,6 +1265,27 @@ export interface EmbedPopupTab {
   viewId: string;
   /** The page tab that opened it. Closing the popup returns to it. */
   openerId: string;
+}
+
+/**
+ * Payload of the drawer events an agent's MCP call emits. `sessionId` names the
+ * Nabla session that owns the call, and `workspace` is its workspace snapshot:
+ * `null` for an unattributed call (CLI/ACP/legacy), which keeps the previously
+ * visible drawer behaviour. A known session's event is applied to its own
+ * drawer and never to the one currently on screen.
+ */
+export interface AgentDrawerTarget {
+  sessionId: string | null;
+  workspace: WorkspaceInfo | null;
+}
+
+export interface AgentDocOpenEvent extends AgentDrawerTarget {
+  path: string;
+}
+
+export interface AgentDrawerToolEvent extends AgentDrawerTarget {
+  tool: string;
+  path?: string | null;
 }
 
 // ── the app's own MCP endpoint (T3 of `odd/tasks/webview-control.md`) ───────

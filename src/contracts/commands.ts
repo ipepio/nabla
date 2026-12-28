@@ -14,12 +14,17 @@ export * from "./requests.ts";
 import type {
   AcpAgentStatus,
   RemoteEvent, RemoteJob, RemoteMethods, RemoteOffer, RemoteScope, RemoteStatus,
+  AgentDocOpenEvent,
+  AgentDrawerTarget,
+  AgentDrawerToolEvent,
   AgentsConfig,
   DocumentRead,
   AppSettings,
   CustomAcpAgentDraft,
   CustomVoiceModelDraft,
   MobileSettings,
+  MobilePosition,
+  RemoteFolderChange,
   EmbedNavEvent,
   EmbedPopupTab,
   FileAttachment,
@@ -95,6 +100,10 @@ export const saveMobileSettings = (settings: MobileSettings) =>
   invoke<void>('save_mobile_settings', { settings });
 export const mobileAuthenticate = () => invoke<void>('mobile_authenticate');
 export const mobileNotify = () => invoke<void>('mobile_notify');
+export const mobileHaptic = () => invoke<void>('mobile_haptic').catch(() => {});
+export const mobileLevel = () => invoke<number>('mobile_level');
+export const mobilePosition = (position?: MobilePosition | null) =>
+  invoke<MobilePosition | null>('mobile_position', {save: position !== undefined, position: position ?? null});
 
 export const remoteStatus = () => invoke<RemoteStatus>('remote_client', {action:{kind:'status'}});
 export const remoteResume = () => invoke<void>('remote_client', {action:{kind:'resume'}});
@@ -104,6 +113,8 @@ export const remoteConfigure = (enabled:boolean,name:string,relay:string|null) =
 export const remoteOffer = () => invoke<RemoteOffer>('remote_offer');
 export const remoteDecide = (requestId:string,scope:RemoteScope|null) => invoke<void>('remote_decide',{requestId,scope});
 export const remoteGrant = (peerId:string,scope:RemoteScope|null) => invoke<void>('remote_grant',{peerId,scope});
+export const remoteWorkspaceFolder = (peerId:string,change:RemoteFolderChange) =>
+  invoke<void>('remote_workspace_folder',{peerId,change});
 export const remoteTake = (id:string) => invoke<RemoteJob|null>('remote_take',{id});
 export const remoteReply = (id:string,reply:unknown) => invoke<void>('remote_reply',{id,reply});
 export const onRemoteJob = (f:(id:string)=>void) => listen<string>('remote-job',({payload})=>f(payload));
@@ -785,6 +796,20 @@ export function acpSetAgentEnabled(
   });
 }
 
+export function acpRefreshModels(agentId?: string | null): Promise<boolean> {
+  return invoke<boolean>("acp_refresh_models", {
+    agentId: agentId ?? null,
+  });
+}
+
+export async function subscribeAcpCatalogUpdated(
+  handler: () => void,
+): Promise<() => void> {
+  return listen("acp-catalog-updated", () => {
+    handler();
+  });
+}
+
 export function acpSetAgentExtraArgs(
   agentId: string,
   extraArgs: string[],
@@ -1411,8 +1436,18 @@ export function embedCreate(
   width: number,
   height: number,
   url: string | null = null,
+  sessionId: string | null = null,
+  hidden = false,
 ): Promise<string> {
-  return invoke<string>("embed_create", { x, y, width, height, url });
+  return invoke<string>("embed_create", {
+    x,
+    y,
+    width,
+    height,
+    url,
+    sessionId,
+    hidden,
+  });
 }
 
 /**
@@ -1523,10 +1558,10 @@ export async function subscribeEmbedPopup(
  * function: call it on unmount or it keeps receiving events after teardown.
  */
 export async function subscribeEmbedNeedView(
-  handler: () => void,
+  handler: (payload: AgentDrawerTarget) => void,
 ): Promise<() => void> {
-  return listen("embed-need-view", () => {
-    handler();
+  return listen<AgentDrawerTarget>("embed-need-view", ({ payload }) => {
+    handler(payload);
   });
 }
 
@@ -1633,9 +1668,16 @@ export function docCreateTemp(): Promise<string> {
   return invoke<string>("doc_create_temp");
 }
 
-/** Reports the currently open Markdown document to Rust so agents can read it via `get_open_document`. */
-export function docSetActive(path: string | null): Promise<void> {
-  return invoke<void>("doc_set_active", { path });
+/**
+ * Reports the Markdown document currently open in one Document pane to Rust so
+ * the session that owns it can read it via `get_open_document`. The session id
+ * scopes the report; `null` is the session-less workspace drawer.
+ */
+export function docSetActive(
+  path: string | null,
+  sessionId: string | null = null,
+): Promise<void> {
+  return invoke<void>("doc_set_active", { path, sessionId });
 }
 
 /** Exports a Markdown file to `.docx` (embedding local PNG/JPEG images). */
@@ -1689,18 +1731,18 @@ export async function pickSaveDocxFile(
 
 /** Subscribes to `doc-open` events emitted when an agent opens/exports a doc. */
 export async function subscribeDocOpen(
-  handler: (payload: { path: string }) => void,
+  handler: (payload: AgentDocOpenEvent) => void,
 ): Promise<() => void> {
-  return listen<{ path: string }>("doc-open", ({ payload }) => {
+  return listen<AgentDocOpenEvent>("doc-open", ({ payload }) => {
     handler(payload);
   });
 }
 
 /** Subscribes to `drawer-open-tool` events emitted when an agent opens a drawer tool. */
 export async function subscribeDrawerOpenTool(
-  handler: (payload: { tool: string; path?: string | null }) => void,
+  handler: (payload: AgentDrawerToolEvent) => void,
 ): Promise<() => void> {
-  return listen<{ tool: string; path?: string | null }>("drawer-open-tool", ({ payload }) => {
+  return listen<AgentDrawerToolEvent>("drawer-open-tool", ({ payload }) => {
     handler(payload);
   });
 }

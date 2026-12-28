@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import PeerLinks from '../remote/PeerLinks.vue';
 import SettingsSwitch from './SettingsSwitch.vue';
+import RemoteFoldersPolicy from './RemoteFoldersPolicy.vue';
 import { remoteConfigure, remoteOffer, remoteDecide, remoteGrant } from '@/contracts/commands';
 import type { RemoteOffer, RemoteScope } from '@/contracts/types';
 import { t } from '@/lib/i18n';
@@ -86,6 +87,7 @@ function decide(requestId:string,grant:RemoteScope|null) {
             <Button v-for="level in (['read','control'] as const)" :key="level" size="sm" :variant="peer.scope===level?'default':'outline'" :disabled="busy || !status.config.hostEnabled || peer.scope===level" @click="run(()=>remoteGrant(peer.peerId,level))">{{t(`remote.${level}`)}}</Button>
             <Button size="sm" variant="destructive" :disabled="busy" @click="run(()=>remoteGrant(peer.peerId,null))">{{t('remote.revoke')}}</Button>
           </div>
+          <RemoteFoldersPolicy v-if="peer.scope==='control'" :peer="peer" :enabled="status.config.hostEnabled" :disabled="busy" @changed="refresh" />
         </div>
       </section>
       <PeerLinks :status="status" @changed="refresh" />
