@@ -82,7 +82,7 @@ pub(crate) async fn list_pending_requests(
                 is_task: row.is_task(),
                 session_title: row.title,
                 session_id: row.id.to_string(),
-                permission: method == "confirm",
+                permission: method == "confirm" || method == "local_admin",
                 title: title.unwrap_or_default().chars().take(180).collect(),
                 expires_at,
             });

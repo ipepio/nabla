@@ -12,7 +12,7 @@ use crate::settings;
 use crate::store::{SessionNew, Store};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Manager, State};
 
 /// Stem of the session file for one start: `<workspace>-<ts>`.
 /// S7: the index row is keyed by the resulting `.jsonl` path, so the stem must
@@ -100,14 +100,15 @@ impl SessionSpawn {
                         &pair.model,
                         self.thinking.as_deref(),
                     );
-                    let _ = acp.spawn_session(
-                        &self.key,
+                    let _ = acp.spawn_session(crate::acp::AcpSpawnRequest {
+                        session_key: &self.key,
                         agent_id,
-                        &wire_model,
-                        &self.workspace_path,
-                        self.pi_session_path.clone(),
-                        self.mcp.as_ref(),
-                    );
+                        model_id: &wire_model,
+                        effort: self.thinking.as_deref(),
+                        cwd: &self.workspace_path,
+                        transcript_path: self.pi_session_path.clone(),
+                        mcp: self.mcp.as_ref(),
+                    });
                 }
                 return;
             }
@@ -333,7 +334,7 @@ pub async fn start_session(
 /// answered.
 #[tauri::command]
 pub fn answer_ui_request(
-    app: tauri::AppHandle,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
     tasks: State<'_, crate::tasks::Service>,
     workspace_id: i64,
@@ -346,14 +347,24 @@ pub fn answer_ui_request(
         return Err("question id is empty".to_string());
     }
     let key = session_id.to_string();
-    if row.is_task() {
+    let app = webview.app_handle();
+    if request_id.starts_with(crate::privilege::chat::PREFIX) {
+        if webview.label() != "main" || row.is_task() || row.parent_session_id.is_some() {
+            return Err("Local chat approval required".into());
+        }
+        app.state::<crate::privilege::chat::Pending>()
+            .answer(session_id, &request_id, &answer)?;
+    } else if row.is_task() {
         super::tasks::host(&tasks)?.answer(session_id, &request_id, &answer)?;
     } else if state.acp.has_session(&key) {
         state.acp.answer_ui_request(&key, &request_id, &answer)?;
     } else {
-        state.runtime.answer_ui_request(&key, &request_id, &answer).map_err(display_err)?;
+        state
+            .runtime
+            .answer_ui_request(&key, &request_id, &answer)
+            .map_err(display_err)?;
     }
-    crate::requests::settle(&app, session_id, Some(&request_id));
+    crate::requests::settle(app, session_id, Some(&request_id));
     Ok(())
 }
 
@@ -365,15 +376,16 @@ pub fn answer_ui_request(
 /// wait and its bound live in `ProcessManager::abort_and_wait`).
 #[tauri::command]
 pub async fn stop_session(
+    pending: State<'_, crate::privilege::chat::Pending>,
     state: State<'_, AppState>,
     workspace_id: i64,
     session_id: i64,
 ) -> Result<(), String> {
-    let store = state.store.clone();
+    ensure_session_in_workspace(&state.store, workspace_id, session_id)?;
+    pending.cancel(session_id);
     let acp = state.acp.clone();
     let runtime = state.runtime.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_session_in_workspace(&store, workspace_id, session_id)?;
         let key = session_id.to_string();
         if acp.has_session(&key) {
             return acp.cancel_turn(&key);
@@ -531,10 +543,16 @@ pub async fn delete_session(state: State<'_, AppState>, session_id: i64) -> Resu
     let store = state.store.clone();
     let runtime = state.runtime.clone();
     let acp = state.acp.clone();
+    let embeds = state.embeds.clone();
+    let active_document_path = Arc::clone(&state.active_document_path);
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        acp.stop_session(&session_id.to_string());
-        delete_session_core(&store, &runtime, &data_dir, session_id)
+        let key = session_id.to_string();
+        acp.stop_session(&key);
+        let removed = delete_session_core(&store, &runtime, &data_dir, session_id)?;
+        lock(&active_document_path).remove(&key);
+        embeds.forget_owner(&key);
+        Ok(removed)
     })
     .await
     .map_err(|err| format!("delete_session task failed: {err}"))?

@@ -106,6 +106,7 @@ pub(crate) fn observe(app: &AppHandle, key: &str, event: &AgentEvent) {
             ..
         } => {
             if let Ok(id) = key.parse() {
+                app.state::<crate::privilege::chat::Pending>().cancel(id);
                 settle(app, id, None);
             }
         }
@@ -198,7 +199,7 @@ fn notify(app: &AppHandle, ticket: String) {
     let Some(entry) = app.state::<Inbox>().lock().lookup(&ticket).cloned() else {
         return;
     };
-    let permission = matches!(entry.question, AgentEvent::ExtensionUiRequest { ref method, .. } if method == "confirm");
+    let permission = matches!(entry.question, AgentEvent::ExtensionUiRequest { ref method, .. } if method == "confirm" || method == "local_admin");
     let es = prefs.language.starts_with("es");
     let body = match (es, permission) {
         (true, true) => "Una sesión necesita tu autorización.",

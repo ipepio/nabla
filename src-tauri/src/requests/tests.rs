@@ -6,6 +6,7 @@ fn question(id: &str) -> AgentEvent {
         method: "confirm".into(),
         title: Some("Review".into()),
         message: Some("a private command".into()),
+        allow_custom: false,
         options: None,
         placeholder: None,
     }
