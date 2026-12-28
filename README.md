@@ -4,14 +4,15 @@ A desktop harness for coding agents built on [Pi](https://github.com/earendil-wo
 a Tauri v2 host in Rust, a Vue 3 + Tailwind webview, and one headless `pi` process per
 session that the host owns, supervises and kills with the app.
 
-Early, fast-moving, and honest about it: version 0.1.0, macOS only for now, no signed
-builds.
+Get the [latest release](https://github.com/ipepio/nabla/releases/latest) for Windows,
+Linux or macOS Apple silicon. The optional [iPhone client](#linked-devices-experimental)
+requires re-signing with your own provisioning profile. Desktop installers bundle Pi.
 
 ## Requirements
 
 | Tool | Version | Notes |
 | --- | --- | --- |
-| macOS | 13+ | the only platform exercised so far. Linux/Windows are untested |
+| macOS | 13+ | Apple silicon for the packaged DMG; Xcode is required for iOS |
 | [Node.js](https://nodejs.org) | 22+ | Vite and the Tauri CLI |
 | [Rust](https://rustup.rs) | 1.85+ | the crate uses edition 2024 |
 | [pnpm](https://pnpm.io) | 12+ | the only package manager this repo uses |
@@ -29,7 +30,7 @@ pi --version
 
 ```bash
 corepack enable        # ships with Node 22+
-git clone git@github.com:nabla-agent/nabla.git
+git clone https://github.com/ipepio/nabla.git
 cd nabla
 pnpm install
 pnpm tauri dev
@@ -217,7 +218,7 @@ Nabla stays local unless you opt in. In **Settings → Linked devices**, enable 
 - To revoke an incoming device, use **Revoke** on the workstation. **Unlink** on a client forgets an outgoing connection. Neither action rolls back actions already accepted on the workstation. Keep the workstation awake and Nabla open. Closing a client does not stop the workstation agent.
 - Iroh handles encrypted QUIC connections, discovery and fallback relays. Public discovery/relay services can observe connection metadata. An optional HTTPS relay replaces the default relay map, not the discovery service. A network that blocks both routes can prevent access. The identity key and paired device grants live in `remote-identity.key` and `paired-devices.json` under app data. Keep both private; never share them between machines.
 
-**Development:** run `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked`, `node --test tests/`, `npm run build` and `npm run build:mobile`. The workspace lockfile is `Cargo.lock`; desktop artifacts still land in `src-tauri/target`. The iOS workflow (`.github/workflows/ios.yml`) generates the Xcode project on macOS and targets an **unsigned** IPA. A stock iPhone requires signing before installation. Use a personal provisioning profile with a compatible signing tool and renew it before expiry. No push or continuous background execution is promised.
+**Development:** run `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked`, `node --test tests/`, `npm run build` and `npm run build:mobile`. The workspace lockfile is `Cargo.lock`; desktop artifacts still land in `src-tauri/target`. The iOS workflow (`.github/workflows/ios.yml`) generates the Xcode project on macOS, builds without Apple credentials and packages an **ad-hoc IPA for re-signing**. A stock iPhone requires signing before installation. Use a personal provisioning profile with a compatible signing tool and renew it before expiry. No push or continuous background execution is promised.
 
 **Manual acceptance:** use disposable profiles on two machines, pair with read access, verify a control call is denied, upgrade on the host, then start a test chat. Compare the stream, approve one ordinary question, disconnect during a turn, reconnect and check history and queue without repeating the send. Revoke during streaming and verify reconnection fails. Repeat on a physical iPhone, including camera permission denial, switching Wi-Fi to cellular, locking/unlocking and a workstation restart. Check multicast discovery separately from relay reachability: Apple may restrict raw multicast on a free profile.
 
@@ -311,14 +312,14 @@ native view is ready. These diagnostics are not a release logging feature.
 ## Build a desktop app
 
 ```bash
-pnpm tauri build
+pnpm run tauri:build:standalone
+# On Apple silicon, build and verify the ad-hoc signed disk image instead:
+pnpm run tauri:build:macos-dmg
 ```
 
-The bundle lands in `src-tauri/target/release/bundle/`. It is **unsigned and
-unnotarized**, so macOS will refuse it on first launch: right-click → Open, or
-`xattr -dr com.apple.quarantine /Applications/Nabla.app`. Sharing a `.dmg` with testers
-means they will each meet Gatekeeper; telling them the incantation in advance saves the
-confusion.
+Bundles land in `src-tauri/target/release/bundle/`. The macOS application has an
+ad-hoc signature, not Apple notarization. Verify your download against the release's
+`SHA256SUMS` before opening it.
 
 ## What to try, and what will bite you
 
@@ -329,8 +330,8 @@ attachments; delegate to a subagent and watch its session appear nested under th
 chat that started it; open that child and watch it work, read-only; stop the parent and
 see the children die with it; ask the agent to drive the embedded browser pane.
 
-Known for now: a session's changes to the subagent master switch need a fresh session;
-the app is macOS-only and has no auto-update.
+Changes to the subagent master switch need a fresh session. Desktop updates use
+GitHub Releases; the sideloaded iPhone client must be re-signed separately.
 
 ### Built-in capabilities
 

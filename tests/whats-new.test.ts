@@ -95,6 +95,13 @@ test("the release version agrees across npm, Tauri, Cargo, AppStream and the bun
   const read = (file: string) => readFileSync(path.join(root, file), "utf8");
   const { version } = JSON.parse(read("package.json"));
   assert.equal(JSON.parse(read("src-tauri/tauri.conf.json")).version, version);
+  const mobile = JSON.parse(read("mobile/src-tauri/tauri.conf.json"));
+  assert.equal(mobile.version, version);
+  assert.equal(mobile.identifier, 'com.ipepio.nabla.mobile');
+  assert.ok(Number(mobile.bundle.iOS.bundleVersion) > 4);
+  for (const manifest of ['mobile/src-tauri/Cargo.toml', 'Cargo.lock']) {
+    assert.equal(read(manifest).match(/name = "nabla-mobile"\nversion = "([^"]+)"/)?.[1], version);
+  }
   for (const manifest of ["src-tauri/Cargo.toml", "Cargo.lock"]) {
     assert.equal(read(manifest).match(/name = "nabla"\nversion = "([^"]+)"/)?.[1], version);
   }

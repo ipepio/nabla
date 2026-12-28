@@ -51,8 +51,8 @@ export function releaseNotesMarkdown(notes, locale = "en") {
     locale === "es" ? "## Instaladores" : "## Installers",
     "",
     locale === "es"
-      ? "Los paquetes incluyen Node 22 y Pi. El flujo de publicación genera instaladores para Windows (.exe) y Linux x86_64 (.deb, .AppImage y Arch .pkg.tar.zst). En Arch, la instalación manual utiliza `sudo pacman -U` con el paquete verificado. El DMG para macOS Apple silicon se genera por separado y solo está disponible si aparece entre los archivos adjuntos."
-      : "Standalone packages include Node 22 and Pi. The release workflow builds Windows (.exe) and Linux x86_64 (.deb, .AppImage and Arch .pkg.tar.zst) installers. Manual Arch installs use `sudo pacman -U` on the verified package. The macOS Apple silicon DMG is built separately and is only available if listed in the assets.",
+      ? "- Escritorio: Windows x64 (.exe), Linux x86_64 (.deb, .AppImage y Arch .pkg.tar.zst) y macOS Apple silicon (.dmg, sin notarizar). Incluyen Node 22 y Pi. En Arch, usa `sudo pacman -U` con el paquete verificado.\n- iPhone: debes volver a firmar la .ipa con un perfil de aprovisionamiento compatible antes de instalarla. No es una distribución de App Store ni TestFlight.\n- Verifica el SHA-256 de los archivos con `SHA256SUMS` antes de instalarlos."
+      : "- Desktop: Windows x64 (.exe), Linux x86_64 (.deb, .AppImage and Arch .pkg.tar.zst) and macOS Apple silicon (.dmg, not notarized). These include Node 22 and Pi. On Arch, use `sudo pacman -U` on the verified package.\n- iPhone: re-sign the .ipa with a compatible provisioning profile before installing it. This is not an App Store or TestFlight build.\n- Verify the SHA-256 digests in `SHA256SUMS` before installation.",
     "",
   );
   return lines.join("\n");

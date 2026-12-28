@@ -19,8 +19,12 @@ test("renders the same release notes in English and Spanish", () => {
   const en = releaseNotesMarkdown(notes, "en");
   const es = releaseNotesMarkdown(notes, "es");
   assert.ok(en.startsWith(`# Nabla ${version}\n`));
-  assert.match(es, /^## Contexto y memoria del espacio de trabajo$/m);
-  assert.match(en, /^## Context and workspace memory$/m);
+  for (const section of notes.sections) {
+    assert.ok(es.includes(`## ${section.title.es}\n`));
+    assert.ok(en.includes(`## ${section.title.en}\n`));
+  }
+  assert.match(en, /iPhone.*\.ipa/i);
+  assert.match(es, /volver a firmar/i);
   assert.match(es, /sudo pacman -U/);
   assert.match(en, /sha256|SHA-256/);
   assert.ok(en.includes(notes.sections[0].items.en[0]));
@@ -47,7 +51,8 @@ test("the CLI writes a validated Markdown release body", () => {
     assert.equal(result.status, 0, result.stderr);
     const body = readFileSync(out, "utf8");
     assert.ok(body.startsWith(`# Nabla ${version}\n`));
-    assert.match(body, /## Terminal and administrator approval/);
+    assert.equal(body, releaseNotesMarkdown(notes, 'en'));
+    assert.match(body, /## Workspace Tasks/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1,0 +1,67 @@
+{
+  "version": "0.6.0",
+  "date": "2026-12-28",
+  "title": { "en": "Nabla 0.6.0", "es": "Nabla 0.6.0" },
+  "summary": {
+    "en": "Schedule work on your computer and follow it from an iPhone or another desktop. Sessions and agents stay on the workstation.",
+    "es": "Programa tareas en tu ordenador y sigue su ejecución desde el iPhone u otro equipo. Las sesiones y los agentes permanecen en el ordenador anfitrión."
+  },
+  "sections": [
+    {
+      "id": "tasks",
+      "title": { "en": "Workspace Tasks", "es": "Tareas del espacio de trabajo" },
+      "items": {
+        "en": [
+          "Review task proposals in chat, choose a schedule and tool permissions, and inspect run history and results. The workstation must be awake with Nabla running.",
+          "Open pending requests across conversations and tasks. A linked controller can run saved tasks, pause schedules, cancel runs and answer eligible questions. Editing and reactivating schedules stay local."
+        ],
+        "es": [
+          "Revisa propuestas en el chat, elige el horario y los permisos de las herramientas y consulta el historial y los resultados. El ordenador debe estar despierto con Nabla en ejecución.",
+          "Consulta las solicitudes pendientes de chats y tareas. Con permiso de control puedes ejecutar tareas guardadas, pausar horarios, cancelar ejecuciones y responder preguntas desde otro dispositivo. La edición y la reactivación siguen siendo locales."
+        ]
+      }
+    },
+    {
+      "id": "devices",
+      "title": { "en": "Linked devices", "es": "Dispositivos vinculados" },
+      "items": {
+        "en": [
+          "Update both devices. In Settings → Linked devices, enable hosting and pair with a one-use code or QR. Hosting is off by default. Read access covers all workspaces. Encrypted connections may use external discovery and relays that see network metadata.",
+          "Grant Control only to trusted devices. Changing the session model requires confirmation from the workstation. Opening new workspaces also requires a separate folder grant for that device. Removing the grant does not remove existing workspaces."
+        ],
+        "es": [
+          "Actualiza ambos dispositivos. En Ajustes → Dispositivos vinculados, activa las conexiones y vincula mediante un código de un solo uso o QR. Por defecto está desactivado. La lectura abarca todos los espacios. Las conexiones cifradas pueden usar servicios externos que ven metadatos de red.",
+          "Concede Control solo a dispositivos de confianza. El equipo confirma el cambio de modelo de la sesión. Para abrir nuevos espacios, autoriza además una carpeta para ese dispositivo. Retirar el permiso no elimina los espacios ya abiertos."
+        ]
+      }
+    },
+    {
+      "id": "phone",
+      "title": { "en": "iPhone and local voice", "es": "iPhone y voz local" },
+      "items": {
+        "en": [
+          "The iPhone client requires iOS 16 or later. Set its language, theme, text size and app lock independently. Closing the client does not stop work on the host.",
+          "Download optional dictation and reading models on the phone. Search voices, preview installed packs and manage storage. Review dictated text before sending."
+        ],
+        "es": [
+          "El cliente para iPhone requiere iOS 16 o posterior. Configura idioma, tema, tamaño del texto y bloqueo de forma independiente. Cerrar el cliente no interrumpe el trabajo en el ordenador.",
+          "Descarga modelos opcionales de dictado y lectura en el móvil. Busca voces, prueba las instaladas y gestiona el almacenamiento. Revisa el texto dictado antes de enviarlo."
+        ]
+      }
+    },
+    {
+      "id": "chat",
+      "title": { "en": "Chat, tools and permissions", "es": "Chat, herramientas y permisos" },
+      "items": {
+        "en": [
+          "Choose Other answer to write an alternative without cancelling the turn. Administrator requests show the command in the originating local chat. Only enter passwords in the operating system's own window.",
+          "Browser, document and terminal views follow their conversation. ACP discovery, model selection and optional follow-up suggestions now respect session and provider preferences."
+        ],
+        "es": [
+          "Elige Otra respuesta para escribir una alternativa sin cancelar el turno. Las solicitudes de administrador muestran el comando en el chat local de origen. Introduce las contraseñas solo en la ventana del sistema operativo.",
+          "El navegador, el documento y el terminal siguen a su conversación. La detección de agentes ACP, el selector de modelos y las sugerencias opcionales respetan las preferencias de sesión y proveedor."
+        ]
+      }
+    }
+  ]
+}
