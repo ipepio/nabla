@@ -13,11 +13,15 @@ import WhatsNewDialog from "./components/WhatsNewDialog.vue";
 import ResizableAside from "./components/ResizableAside.vue";
 import ToolTabs from "./components/tools/ToolTabs.vue";
 import {
+  applyDock,
   openDirectoryInDrawer,
   openDocumentInDrawer,
   openDrawer,
   openFileInDrawer,
   openTool,
+  requestBrowserView,
+  tabById,
+  tabPanes,
 } from "./components/tools/dock";
 import { Button } from "./components/ui/button";
 import { SidebarInset, SidebarProvider } from "./components/ui/sidebar";
@@ -35,7 +39,12 @@ import {
   replyTerminalTarget,
   subscribeEmbedNeedView,
 } from "./contracts/commands";
-import type { SessionSummary, TerminalTargetRequest, WorkspaceInfo } from "./contracts/types";
+import type {
+  AgentDrawerTarget,
+  SessionSummary,
+  TerminalTargetRequest,
+  WorkspaceInfo,
+} from "./contracts/types";
 import { resolveTerminal } from "./components/tools/terminal-target";
 import { setWebviewZoom } from "./contracts/window";
 import { getAppVersion } from "./contracts/app";
@@ -101,8 +110,9 @@ const { open: inboxOpen, items: pendingRequests, show: showInbox, busy: inboxBus
   activeWorkspace.value = workspace;
 });
 // Right tools drawer (S6): visibility follows the selected chat (issues #2/#3),
-// while the tabs inside it stay workspace-scoped in `dock.ts`. A chat that never
-// wrote a value is closed, so opening it in one chat never covers another. The
+// and the tabs inside it are keyed to that same session in `dock.ts`, so an
+// agent's drawer calls land in its own chat's drawer. A chat that never wrote a
+// value is closed, so opening it in one chat never covers another. The
 // no-session fallback is separate on purpose: opening the drawer in the empty
 // shell must not make the first chat selected afterwards start open. Every write
 // goes through this writable computed, including the template's assignments.
@@ -140,6 +150,29 @@ watch(
   toolsOpen,
   (open) => {
     if (open) toolsLoaded.value = true;
+  },
+  { immediate: true },
+);
+
+/** Who an agent drawer event belongs to: a known session or the visible fallback. */
+type DrawerTarget = AgentDrawerTarget;
+
+/** Whether an agent event addresses the drawer currently on screen. */
+function isActiveDrawerTarget(target: DrawerTarget): boolean {
+  return target.sessionId === null || target.sessionId === drawerSessionId.value;
+}
+
+// The dock follows the selected chat's own drawer. Applying it here (not only
+// in the mounted host) keeps active-dock writes correct even before the drawer
+// has ever been opened and mounted.
+watch(
+  [
+    () => activeWorkspace.value?.path ?? null,
+    () => drawerSessionId.value,
+    () => enabledTools.value.join(","),
+  ],
+  () => {
+    applyDock(activeWorkspace.value, enabledTools.value, drawerSessionId.value);
   },
   { immediate: true },
 );
@@ -195,7 +228,7 @@ provide('openArtifact', openArtifact);
 function toggleDrawer(): void {
   toolsOpen.value = !toolsOpen.value;
   if (toolsOpen.value) {
-    openDrawer(activeWorkspace.value, enabledTools.value);
+    openDrawer(activeWorkspace.value, enabledTools.value, drawerSessionId.value);
   }
 }
 
@@ -205,7 +238,7 @@ watch(
   () => activeWorkspace.value?.path ?? null,
   () => {
     if (toolsOpen.value) {
-      openDrawer(activeWorkspace.value, enabledTools.value);
+      openDrawer(activeWorkspace.value, enabledTools.value, drawerSessionId.value);
     }
   },
 );
@@ -219,32 +252,86 @@ watch(
  * by Rust (S3). Opening AND focusing (S2) is deliberate — the human sees what the
  * agent is doing.
  */
-async function openBrowserPane(): Promise<void> {
+async function openBrowserPane(
+  target: DrawerTarget = { sessionId: null, workspace: null },
+): Promise<void> {
   // S5: the drawer's tools are the human's switches, and Browser is off by
   // default. Nothing is enabled from behind the counter: the tool answers its
   // honest "no view" error instead, which names this very cause.
   if (!isToolEnabled("browser")) return;
 
-  toolsOpen.value = true;
-  // Let the drawer become visible BEFORE building the tab: the pane measures its
-  // own rect on mount, and an element that is still hidden measures nothing.
-  await nextTick();
+  if (isActiveDrawerTarget(target)) {
+    toolsOpen.value = true;
+    // Let the drawer become visible BEFORE building the tab: the pane measures its
+    // own rect on mount, and an element that is still hidden measures nothing.
+    await nextTick();
 
-  // One call, in the dock, does the whole thing: it reconciles the layout for the
-  // workspace the tab is built for (so the reconcile a settling workspace or a
-  // settings list triggers a moment later finds the drawer already current and
-  // cannot wipe the tab), then reveals the existing browser pane or creates it.
-  // That ordering is the fix for the reported bug — the drawer opened with no tab
-  // because this write used to land in a layout the next reconcile discarded.
-  openTool("browser", activeWorkspace.value, enabledTools.value);
+    // Pass `target.sessionId` explicitly so a chat switch during `nextTick()`
+    // still lands the browser tab in the calling session's drawer.
+    const workspace = target.workspace ?? activeWorkspace.value;
+    const tabId = openTool(
+      "browser",
+      workspace,
+      enabledTools.value,
+      target.sessionId ?? undefined,
+    );
+    if (
+      tabId !== null &&
+      target.sessionId !== null &&
+      !isActiveDrawerTarget(target)
+    ) {
+      const pane = tabPanes(tabById(tabId)).find(
+        (instance) => instance.toolId === "browser",
+      );
+      if (pane !== undefined) requestBrowserView(pane.id);
+      toolsOpenBySession.set(target.sessionId, true);
+    }
+    return;
+  }
+
+  // Background session: prepare ITS drawer, never the visible one. The pane is
+  // mounted parked (`v-show`) and creates a hidden 1x1 view so the agent can
+  // drive it; switching to that chat later places and shows the same view.
+  if (target.sessionId === null || target.workspace === null) return;
+  toolsLoaded.value = true;
+  const tabId = openTool(
+    "browser",
+    target.workspace,
+    enabledTools.value,
+    target.sessionId,
+  );
+  if (tabId === null) return;
+  const pane = tabPanes(tabById(tabId)).find((instance) => instance.toolId === "browser");
+  if (pane !== undefined) requestBrowserView(pane.id);
+  toolsOpenBySession.set(target.sessionId, true);
 }
 
 /** Auto-opens the right drawer on the Document tool when an agent opens/exports a doc. */
-async function openDocumentPane(path: string): Promise<void> {
+async function openDocumentPane(
+  path: string,
+  target: DrawerTarget = { sessionId: null, workspace: null },
+): Promise<void> {
   if (!isToolEnabled("document")) return;
-  toolsOpen.value = true;
-  await nextTick();
-  openDocumentInDrawer(path, activeWorkspace.value, enabledTools.value);
+  if (isActiveDrawerTarget(target)) {
+    toolsOpen.value = true;
+    await nextTick();
+    openDocumentInDrawer(
+      path,
+      target.workspace ?? activeWorkspace.value,
+      enabledTools.value,
+      target.sessionId ?? undefined,
+    );
+    if (target.sessionId !== null && !isActiveDrawerTarget(target)) {
+      toolsOpenBySession.set(target.sessionId, true);
+    }
+    return;
+  }
+  // A background session's document lands in its own drawer, without touching
+  // the drawer the human is looking at.
+  if (target.sessionId === null || target.workspace === null) return;
+  toolsLoaded.value = true;
+  openDocumentInDrawer(path, target.workspace, enabledTools.value, target.sessionId);
+  toolsOpenBySession.set(target.sessionId, true);
 }
 
 /** Opens a clicked file/folder path in the right Files drawer (opening the drawer if closed). */
@@ -288,32 +375,65 @@ watch(pendingOpenFileRequest, (req) => {
 });
 
 /** Auto-opens/focuses any enabled tool tab in the right drawer on agent request. */
-async function openDrawerTool(tool: string, path?: string | null): Promise<void> {
+async function openDrawerTool(
+  tool: string,
+  path?: string | null,
+  target: DrawerTarget = { sessionId: null, workspace: null },
+): Promise<void> {
   if (tool === "document") {
-    await openDocumentPane(path ?? "");
+    await openDocumentPane(path ?? "", target);
     return;
   }
   if (tool === "browser") {
-    await openBrowserPane();
+    await openBrowserPane(target);
     return;
   }
   if (tool === "files") {
     if (!isToolEnabled(tool)) return;
-    toolsOpen.value = true;
-    await nextTick();
-    openTool(tool, activeWorkspace.value, enabledTools.value);
+    if (isActiveDrawerTarget(target)) {
+      toolsOpen.value = true;
+      await nextTick();
+      openTool(
+        tool,
+        target.workspace ?? activeWorkspace.value,
+        enabledTools.value,
+        target.sessionId ?? undefined,
+      );
+      if (target.sessionId !== null && !isActiveDrawerTarget(target)) {
+        toolsOpenBySession.set(target.sessionId, true);
+      }
+      return;
+    }
+    if (target.sessionId === null || target.workspace === null) return;
+    toolsLoaded.value = true;
+    openTool(tool, target.workspace, enabledTools.value, target.sessionId);
+    toolsOpenBySession.set(target.sessionId, true);
   }
 }
 
 async function routeTerminal(request: TerminalTargetRequest): Promise<void> {
   const workspace = activeWorkspace.value;
   const chat = drawerSessionId.value;
+  const isBackground =
+    request.drawerSessionId !== null && request.drawerSessionId !== chat;
+  if (isBackground) {
+    // A background session may need its terminal pane mounted to answer.
+    toolsLoaded.value = true;
+  }
   const reply = await resolveTerminal(
     request, workspace, enabledTools.value,
     () => { toolsOpen.value = true; },
     () => !disposed && toolsOpen.value && !paletteOpen.value && isToolEnabled("terminal") &&
       activeWorkspace.value?.id === workspace?.id && drawerSessionId.value === chat,
   ).catch(() => null);
+  if (
+    isBackground &&
+    request.drawerSessionId !== null &&
+    reply?.sessionId &&
+    (request.intent === "open" || request.intent === "write")
+  ) {
+    toolsOpenBySession.set(request.drawerSessionId, true);
+  }
   await replyTerminalTarget(request.requestId, reply).catch(() => false);
 }
 
@@ -414,9 +534,9 @@ onMounted(() => {
 onMounted(async () => {
   document.addEventListener("keydown", onZoomKeydown);
   const [offNeedView, offDocOpen, offDrawerOpenTool, offTerminalTarget] = await Promise.all([
-    subscribeEmbedNeedView(() => void openBrowserPane()),
-    subscribeDocOpen(({ path }) => void openDocumentPane(path)),
-    subscribeDrawerOpenTool(({ tool, path }) => void openDrawerTool(tool, path)),
+    subscribeEmbedNeedView((target) => void openBrowserPane(target)),
+    subscribeDocOpen((event) => void openDocumentPane(event.path, event)),
+    subscribeDrawerOpenTool((event) => void openDrawerTool(event.tool, event.path, event)),
     subscribeTerminalTarget(request => void routeTerminal(request)),
   ]);
   if (disposed) {
@@ -457,6 +577,7 @@ onBeforeUnmount(() => {
       @tasks="showTasks"
       @show-chat="showTasks(null)"
       @select="activeWorkspace = $event; showTasks(null)"
+      @session-deleted="toolsOpenBySession.delete($event)"
     />
 
     <RequestCenter v-if="inboxOpen" :items="pendingRequests" :busy="inboxBusy" :error="inboxError"
@@ -565,7 +686,11 @@ onBeforeUnmount(() => {
             </Tooltip>
           </div>
 
-          <ToolTabs :workspace="activeWorkspace" :visible="toolsOpen && !paletteOpen" />
+          <ToolTabs
+            :workspace="activeWorkspace"
+            :session-id="drawerSessionId"
+            :visible="toolsOpen && !paletteOpen"
+          />
         </ResizableAside>
       </div>
     </SidebarInset>

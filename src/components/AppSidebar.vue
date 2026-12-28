@@ -53,6 +53,11 @@ import {
 } from "@/components/ui/tooltip";
 const RemotePanel = defineAsyncComponent(() => import('@/components/remote/RemotePanel.vue'));
 const remoteOpen = ref(false);
+// Escape inside a question belongs to its own picker (back from a draft,
+// or cancel the question), not to the containing dialog.
+function keepQuestionOpen(event: KeyboardEvent) {
+  if (event.target instanceof Element && event.target.closest('[data-nabla-question]')) event.preventDefault();
+}
 const SettingsDialog = defineAsyncComponent(
   () => import("@/components/settings/SettingsDialog.vue"),
 );
@@ -103,7 +108,7 @@ import {
   openSubagentView,
   syncWorkspaceSubagents,
 } from "@/lib/subagent-store";
-import { forgetWorkspaceDock } from "@/components/tools/dock";
+import { forgetSessionDock, forgetWorkspaceDock } from "@/components/tools/dock";
 import {
   addWorkspace,
   checkForUpdate,
@@ -134,6 +139,7 @@ const emit = defineEmits<{
   tasks: [workspace: WorkspaceInfo];
   requests: [];
   showChat: [];
+  sessionDeleted: [sessionId: string];
 }>();
 
 const workspaces = ref<WorkspaceInfo[]>([]);
@@ -829,6 +835,9 @@ async function handleDeleteSession(
   setSessionActionError(workspace.id, null);
   try {
     await deleteSession(session.id);
+    const id = String(session.id);
+    forgetSessionDock(id);
+    emit("sessionDeleted", id);
     removeSession(session.id);
     await loadSessions(workspace.id);
   } catch (cause) {
@@ -1438,7 +1447,7 @@ onUnmounted(() => {
         <MonitorSmartphoneIcon /><span class="truncate group-data-[collapsible=icon]:hidden">{{ t('remote.title') }}</span>
       </Button>
       <Dialog v-model:open="remoteOpen">
-        <DialogContent class="flex h-[88dvh] w-[94vw] flex-col overflow-hidden p-4 sm:max-w-5xl">
+        <DialogContent class="flex h-[88dvh] w-[94vw] flex-col overflow-hidden p-4 sm:max-w-5xl" @escape-key-down="keepQuestionOpen">
           <DialogTitle class="text-sm">{{ t('remote.title') }}</DialogTitle>
           <DialogDescription class="sr-only">{{ t('remote.help') }}</DialogDescription>
           <RemotePanel v-if="remoteOpen" />

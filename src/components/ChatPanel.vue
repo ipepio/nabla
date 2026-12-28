@@ -24,7 +24,7 @@ import OlderTurnsControl from "@/components/chat/OlderTurnsControl.vue";
 import { useChatSubmission } from "@/components/chat/use-chat-submission";
 import { useNextPrompt } from "@/components/chat/next-prompt";
 import { suggestNextPrompt } from "@/contracts/commands";
-import { nextPromptEnabled } from "@/lib/preferences";
+import { nextPromptEnabled, nextPromptModel } from "@/lib/preferences";
 import { draftKeyFor, usePromptDraft } from "@/components/chat/use-prompt-draft";
 import { formatTranscriptMarkdown } from "@/components/chat/export-markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -47,6 +47,7 @@ import {
   ensureSessionEvents,
   hasEarlierPage,
   queuedCount,
+  sessionPromptSuggestion,
 } from "@/lib/session-store";
 import {
   showReasoning,
@@ -393,25 +394,55 @@ watch(
   },
   { flush: "post" },
 );
-const { text: nextPrompt, state: nextPromptState, retry: retryNextPrompt } = useNextPrompt(
+const { text: aiNextPrompt, state: nextPromptState, retry: retryNextPrompt } = useNextPrompt(
   suggestNextPrompt,
   () => nextPromptEnabled.value,
   () => {
     const current = currentSession.value;
+    const isAcp = providerId.value.startsWith("acp:");
+    const customModel = nextPromptModel.value;
     if (!current || showsSubagentView.value || focusedQuestion.value || agentWorking.value
       || transcriptLoading.value || queuedCount(current.sessionId) || !providerId.value
-      || providerId.value.startsWith("acp:") || !modelId.value) return null;
+      || (isAcp && !customModel) || !modelId.value) return null;
     const answer = transcript.value.findLast(message => message.role !== "tool");
     if (answer?.role !== "assistant" || answer.interruption || !answer.text.trim()) return null;
     const user = transcript.value.findLast(message => message.role === "user" && !message.question);
     if (!user?.text.trim() || user.interruption) return null;
     return {
-      key: JSON.stringify([current.workspaceId, current.sessionId, providerId.value, modelId.value, answer.id]),
+      key: JSON.stringify([
+        current.workspaceId,
+        current.sessionId,
+        providerId.value,
+        modelId.value,
+        customModel ?? "",
+        answer.id,
+      ]),
       workspace: current.workspaceId, session: Number(current.sessionId), user: user.text, answer: answer.text,
     };
   },
   () => prompt.value === "",
 );
+
+const nativeAcpNextPrompt = computed(() => {
+  const current = currentSession.value;
+  if (
+    !nextPromptEnabled.value ||
+    nextPromptModel.value !== null ||
+    !providerId.value.startsWith("acp:") ||
+    prompt.value !== "" ||
+    !current ||
+    showsSubagentView.value ||
+    focusedQuestion.value ||
+    agentWorking.value ||
+    transcriptLoading.value ||
+    queuedCount(current.sessionId) > 0
+  ) {
+    return "";
+  }
+  return sessionPromptSuggestion(current.sessionId) ?? "";
+});
+
+const nextPrompt = computed(() => aiNextPrompt.value || nativeAcpNextPrompt.value);
 
 async function handleSend() {
   // S3 (point 6 of the design): while a question holds the composer slot, absent
