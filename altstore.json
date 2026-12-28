@@ -1,0 +1,38 @@
+{
+  "name": "Nabla",
+  "website": "https://github.com/ipepio/nabla",
+  "iconURL": "https://raw.githubusercontent.com/ipepio/nabla/v0.6.0/src-tauri/icons/icon.png",
+  "apps": [
+    {
+      "name": "Nabla Mobile",
+      "bundleIdentifier": "com.ipepio.nabla.mobile",
+      "developerName": "ipepio",
+      "iconURL": "https://raw.githubusercontent.com/ipepio/nabla/v0.6.0/src-tauri/icons/icon.png",
+      "category": "developer",
+      "subtitle": "Use Nabla on your iPhone.",
+      "localizedDescription": "Pair your iPhone with Nabla on your computer. Follow chats, manage tasks and answer requests remotely. Optional speech models run on your phone. Agents and credentials stay on the workstation.",
+      "versions": [
+        {
+          "version": "0.6.0",
+          "buildVersion": "5",
+          "date": "2026-12-28T11:17:37Z",
+          "localizedDescription": "Schedule work on your computer and follow it from an iPhone or another desktop. Sessions and agents stay on the workstation.",
+          "downloadURL": "https://github.com/ipepio/nabla/releases/download/v0.6.0/Nabla_Mobile_0.6.0_aarch64.ipa",
+          "size": 18723225,
+          "minOSVersion": "16.0",
+          "sha256": "835409fc9a38f7cb6492a0bbffceceea1939034b4c09ea7a47761194217021e1"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Scan a pairing code displayed by your Nabla workstation.",
+          "NSFaceIDUsageDescription": "Unlock Nabla to access your linked workstations.",
+          "NSLocalNetworkUsageDescription": "Connect directly to your linked Nabla workstations on this network.",
+          "NSMicrophoneUsageDescription": "Dictate a message with an offline voice model on this iPhone."
+        }
+      }
+    }
+  ],
+  "news": []
+}

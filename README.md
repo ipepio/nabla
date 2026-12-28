@@ -8,6 +8,16 @@ Get the [latest release](https://github.com/ipepio/nabla/releases/latest) for Wi
 Linux or macOS Apple silicon. The optional [iPhone client](#linked-devices-experimental)
 requires re-signing with your own provisioning profile. Desktop installers bundle Pi.
 
+### Install and update with AltStore Classic
+
+On your iPhone, [add the Nabla source](https://altstore.io/source/raw.githubusercontent.com/ipepio/nabla/main/altstore.json?app=com.ipepio.nabla.mobile) in **AltStore Classic** (not PAL). If the link doesn't open the app, go to **Sources → +** and paste this URL once:
+
+```text
+https://raw.githubusercontent.com/ipepio/nabla/main/altstore.json
+```
+
+Install **Nabla Mobile** from the source with AltServer reachable. New compatible releases appear in **My Apps**. Adding the source does not renew a provisioning profile: keep using **Refresh** for signing. If you previously imported the IPA manually, use the same Apple account and don't delete the app just to add the source.
+
 ## Requirements
 
 | Tool | Version | Notes |
@@ -219,6 +229,16 @@ Nabla stays local unless you opt in. In **Settings → Linked devices**, enable 
 - Iroh handles encrypted QUIC connections, discovery and fallback relays. Public discovery/relay services can observe connection metadata. An optional HTTPS relay replaces the default relay map, not the discovery service. A network that blocks both routes can prevent access. The identity key and paired device grants live in `remote-identity.key` and `paired-devices.json` under app data. Keep both private; never share them between machines.
 
 **Development:** run `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked`, `node --test tests/`, `npm run build` and `npm run build:mobile`. The workspace lockfile is `Cargo.lock`; desktop artifacts still land in `src-tauri/target`. The iOS workflow (`.github/workflows/ios.yml`) generates the Xcode project on macOS, builds without Apple credentials and packages an **ad-hoc IPA for re-signing**. A stock iPhone requires signing before installation. Use a personal provisioning profile with a compatible signing tool and renew it before expiry. No push or continuous background execution is promised.
+
+**Maintaining the AltStore source:** `.github/workflows/altstore.yml` follows successful Release runs and manually published stable releases. It reads GitHub's latest release, verifies the public IPA's size, digest and signature, and extracts version, build, minimum OS, entitlements and privacy descriptions. It updates only `altstore.json` on `main`, newest first. The workflow can also be run manually after a retry. A changed binary needs a new build or version. Do not remove old IPA assets while the feed references them. To reproduce on a Mac from `main` without writing the live feed:
+
+```sh
+python3 -B -m unittest discover -s tests -p test_altstore.py
+scratch=$(mktemp -d)
+gh api repos/ipepio/nabla/releases/latest > "$scratch/release.json"
+python3 -B scripts/altstore.py "$scratch/release.json" > "$scratch/next.json"
+diff -u altstore.json "$scratch/next.json"
+```
 
 **Manual acceptance:** use disposable profiles on two machines, pair with read access, verify a control call is denied, upgrade on the host, then start a test chat. Compare the stream, approve one ordinary question, disconnect during a turn, reconnect and check history and queue without repeating the send. Revoke during streaming and verify reconnection fails. Repeat on a physical iPhone, including camera permission denial, switching Wi-Fi to cellular, locking/unlocking and a workstation restart. Check multicast discovery separately from relay reachability: Apple may restrict raw multicast on a free profile.
 
