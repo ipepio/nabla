@@ -3,7 +3,9 @@ use crate::shell;
 use crate::shell::ShellSession;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Emitter, State};
+
+pub const ACP_CATALOG_UPDATED_EVENT: &str = "acp-catalog-updated";
 
 // ── ACP (Agent Client Protocol) commands ───────────────────────────────────
 
@@ -19,11 +21,47 @@ pub async fn acp_list_agents(
 
 #[tauri::command]
 pub fn acp_set_agent_enabled(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     agent_id: String,
     enabled: bool,
 ) -> Result<Vec<crate::acp::catalog::AcpAgentStatus>, String> {
-    crate::acp::catalog::set_agent_enabled(&state.data_dir, &agent_id, enabled)
+    let list = crate::acp::catalog::set_agent_enabled(&state.data_dir, &agent_id, enabled)?;
+    if enabled && agent_id != "antigravity" {
+        let data_dir = state.data_dir.clone();
+        let id = agent_id;
+        let _ = std::thread::Builder::new()
+            .name(format!("nabla-acp-discover-{id}"))
+            .spawn(move || {
+                if crate::acp::discovery::refresh_agent_catalog(&data_dir, &id).unwrap_or(false) {
+                    let _ = app.emit(ACP_CATALOG_UPDATED_EVENT, ());
+                }
+            });
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn acp_refresh_models(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    agent_id: Option<String>,
+) -> Result<bool, String> {
+    let data_dir = state.data_dir.clone();
+    let changed = tauri::async_runtime::spawn_blocking(move || match agent_id {
+        Some(id) if !id.trim().is_empty() => {
+            crate::acp::discovery::refresh_agent_catalog(&data_dir, id.trim())
+        }
+        _ => Ok(crate::acp::discovery::refresh_enabled_catalogs(
+            &data_dir, false,
+        )),
+    })
+    .await
+    .map_err(|err| format!("acp model refresh task failed: {err}"))??;
+    if changed {
+        let _ = app.emit(ACP_CATALOG_UPDATED_EVENT, ());
+    }
+    Ok(changed)
 }
 
 #[tauri::command]

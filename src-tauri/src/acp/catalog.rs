@@ -562,20 +562,35 @@ fn discover_antigravity_models(agy_cmd: &str) -> Vec<GroupedAgyModel> {
     }
 }
 
-/// Returns the effort levels supported by an ACP agent's selected model.
-pub fn thinking_levels_for(agent_id: &str, base_model_id: &str) -> Vec<String> {
-    if agent_id != "antigravity" {
-        return Vec::new();
+/// Clears the in-memory `agy models` cache so the next lookup re-queries the CLI.
+pub fn clear_antigravity_models_cache() {
+    if let Some(cache) = AGY_MODELS_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = None;
     }
-    let agy_cmd = find_in_path("agy")
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "agy".to_string());
-    let models = discover_antigravity_models(&agy_cmd);
-    let clean_base = split_effort_suffix(base_model_id, base_model_id).0;
-    models
-        .into_iter()
-        .find(|m| m.base_id == clean_base)
-        .map(|m| m.efforts.into_iter().map(|(lvl, _)| lvl).collect())
+}
+
+/// Returns the effort levels supported by an ACP agent's selected model.
+///
+/// Antigravity keeps per-model effort lists from `agy models`; other ACP v1
+/// adapters read the `category: "thought_level"` options persisted in
+/// `<data_dir>/acp-models-cache.json`.
+pub fn thinking_levels_for(data_dir: &Path, agent_id: &str, base_model_id: &str) -> Vec<String> {
+    if agent_id == "antigravity" {
+        let agy_cmd = find_in_path("agy")
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "agy".to_string());
+        let models = discover_antigravity_models(&agy_cmd);
+        let clean_base = split_effort_suffix(base_model_id, base_model_id).0;
+        return models
+            .into_iter()
+            .find(|m| m.base_id == clean_base)
+            .map(|m| m.efforts.into_iter().map(|(lvl, _)| lvl).collect())
+            .unwrap_or_default();
+    }
+    super::discovery::cached_catalog(data_dir, agent_id)
+        .map(|cat| cat.effort_levels)
         .unwrap_or_default()
 }
 
@@ -658,12 +673,16 @@ pub fn list_agents(data_dir: &Path) -> Vec<AcpAgentStatus> {
     }
 
     let claude_bin = find_in_path("claude");
-    let claude_acp_bin = find_in_path("claude-code-acp");
+    let claude_acp_bin = find_in_path("claude-agent-acp").or_else(|| find_in_path("claude-code-acp"));
     let claude_launch = if let Some(bin) = claude_acp_bin {
+        let bin_name = bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("claude-agent-acp");
         Some((
             bin.to_string_lossy().to_string(),
             Vec::new(),
-            "Anthropic Claude Code CLI (`claude-code-acp`)".to_string(),
+            format!("Anthropic Claude Code CLI (`{bin_name}`)"),
         ))
     } else if claude_bin.is_some()
         && let Some(ref npx) = npx_bin
@@ -672,9 +691,10 @@ pub fn list_agents(data_dir: &Path) -> Vec<AcpAgentStatus> {
             npx.to_string_lossy().to_string(),
             vec![
                 "-y".to_string(),
-                "@zed-industries/claude-code-acp".to_string(),
+                "@agentclientprotocol/claude-agent-acp".to_string(),
             ],
-            "Anthropic Claude Code CLI via `npx -y @zed-industries/claude-code-acp`".to_string(),
+            "Anthropic Claude Code CLI via `npx -y @agentclientprotocol/claude-agent-acp`"
+                .to_string(),
         ))
     } else {
         None
@@ -735,8 +755,11 @@ pub fn list_agents(data_dir: &Path) -> Vec<AcpAgentStatus> {
     {
         Some((
             npx.to_string_lossy().to_string(),
-            vec!["-y".to_string(), "@zed-industries/codex-acp".to_string()],
-            "OpenAI Codex CLI via `npx -y @zed-industries/codex-acp`".to_string(),
+            vec![
+                "-y".to_string(),
+                "@agentclientprotocol/codex-acp".to_string(),
+            ],
+            "OpenAI Codex CLI via `npx -y @agentclientprotocol/codex-acp`".to_string(),
         ))
     } else {
         None
@@ -897,14 +920,25 @@ pub fn provider_models(data_dir: &Path) -> Vec<ProviderModels> {
         .into_iter()
         .filter(|a| a.installed && a.enabled)
         .map(|a| {
-            let pairs: Vec<(String, String)> = match a.id.as_str() {
-                "antigravity" => discover_antigravity_models(&a.command)
+            let pairs: Vec<(String, String)> = if a.id == "antigravity" {
+                discover_antigravity_models(&a.command)
                     .into_iter()
                     .map(|g| (g.base_id, g.label))
-                    .collect(),
-                "claude-code" => claude_code_models(),
-                "gemini-cli" => gemini_cli_models(),
-                _ => vec![("default".to_string(), format!("{} (Default)", a.name))],
+                    .collect()
+            } else if let Some(discovered) = super::discovery::cached_catalog(data_dir, &a.id)
+                && !discovered.models.is_empty()
+            {
+                discovered
+                    .models
+                    .into_iter()
+                    .map(|m| (m.id, m.name))
+                    .collect()
+            } else {
+                match a.id.as_str() {
+                    "claude-code" => claude_code_models(),
+                    "gemini-cli" => gemini_cli_models(),
+                    _ => vec![("default".to_string(), format!("{} (Default)", a.name))],
+                }
             };
             ProviderModels {
                 provider: a.runtime,
@@ -1055,5 +1089,70 @@ mod tests {
         assert!(has_antigravity_auth_in(&home));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn provider_models_and_thinking_levels_prefer_discovered_acp_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "nabla-acp-catalog-discovered-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let saved = save_custom_agent(
+            &dir,
+            CustomAcpAgentDraft {
+                name: "Discovered CLI".into(),
+                command: "sh".into(),
+                args: vec!["acp".into()],
+                login_command: None,
+                login_args: Vec::new(),
+            },
+        )
+        .unwrap();
+        let id = saved
+            .iter()
+            .find(|a| a.custom)
+            .expect("custom agent")
+            .id
+            .clone();
+
+        super::super::discovery::store_catalog(
+            &dir,
+            &id,
+            super::super::discovery::DiscoveredAcpCatalog {
+                models: vec![
+                    super::super::discovery::DiscoveredAcpModel {
+                        id: "opus".into(),
+                        name: "Opus 5.6".into(),
+                        description: None,
+                    },
+                    super::super::discovery::DiscoveredAcpModel {
+                        id: "sonnet".into(),
+                        name: "Sonnet 5.6".into(),
+                        description: None,
+                    },
+                ],
+                effort_config_id: Some("effort".into()),
+                effort_levels: vec!["default".into(), "low".into(), "high".into(), "max".into()],
+                updated_at: 1,
+            },
+        )
+        .unwrap();
+
+        let providers = provider_models(&dir);
+        let row = providers
+            .iter()
+            .find(|p| p.provider == runtime_key(&id))
+            .expect("discovered provider row");
+        assert_eq!(row.models.len(), 2);
+        assert_eq!(row.models[0].id, "opus");
+        assert_eq!(row.models[0].name, "Opus 5.6");
+        assert_eq!(
+            thinking_levels_for(&dir, &id, "opus"),
+            vec!["default", "low", "high", "max"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

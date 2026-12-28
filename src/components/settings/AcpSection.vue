@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import {
   acpDeleteCustomAgent,
   acpListAgents,
+  acpRefreshModels,
   acpSaveCustomAgent,
   acpSetAgentEnabled,
   acpSetAgentExtraArgs,
@@ -61,6 +62,20 @@ async function load(): Promise<void> {
   error.value = null;
   try {
     agents.value = await acpListAgents();
+  } catch (err) {
+    error.value = commandErrorMessage(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function refresh(): Promise<void> {
+  loading.value = true;
+  error.value = null;
+  try {
+    agents.value = await acpListAgents();
+    await acpRefreshModels();
+    emit("signed-in");
   } catch (err) {
     error.value = commandErrorMessage(err);
   } finally {
@@ -296,7 +311,7 @@ onBeforeUnmount(() => {
             size="sm"
             class="h-7 gap-1.5 text-xs"
             :disabled="loading"
-            @click="load"
+            @click="refresh"
           >
             <RefreshCwIcon class="size-3.5" :class="loading ? 'animate-spin' : ''" />
             {{ t("settings.acp.refresh") }}
