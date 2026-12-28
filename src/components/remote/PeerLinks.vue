@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { QrCodeIcon, LinkIcon, CheckIcon, ChevronRightIcon, CircleAlertIcon, KeyRoundIcon, Loader2Icon, MonitorIcon, PlusIcon } from '@lucide/vue';
+import { QrCodeIcon, LinkIcon, CheckIcon, CircleAlertIcon, KeyRoundIcon, Loader2Icon, PlusIcon } from '@lucide/vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
+import MobileDevices from '../mobile/MobileDevices.vue';
 import { useAppearance } from '@/lib/appearance';
 import { themedBrand } from '@/lib/brand';
 import { Button } from '@/components/ui/button';
@@ -12,7 +12,7 @@ import type { RemoteStatus } from '@/contracts/types';
 import { deviceState } from '@/lib/remote-routing';
 import { t } from '@/lib/i18n';
 
-defineProps<{ status:RemoteStatus; mobile?:boolean }>();
+defineProps<{ status:RemoteStatus; mobile?:boolean; unavailable?:boolean }>();
 const emit=defineEmits<{changed:[];select:[peerId:string]}>();
 const name=ref('');
 const code=ref('');
@@ -23,7 +23,7 @@ async function submit() {
   if(waiting.value || !name.value.trim() || !code.value.trim()) return;
   waiting.value=true;
   failed.value=false;
-  try { await remoteLink(code.value.trim(), name.value.trim()); code.value=''; emit('changed'); }
+  try { await remoteLink(code.value.trim(), name.value.trim()); code.value=''; adding.value=false; emit('changed'); }
   catch {failed.value=true;}
   finally {waiting.value=false;}
 }
@@ -44,7 +44,6 @@ const adding=ref(false);
 const {isDark}=useAppearance();
 const markSource=computed(()=>themedBrand('mark',isDark.value));
 const markFailed=ref(false);
-const dotTone={connected:'bg-success',reconnecting:'bg-warning nabla-status-pulse',offline:'bg-muted-foreground/50'} as const;
 async function unlink(id:string) {
   try { await remoteUnlink(id); emit('changed'); }
   catch {failed.value=true;}
@@ -52,33 +51,8 @@ async function unlink(id:string) {
 </script>
 <template>
   <div v-if="mobile" class="space-y-6 text-sm">
-    <section v-if="status.config.outboundPeers.length" class="space-y-2">
-      <h2 class="text-xs font-medium text-muted-foreground">{{ t('mobile.workstations') }}</h2>
-      <article v-for="peer in status.config.outboundPeers" :key="peer.peerId" class="divide-y overflow-hidden rounded-xl border bg-card">
-        <button type="button" class="flex min-h-14 w-full items-center gap-3 px-4 py-3 text-start transition-colors active:bg-accent" @click="emit('select',peer.peerId)">
-          <MonitorIcon class="size-5 shrink-0 text-muted-foreground" />
-          <span class="min-w-0 flex-1">
-            <span class="block truncate font-semibold">{{ peer.name }}</span>
-            <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-              <span class="size-2 shrink-0 rounded-full" :class="dotTone[deviceState(status,peer.peerId)]" />
-              <span class="truncate">{{ t(`remote.${deviceState(status,peer.peerId)}`) }}</span>
-            </span>
-          </span>
-          <Badge variant="outline">{{ t(`remote.${peer.scope}`) }}</Badge>
-          <ChevronRightIcon class="size-4 shrink-0 text-muted-foreground" />
-        </button>
-        <div class="flex items-start gap-2 py-1 ps-4 pe-1 text-xs text-muted-foreground">
-          <details class="group min-w-0 flex-1">
-            <summary class="flex min-h-11 cursor-pointer list-none flex-col justify-center [&::-webkit-details-marker]:hidden">
-              <span class="block truncate">{{ t('remote.last',{time:new Date(peer.lastSeenAt*1000).toLocaleString()}) }}</span>
-              <span class="block truncate font-mono text-[10px] group-open:hidden">{{ peer.peerId }}</span>
-            </summary>
-            <p class="pb-2 font-mono text-[10px] leading-relaxed break-all select-all">{{ peer.peerId }}</p>
-          </details>
-          <Button variant="ghost" class="h-11 shrink-0 text-destructive" @click="unlink(peer.peerId)">{{ t('remote.unlink') }}</Button>
-        </div>
-      </article>
-    </section>
+    <MobileDevices v-if="status.config.outboundPeers.length" :status="status" :unavailable="unavailable" @select="id=>emit('select',id)" @unlink="unlink" />
+    <slot />
 
     <Alert v-if="failed && status.config.outboundPeers.length && !adding" variant="destructive">
       <CircleAlertIcon /><AlertDescription>{{ t('remote.failed') }}</AlertDescription>
@@ -121,6 +95,7 @@ async function unlink(id:string) {
       <Button v-if="code.trim()" type="submit" size="lg" class="h-12 w-full text-base" :disabled="waiting || !code.trim() || !name.trim()">
         <Loader2Icon v-if="waiting" class="animate-spin" /><LinkIcon v-else />{{ t('mobile.pair.submit') }}
       </Button>
+      <Button v-if="adding && !waiting && !scanning" type="button" variant="ghost" class="h-11 w-full" @click="adding=false;code='';failed=false">{{ t('common.cancel') }}</Button>
       <p v-if="waiting" role="status" class="flex items-center justify-center gap-2 text-muted-foreground"><Loader2Icon class="size-4 animate-spin" />{{ t('remote.wait') }}</p>
       <Alert v-if="failed" variant="destructive"><CircleAlertIcon /><AlertDescription>{{ t('remote.failed') }}</AlertDescription></Alert>
       <p v-if="status.nodeId" class="font-mono text-xs break-all text-muted-foreground">{{ t('remote.id',{id:status.nodeId}) }}</p>

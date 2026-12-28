@@ -14,10 +14,13 @@ import { useRemotePeers } from '@/lib/remote-peers';
 import { deviceState, remoteKey } from '@/lib/remote-routing';
 import PeerLinks from './PeerLinks.vue';
 import RemoteChat from './RemoteChat.vue';
+import MobileWorkspacePicker from './MobileWorkspacePicker.vue';
 import RemoteTasks from './RemoteTasks.vue';
 import { useTaskI18n } from '../tasks/task-copy';
+import { WifiOffIcon } from '@lucide/vue';
+import { useMobileLocation, useMobileAttention } from './use-mobile-location';
 
-defineProps<{ mobile?: boolean }>();
+const props=defineProps<{ mobile?: boolean }>();
 // Mobile shell only: the header's settings button. Desktop never listens.
 const emit=defineEmits<{settings:[]}>();
 const {status,failed,refresh,foreground}=useRemotePeers();
@@ -36,7 +39,47 @@ const loading=ref(false);
 const creating=ref(false);
 const { t: taskText } = useTaskI18n();
 const hasTasks = ref(false);
+const modelSwitch=ref(true);
+function workspaceOpened(id:string,row:{id:number;name:string}){
+  if(!props.mobile || !online.value || id!==selected.value || target.value)return;
+  shortcut=null;
+  showTasks.value=false;
+  if(!workspaces.value.some(w=>w.id===row.id))workspaces.value=[...workspaces.value,row];
+  if(workspace.value===row.id)void load();
+  else workspace.value=row.id; // existing watcher reloads both lists from the host
+}
 const showTasks = ref(false);
+const chat = ref<InstanceType<typeof RemoteChat> | null>(null);
+const tasks = ref<InstanceType<typeof RemoteTasks> | null>(null);
+const location = props.mobile ? useMobileLocation(status,failed,selected,foreground) : null;
+const attention = props.mobile ? useMobileAttention(()=>online.value && hasTasks.value && workspace.value && !target.value && !showTasks.value
+  ? {peerId:selected.value,workspaceId:workspace.value} : null,foreground) : null;
+const pendingCount=computed(()=>tasks.value?.pendingCount ?? attention?.count.value ?? 0);
+const inRun=computed(()=>!!tasks.value?.runId);
+let shortcut: (RemoteTarget & {peerId:string}) | null=null;
+function jump(sessionId:number){
+  const recent=location?.recent.value;
+  if(!recent || !location?.rows.value.some(row=>row.id===sessionId))return;
+  shortcut={peerId:recent.peerId,workspaceId:recent.workspaceId,sessionId};
+  selected.value=recent.peerId;
+}
+function backPhone(){
+  shortcut=null;
+  if(inRun.value)tasks.value?.back();
+  else if(target.value){target.value=null;void load();}
+  else selected.value='';
+}
+const refreshing=ref(false);
+async function refreshPhone() {
+  if(refreshing.value || document.hidden)return;
+  refreshing.value=true;
+  try {
+    if(!selected.value)location?.refresh();
+    else if(!target.value && !showTasks.value)attention?.refresh();
+    const child = chat.value ?? tasks.value;
+    await Promise.all([refresh(), loading.value ? undefined : load(), child?.loading ? undefined : child?.refresh()]);
+  } finally { refreshing.value=false; }
+}
 const drafts=ref<Record<string,string>>({});
 let generation=0;
 watch(peers,(list,previous)=>{
@@ -50,6 +93,7 @@ watch(peers,(list,previous)=>{
   }
 });
 watch(selected,()=>{
+  if(shortcut?.peerId!==selected.value)shortcut=null;
   hasTasks.value=false;
   showTasks.value=false;
   target.value=null;
@@ -73,15 +117,26 @@ async function load() {
     ]);
     if(generation!==ticket)return;
     hasTasks.value=info.tasks===true;
+    modelSwitch.value=info.modelSwitch!==false;
     if(!hasTasks.value) showTasks.value=false;
     workspaces.value=list;
     const ws=workspace.value;
     if(ws===null || !list.some(w=>w.id===ws)) {
-      workspace.value=list[0]?.id??null;
+      const hint=location?.last.value;
+      workspace.value=hint?.peerId===id && list.some(w=>w.id===hint.workspaceId) ? hint.workspaceId : list[0]?.id??null;
       return;
     }
     const rows=await remoteCall(id,'sessions.list',{workspaceId:ws});
-    if(generation===ticket) sessions.value=rows;
+    if(generation!==ticket)return;
+    sessions.value=rows;
+    if(location){
+      location.remember({peerId:id,workspaceId:ws});
+      const jumpTo=shortcut;
+      shortcut=null;
+      if(jumpTo?.peerId===id && jumpTo.workspaceId===ws && rows.some(row=>row.id===jumpTo.sessionId)){
+        target.value={workspaceId:ws,sessionId:jumpTo.sessionId};
+      }
+    }
   } catch { if(generation===ticket) error.value=true; }
   finally { if(generation===ticket) loading.value=false; }
 }
@@ -117,14 +172,14 @@ function show(peerId:string){
   if(peerId && peerId===selected.value){target.value=null;void load();}
   else selected.value=peerId;
 }
-defineExpose({status,failed,show});
+defineExpose({status,failed,show,refreshPhone});
 </script>
 <template>
   <div v-if="mobile" class="flex min-h-0 flex-1 flex-col text-sm">
     <header class="shrink-0 border-b bg-background px-2 pb-2 pt-[calc(env(safe-area-inset-top)+4px)]">
       <div class="flex min-h-11 items-center gap-1">
-        <Button v-if="peer" variant="ghost" class="h-11 min-w-0 gap-1 px-2 text-primary" @click="target ? (target=null, load()) : (selected='')">
-          <ChevronLeftIcon class="size-5" /><span class="truncate">{{ target ? t('remote.back') : t('mobile.workstations') }}</span>
+        <Button v-if="peer" data-m-back variant="ghost" class="h-11 min-w-0 gap-1 px-2 text-primary" @click="backPhone">
+          <ChevronLeftIcon class="size-5" /><span class="truncate">{{ inRun ? taskText('board.title') : target ? t('remote.back') : t('mobile.workstations') }}</span>
         </Button>
         <div v-else class="flex min-w-0 items-center gap-2 px-2">
           <img v-if="!markFailed" :src="markSource" alt="" aria-hidden="true" class="size-7 shrink-0 rounded-md object-contain" @error="markFailed=true" />
@@ -132,18 +187,18 @@ defineExpose({status,failed,show});
           <span v-else class="font-semibold">Nabla</span>
         </div>
         <span class="flex-1" />
-        <Button variant="ghost" size="icon-lg" class="size-11 text-muted-foreground" :aria-label="t('remote.reload')" @click="refresh();load()">
-          <RefreshCwIcon :class="loading?'animate-spin':''" />
+        <Button variant="ghost" size="icon-lg" class="size-11 text-muted-foreground" :aria-label="t('remote.reload')" :disabled="refreshing" @click="refreshPhone">
+          <RefreshCwIcon :class="loading || chat?.loading || tasks?.loading ? 'animate-spin' : ''" />
         </Button>
         <Button variant="ghost" size="icon-lg" class="size-11 text-muted-foreground" :aria-label="t('mobile.settings.open')" @click="emit('settings')">
           <SettingsIcon />
         </Button>
       </div>
       <div v-if="peer" class="min-w-0 px-2">
-        <h1 class="truncate text-base font-semibold" :class="target ? 'm-hide-compact' : ''">{{ target ? sessionTitle : peer.name }}</h1>
+        <h1 v-if="!inRun" class="truncate font-semibold tracking-tight" :class="target ? 'm-hide-compact text-base' : 'text-xl'">{{ target ? sessionTitle : peer.name }}</h1>
         <p role="status" class="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           <span class="size-2 shrink-0 rounded-full" :class="dotTone[connection]" />
-          <span class="truncate">{{ t(`remote.${connection}`) }} · {{ t(`remote.${peer.scope}`) }}<template v-if="target && workspaceName"> · {{ workspaceName }}</template></span>
+          <span class="truncate">{{ t(`remote.${connection}`) }} · {{ t(`remote.${peer.scope}`) }}<template v-if="target || inRun"> · {{ peer.name }} · {{ workspaceName || workspaces.find(w=>w.id===workspace)?.name }}</template></span>
         </p>
       </div>
     </header>
@@ -152,7 +207,7 @@ defineExpose({status,failed,show});
       <CircleAlertIcon />
       <AlertDescription>
         <p>{{ t('remote.failed') }}</p>
-        <Button variant="outline" size="sm" class="mt-2 h-11 px-4" @click="refresh();load()">{{ t('mobile.retry') }}</Button>
+        <Button variant="outline" size="sm" class="mt-2 h-11 px-4" @click="refreshPhone">{{ t('mobile.retry') }}</Button>
       </AlertDescription>
     </Alert>
 
@@ -163,15 +218,36 @@ defineExpose({status,failed,show});
     </div>
 
     <div v-else-if="!peer" class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-5 pb-[calc(env(safe-area-inset-bottom)+24px)]">
-      <PeerLinks :status="status" mobile @changed="refresh" @select="id=>selected=id" />
+      <PeerLinks :status="status" mobile :unavailable="failed" @changed="refresh" @select="id=>selected=id">
+        <section v-if="location?.rows.value.length && location.recent.value" class="space-y-3">
+          <div>
+            <h2 class="m-heading">{{ t('mobile.devices.recent') }}</h2>
+            <p class="m-caption mt-1 truncate">{{ peers.find(p=>p.peerId===location?.recent.value?.peerId)?.name }} · {{ location.recent.value.name }}</p>
+          </div>
+          <div class="m-card divide-y">
+            <button v-for="row in location.rows.value" :key="row.id" class="m-row" @click="jump(row.id)">
+              <MessageSquareIcon class="size-4 shrink-0" :class="row.live?'text-primary':'text-muted-foreground'" />
+              <span class="min-w-0 flex-1 truncate">{{ row.title || `#${row.id}` }}</span>
+              <ChevronRightIcon class="size-4 text-muted-foreground" />
+            </button>
+          </div>
+        </section>
+      </PeerLinks>
       <p class="mt-6 text-xs leading-relaxed text-muted-foreground">{{ t('remote.help') }}</p>
     </div>
 
-    <RemoteChat v-else-if="target" :key="remoteKey(selected,target)" v-model:draft="drafts[remoteKey(selected,target)]" mobile :peer-id="selected" :target="target" :online="online" :control="control" :foreground="foreground" />
+    <RemoteChat ref="chat" v-else-if="target" :model-switch="modelSwitch" :key="remoteKey(selected,target)" v-model:draft="drafts[remoteKey(selected,target)]" mobile :peer-id="selected" :target="target" :online="online" :control="control" :foreground="foreground" />
 
-    <div v-else class="flex min-h-0 flex-1 flex-col">
-      <div class="shrink-0 space-y-3 px-4 pt-4">
-        <label class="block space-y-1.5">
+    <div v-else-if="!online && !inRun" class="m-push min-h-0 flex-1 overflow-y-auto px-6 pt-16 text-center">
+      <span class="m-icon mx-auto"><WifiOffIcon class="size-5" /></span>
+      <h2 class="m-heading mt-4">{{ t('mobile.devices.offline') }}</h2>
+      <p class="mt-2 leading-relaxed text-muted-foreground">{{ t('mobile.devices.offlineHint') }}</p>
+      <Button variant="outline" class="mt-5 h-11" @click="refreshPhone">{{ t('mobile.retry') }}</Button>
+    </div>
+    <div v-else class="m-push flex min-h-0 flex-1 flex-col">
+      <div v-if="!inRun" class="shrink-0 space-y-3 px-4 pt-4">
+        <div class="flex items-end gap-2">
+        <label class="block min-w-0 flex-1 space-y-1.5">
           <span class="text-xs font-medium text-muted-foreground">{{ t('mobile.workspace') }}</span>
           <span class="relative block">
             <select v-model="workspace" :disabled="!online" class="h-11 w-full min-w-0 appearance-none rounded-md border border-input bg-transparent ps-3 pe-9 shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30">
@@ -180,24 +256,28 @@ defineExpose({status,failed,show});
             <ChevronDownIcon class="pointer-events-none absolute end-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
           </span>
         </label>
+        <MobileWorkspacePicker :peer-id="selected" :online="online" :control="control" :disabled="creating" :foreground="foreground" @opened="workspaceOpened" />
+        </div>
         <Tabs v-if="hasTasks && workspace" :model-value="showTasks ? 'tasks' : 'sessions'" @update:model-value="value => showTasks = value === 'tasks'">
           <TabsList class="h-[3.25rem]! w-full">
             <TabsTrigger value="sessions">{{ t('remote.back') }}</TabsTrigger>
-            <TabsTrigger value="tasks" :disabled="creating" :aria-label="t('remote.workspaceTasks')">{{ taskText('board.title') }}</TabsTrigger>
+            <TabsTrigger value="tasks" :disabled="creating" :aria-label="t('remote.workspaceTasks')">{{ taskText('board.title') }}
+              <span v-if="pendingCount" class="ms-1 inline-flex min-w-5 justify-center rounded-full bg-primary px-1.5 text-xs font-semibold tabular-nums text-primary-foreground">{{ pendingCount }}{{ (tasks?.partial || attention?.more.value) ? '+' : '' }}</span>
+            </TabsTrigger>
           </TabsList>
         </Tabs>
       </div>
-      <RemoteTasks v-if="showTasks && workspace" :key="`${selected}:${workspace}`" mobile :peer-id="selected" :workspace-id="workspace" :online="online" :control="control" :foreground="foreground" />
+      <RemoteTasks ref="tasks" v-if="showTasks && workspace" :key="`${selected}:${workspace}`" mobile :peer-id="selected" :workspace-id="workspace" :online="online" :control="control" :foreground="foreground" />
       <div v-else class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-4" :class="control ? 'pb-4' : 'pb-[calc(env(safe-area-inset-bottom)+24px)]'">
         <p v-if="loading && !sessions.length" role="status" class="flex items-center justify-center gap-2 py-10 text-muted-foreground"><Loader2Icon class="size-4 animate-spin" />{{ t('remote.loading') }}</p>
         <div v-else-if="!sessions.length && online" class="flex flex-col items-center gap-3 py-14 text-center text-muted-foreground">
           <MessageSquareIcon class="size-8 opacity-60" />
-          <p>{{ t('remote.noSessions') }}</p>
+          <p>{{ workspace ? t('remote.noSessions') : t('mobile.devices.none') }}</p>
         </div>
-        <div v-else-if="sessions.length" class="divide-y overflow-hidden rounded-xl border bg-card">
+        <div v-else-if="sessions.length" class="m-card divide-y">
           <button v-for="row in sessions" :key="row.id" type="button" :disabled="!online" class="flex min-h-12 w-full items-center gap-3 px-4 py-3 text-start transition-colors active:bg-accent disabled:opacity-60" @click="workspace && (target={workspaceId:workspace,sessionId:row.id})">
-            <span class="size-2 shrink-0 rounded-full" :class="row.live && online ? 'bg-success' : 'bg-muted-foreground/30'" />
-            <span class="min-w-0 flex-1 truncate">{{ row.title || `#${row.id}` }}</span>
+            <MessageSquareIcon class="size-4 shrink-0" :class="row.live && online ? 'text-primary' : 'text-muted-foreground'" />
+            <span class="line-clamp-2 min-w-0 flex-1 break-words">{{ row.title || `#${row.id}` }}</span>
             <ChevronRightIcon class="size-4 shrink-0 text-muted-foreground" />
           </button>
         </div>
