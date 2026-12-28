@@ -5,6 +5,8 @@ use std::{path::PathBuf, sync::Mutex};
 #[cfg(target_os = "ios")]
 unsafe extern "C" {
     fn nabla_observe();
+    fn nabla_haptic();
+    fn nabla_level() -> u32;
     fn nabla_verified() -> bool;
     fn nabla_request(operation: u32) -> bool;
     fn nabla_notice(language: u32) -> bool;
@@ -58,6 +60,21 @@ impl Device {
         next.save(&self.path)?;
         *current = Ok(next);
         Ok(())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn haptic(&self) -> Result<(), String> {
+        self.authorized()?;
+        // SAFETY: UIKit feedback is dispatched on main. No borrowed data.
+        unsafe { nabla_haptic() };
+        Ok(())
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn level(&self) -> Result<u32, String> {
+        self.authorized()?;
+        // SAFETY: reads and resets a scalar atomic. No access to audio buffers.
+        Ok(unsafe { nabla_level() })
     }
 
     pub fn notify(&self) -> Result<(), String> {

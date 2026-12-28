@@ -13,7 +13,8 @@ use std::{
 use tauri::{Emitter, State};
 
 unsafe extern "C" {
-    fn nabla_record() -> bool;
+    fn nabla_recording_ticket() -> u32;
+    fn nabla_record(ticket: u32) -> bool;
     fn nabla_cancel();
     fn nabla_finish(dst: *mut f32, capacity: u32, rate: *mut u32) -> u32;
 }
@@ -153,6 +154,9 @@ pub async fn voice_record_start(
     device: State<'_, Arc<Device>>,
     speech: State<'_, Arc<Speech>>,
 ) -> Result<(), String> {
+    // SAFETY: scalar atomic. Capture before queuing work, so cancel also invalidates
+    // a start that has not yet reached the worker or the permission request.
+    let ticket = unsafe { nabla_recording_ticket() };
     let id = device.authorized()?.voice.stt_model;
     if !stt_supported(&id) {
         return Err("Select an offline STT model".into());
@@ -165,7 +169,7 @@ pub async fn voice_record_start(
             return Err("Already recording".into());
         }
         // SAFETY: native capture owns its bounded buffer and the permission prompt.
-        if !unsafe { nabla_record() } {
+        if !unsafe { nabla_record(ticket) } {
             return Err("Microphone unavailable or permission denied".into());
         }
         *recording = Some(id);

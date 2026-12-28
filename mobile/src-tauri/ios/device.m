@@ -10,6 +10,18 @@
 static atomic_bool verified;
 static atomic_uint generation;
 static atomic_uint recordingTicket;
+static atomic_uint peak;
+
+// Only the peak since the last paint leaves the audio callback, never PCM.
+unsigned nabla_level(void) { return atomic_exchange(&peak, 0); }
+
+void nabla_haptic(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+        UIImpactFeedbackGenerator *tap = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [tap impactOccurredWithIntensity:0.65];
+    });
+}
 static AVAudioEngine *engine;
 static NSMutableData *clip;
 static unsigned sampleRate;
@@ -21,6 +33,7 @@ static void stopEngine(void) {
     [engine stop];
     [engine.inputNode removeTapOnBus:0];
     engine = nil;
+    atomic_store(&peak, 0);
     AVAudioSession *session = AVAudioSession.sharedInstance;
     [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
     [session setCategory:AVAudioSessionCategoryPlayback error:nil];
@@ -101,9 +114,10 @@ bool nabla_notice(unsigned language) {
     }
 }
 
-bool nabla_record(void) {
-    unsigned ticket = atomic_load(&recordingTicket);
-    if (!nabla_request(2)) return false;
+unsigned nabla_recording_ticket(void) { return atomic_load(&recordingTicket); }
+
+bool nabla_record(unsigned ticket) {
+    if (ticket != nabla_recording_ticket() || !nabla_request(2)) return false;
     __block BOOL ok = NO;
     dispatch_sync(dispatch_get_main_queue(), ^{
         if (ticket != atomic_load(&recordingTicket) || engine || UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
@@ -116,6 +130,7 @@ bool nabla_record(void) {
             return;
         }
         engine = next;
+        atomic_store(&peak, 0);
         sampleRate = (unsigned)format.sampleRate;
         NSMutableData *samples = [NSMutableData dataWithCapacity:30 * sampleRate * sizeof(float)];
         @synchronized (captureLock) { clip = samples; }
@@ -123,7 +138,15 @@ bool nabla_record(void) {
             @synchronized (captureLock) {
                 if (clip != samples || !buffer.floatChannelData) return;
                 NSUInteger left = 30 * sampleRate * sizeof(float) - samples.length;
-                [samples appendBytes:buffer.floatChannelData[0] length:MIN(left,buffer.frameLength * sizeof(float))];
+                const float *channel = buffer.floatChannelData[0];
+                float amplitude = 0;
+                for (AVAudioFrameCount i = 0; i < buffer.frameLength; i += 4) {
+                    float value = __builtin_fabsf(channel[i]);
+                    if (value > amplitude) amplitude = value;
+                }
+                unsigned level = (unsigned)(MIN(amplitude, 1.0f) * 1000);
+                if (level > atomic_load(&peak)) atomic_store(&peak, level);
+                [samples appendBytes:channel length:MIN(left,buffer.frameLength * sizeof(float))];
             }
         }];
         ok = [next startAndReturnError:nil];

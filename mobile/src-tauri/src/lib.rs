@@ -1,6 +1,7 @@
 //! Client-only. No desktop supervisor, account settings, MCP, local workspaces or inbound grants.
 mod device;
 mod phone_catalog;
+mod position;
 mod preferences;
 #[cfg(target_os = "ios")]
 mod speech;
@@ -63,6 +64,34 @@ async fn mobile_notify(device: State<'_, Arc<Device>>) -> Result<(), String> {
     worker(move || device.notify()).await
 }
 
+#[tauri::command]
+async fn mobile_position(
+    device: State<'_, Arc<Device>>,
+    last: State<'_, Arc<position::LastWorkspace>>,
+    save: bool,
+    position: Option<position::Position>,
+) -> Result<Option<position::Position>, String> {
+    let device = Arc::clone(device.inner());
+    let last = Arc::clone(last.inner());
+    worker(move || {
+        device.authorized()?;
+        last.access(save, position)
+    })
+    .await
+}
+
+#[cfg(target_os = "ios")]
+#[tauri::command]
+fn mobile_haptic(device: State<'_, Arc<Device>>) -> Result<(), String> {
+    device.haptic()
+}
+
+#[cfg(target_os = "ios")]
+#[tauri::command]
+fn mobile_level(device: State<'_, Arc<Device>>) -> Result<u32, String> {
+    device.level()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -75,6 +104,9 @@ pub fn run() {
         save_mobile_settings,
         mobile_authenticate,
         mobile_notify,
+        mobile_position,
+        mobile_haptic,
+        mobile_level,
         speech::voice_list_models,
         speech::voice_download_model,
         speech::voice_cancel_download,
@@ -90,13 +122,17 @@ pub fn run() {
         mobile_settings,
         save_mobile_settings,
         mobile_authenticate,
-        mobile_notify
+        mobile_notify,
+        mobile_position
     ]);
     builder
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             let device = Arc::new(Device::new(dir.join("settings.json")));
             app.manage(Arc::clone(&device));
+            app.manage(Arc::new(position::LastWorkspace::new(
+                dir.join("last-workspace.json"),
+            )));
             #[cfg(target_os = "ios")]
             app.manage(Arc::new(speech::Speech::new(app.path().app_cache_dir()?)));
             let handle = app.handle().clone();

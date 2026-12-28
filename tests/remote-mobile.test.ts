@@ -13,6 +13,7 @@ test('mobile keeps the host control plane, embedded Pi and secret administration
   assert.ok(commands.includes('remote_client'));
   assert.deepEqual([...new Set(commands)].sort(), [
     'remote_client','mobile_settings','save_mobile_settings','mobile_authenticate','mobile_notify',
+    'mobile_haptic','mobile_level','mobile_position',
     'speech::voice_list_models','speech::voice_download_model','speech::voice_cancel_download',
     'speech::voice_delete_model','speech::voice_record_start','speech::voice_record_cancel',
     'speech::voice_record_stop_and_transcribe','speech::voice_synthesize_segment',
