@@ -232,6 +232,98 @@ test("switching workspaces preserves each workspace's drawer tabs and active tab
   );
 });
 
+test("a background session's agent opens documents and browser views in its own drawer", () => {
+  const ws = workspace("/drawer/startup/session-isolation");
+  const tools = ["files", "changes", "document", "browser"];
+
+  // Session A has a document open; session B is the one on screen.
+  dock.applyDock(ws, tools, "A");
+  dock.openDocumentInDrawer("/tmp/a-first.md", ws, tools);
+  const aBrowserTab = dock.openTool("browser", ws, tools);
+  assert.ok(aBrowserTab !== null);
+
+  dock.applyDock(ws, tools, "B");
+  dock.addTab();
+  dock.startToolInTab(dock.tabs.value[0].id, "files", ws);
+  const bTabsBefore = dock.tabs.value.map((tab) => tab.id);
+  const bPanesBefore = dock.tabs.value.flatMap((tab) =>
+    dock.tabPanes(tab).map((pane) => pane.id),
+  );
+
+  // A's agent keeps working while B's drawer is visible: B must not move.
+  const opened = dock.openDocumentInDrawer("/tmp/a-second.md", ws, tools, "A");
+  assert.ok(opened !== null);
+  const aBrowserAgain = dock.openTool("browser", ws, tools, "A");
+  assert.equal(aBrowserAgain, aBrowserTab, "the browser is revealed per drawer");
+  assert.deepEqual(dock.tabs.value.map((tab) => tab.id), bTabsBefore);
+  assert.deepEqual(
+    dock.tabs.value.flatMap((tab) => dock.tabPanes(tab).map((pane) => pane.id)),
+    bPanesBefore,
+  );
+
+  // Returning to A shows its own documents and its single browser pane.
+  dock.applyDock(ws, tools, "A");
+  const aPaths = dock.tabs.value
+    .flatMap((tab) => dock.tabPanes(tab))
+    .flatMap((pane) =>
+      pane.toolId === "document" ? [pane.context.path] : [],
+    );
+  assert.deepEqual(aPaths, ["/tmp/a-first.md", "/tmp/a-second.md"]);
+  const browsers = dock.tabs.value.flatMap((tab) =>
+    toolIds(tab).filter((id) => id === "browser"),
+  );
+  assert.equal(browsers.length, 1);
+});
+
+test("each chat session owns its own drawer even in the same workspace", () => {
+  const ws = workspace("/drawer/startup/same-workspace");
+  const tools = ["files", "changes", "document"];
+  dock.applyDock(ws, tools, "one");
+  dock.openDocumentInDrawer("/tmp/one.md", ws, tools);
+  dock.applyDock(ws, tools, "two");
+  assert.equal(dock.tabs.value.length, 0, "a fresh chat does not inherit drawer tabs");
+  dock.openDocumentInDrawer("/tmp/two.md", ws, tools);
+  const twoTabs = dock.tabs.value.map((tab) => tab.id);
+
+  // A background write to chat one lands there only.
+  dock.openDocumentInDrawer("/tmp/one-again.md", ws, tools, "one");
+  assert.deepEqual(dock.tabs.value.map((tab) => tab.id), twoTabs);
+  dock.applyDock(ws, tools, "one");
+  const paths = dock.tabs.value
+    .flatMap((tab) => dock.tabPanes(tab))
+    .flatMap((pane) => (pane.toolId === "document" ? [pane.context.path] : []));
+  assert.deepEqual(paths, ["/tmp/one.md", "/tmp/one-again.md"]);
+});
+
+test("browsing untouched sessions does not pile up empty docks, reconcile preserves references, and forgetSessionDock cleans up", () => {
+  const ws = workspace("/drawer/startup/lazy-cleanup");
+  const tools = ["files", "changes", "document", "browser"];
+  const countBefore = dock.drawerDocks.value.length;
+
+  // Selecting chats whose drawers are never opened allocates no empty dock entries.
+  dock.applyDock(ws, tools, "lazy-1");
+  dock.applyDock(ws, tools, "lazy-2");
+  assert.equal(dock.drawerDocks.value.length, countBefore);
+
+  // Opening a browser in lazy-1 allocates one dock, and repeated applyDock calls
+  // with unchanged tools keep the same tabs array reference (no spurious re-renders).
+  const tabId = dock.openTool("browser", ws, tools, "lazy-1");
+  assert.ok(tabId !== null);
+  const pane = dock.tabPanes(dock.tabById(tabId))[0];
+  dock.requestBrowserView(pane.id);
+  const entry = dock.dockForSession("lazy-1", ws);
+  assert.ok(entry !== undefined);
+  const tabsRefBefore = entry.tabs;
+  dock.applyDock(ws, tools, "lazy-2");
+  dock.applyDock(ws, tools, "lazy-1");
+  assert.equal(entry.tabs, tabsRefBefore);
+
+  // Deleting a session drops its dock and any pending browser view requests.
+  dock.forgetSessionDock("lazy-1");
+  assert.equal(dock.dockForSession("lazy-1", ws), undefined);
+  assert.equal(dock.browserViewRequests.has(pane.id), false);
+});
+
 test("the Terminal bundle is not loaded until a terminal pane exists", () => {
   // The hook above sees every `.vue` the registry pulls in, so an eager import
   // would have been recorded by now; Files proves the observation is not empty.

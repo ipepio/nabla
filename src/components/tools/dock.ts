@@ -35,10 +35,12 @@
 //
 // STATE — module scope on purpose. The drawer unmounts when it is collapsed (the
 // parent keeps only `toolsOpen`), so a component-local `ref` would throw the tabs
-// away every time the panel is hidden. Tabs survive collapsing, tab switches, pane
-// splits and Settings flips; they are cleared only when the ACTIVE WORKSPACE
-// changes, because panes are pointed at one workspace's folders and a shell belongs
-// to the session it was opened in. Nothing is persisted (no `settings.json` key).
+// away every time the panel is hidden. Drawers are keyed by their owner — the chat
+// session (`session:<id>`) or the session-less workspace shell (`workspace:<path>`)
+// — so each chat keeps its own tabs, documents, shell and browser views across
+// session and workspace switches, and an agent call from a background session
+// writes its own drawer instead of the one on screen. Nothing is persisted (no
+// `settings.json` key).
 //
 // SINGLE WRITER — every mutation of the model goes through a function here: the
 // host renders `tabs`/`activeTabId` and calls `addTab`, `closeTab`, `setTabTool`,
@@ -62,7 +64,7 @@
 // because this module is the only thing that can see every tab at once. A caller
 // that needs to know which tab holds an app-wide tool asks
 // `tabHoldingAppWideTool` instead of walking the list itself.
-import { computed, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import type { WorkspaceInfo } from "@/contracts/types";
 import type { MessageKey } from "@/lib/i18n";
 import {
@@ -107,10 +109,21 @@ export interface DockTab {
   layout: Pane | null;
 }
 
-/** Per-workspace drawer state kept alive across workspace switches. */
-export interface WorkspaceDock {
-  /** Normalized workspace key (`workspace.path` or `""` for no workspace). */
+/**
+ * Per-drawer-target state kept alive across session and workspace switches.
+ *
+ * A chat session owns its own drawer (`session:<id>`): its tabs, documents,
+ * files, terminals and browser views belong to that session and to nothing
+ * else. The empty shell with no session selected keeps a workspace-keyed
+ * drawer, exactly as before. Keying by session is what stops a background
+ * session's agent from opening a document or driving a page in the drawer the
+ * human currently has on screen.
+ */
+export interface DrawerDock {
+  /** `session:<sessionId>` or `workspace:<path>`. */
   key: string;
+  /** The Nabla session this drawer belongs to, or `null` for the workspace shell. */
+  sessionId: string | null;
   /** The workspace snapshot bound to this dock's mounted panes. */
   workspace: WorkspaceInfo | null;
   tabs: DockTab[];
@@ -118,70 +131,122 @@ export interface WorkspaceDock {
   focusedId: string | null;
 }
 
+/** The drawer key a session (or the session-less workspace shell) owns. */
+export function drawerDockKey(
+  sessionId: string | null | undefined,
+  workspace: WorkspaceInfo | null,
+): string {
+  return sessionId ? `session:${sessionId}` : `workspace:${workspace?.path ?? ""}`;
+}
+
 /**
- * Every workspace's dock state, kept alive in memory so switching workspaces
- * and returning preserves all open tabs, terminals, files, documents, and
- * browser views instead of destroying them.
+ * Every drawer kept alive in memory, so switching sessions or workspaces and
+ * returning preserves all open tabs, terminals, files, documents and browser
+ * views instead of destroying them.
  */
-export const workspaceDocks = ref<WorkspaceDock[]>([]);
+export const drawerDocks = ref<DrawerDock[]>([]);
 
-/** Every open tab of the active workspace, left to right. */
-export const tabs = ref<DockTab[]>([]);
+/** Key of the drawer the active refs mirror (see `applyDock`). */
+const activeDockKeyRef = ref<string | null>(null);
 
-/** The tab whose body is drawn in the active workspace. `null` only when there is no tab at all. */
-export const activeTabId = ref<string | null>(null);
+/**
+ * The currently selected drawer target (`applyDock`), kept even before any tab
+ * is created so browsing sessions with closed drawers never allocates empty
+ * `DrawerDock` entries in `drawerDocks`.
+ */
+interface ActiveDockTarget {
+  key: string;
+  sessionId: string | null;
+  workspace: WorkspaceInfo | null;
+}
+let activeTarget: ActiveDockTarget | null = null;
+
+/** Key of the currently active drawer (`""` when none yet). */
+export const activeDockKey = computed<string>(() => activeDockKeyRef.value ?? "");
+
+const EMPTY_TABS: DockTab[] = [];
+
+function ensureDockEntry(
+  key: string,
+  sessionId: string | null,
+  workspace: WorkspaceInfo | null,
+): DrawerDock {
+  const existing = drawerDocks.value.find((entry) => entry.key === key);
+  if (existing !== undefined) {
+    if (workspace !== null) existing.workspace = workspace;
+    return existing;
+  }
+  const created: DrawerDock = {
+    key,
+    sessionId,
+    workspace,
+    tabs: [],
+    activeTabId: null,
+    focusedId: null,
+  };
+  drawerDocks.value = [...drawerDocks.value, created];
+  // Read the entry back from the reactive array: its elements are wrapped on
+  // access, and every mutation must go through that proxy to re-render the host.
+  return drawerDocks.value.find((entry) => entry.key === key) ?? created;
+}
+
+function activeDockEntry(): DrawerDock | undefined {
+  const key = activeDockKeyRef.value;
+  if (key === null) return undefined;
+  return drawerDocks.value.find((entry) => entry.key === key);
+}
+
+function dockEntryContaining(tabId: string): DrawerDock | undefined {
+  return drawerDocks.value.find((entry) =>
+    entry.tabs.some((tab) => tab.id === tabId),
+  );
+}
+
+/** Every open tab of the active drawer, left to right. */
+export const tabs = computed<DockTab[]>({
+  get: () => activeDockEntry()?.tabs ?? EMPTY_TABS,
+  set: (next) => {
+    const entry = activeDockEntry();
+    if (entry !== undefined) entry.tabs = next;
+  },
+});
+
+/** The tab whose body is drawn in the active drawer. `null` only when there is no tab at all. */
+export const activeTabId = computed<string | null>({
+  get: () => activeDockEntry()?.activeTabId ?? null,
+  set: (next) => {
+    const entry = activeDockEntry();
+    if (entry !== undefined) entry.activeTabId = next;
+  },
+});
 
 /**
  * The pane a split starts from, and the one drawn as focused. Kept as an id and
  * not as a reference: the tree is replaced on every change, so a stored node
  * would go stale.
  */
-export const focusedId = ref<string | null>(null);
+export const focusedId = computed<string | null>({
+  get: () => activeDockEntry()?.focusedId ?? null,
+  set: (next) => {
+    const entry = activeDockEntry();
+    if (entry !== undefined) entry.focusedId = next;
+  },
+});
 
-/** The workspace the active refs currently mirror (see `applyDock`). */
-const layoutWorkspace = ref<string | null>(null);
+/**
+ * Browser panes whose agent asked for a view while their drawer is not on
+ * screen. The pane creates its child webview hidden (1x1, natively hidden) so
+ * the tool can drive it; switching to that session later measures the real
+ * rect and shows the same view.
+ */
+export const browserViewRequests = reactive(new Set<string>());
 
-/** Normalized key of the currently active workspace (`""` when none). */
-export const activeWorkspaceKey = computed<string>(
-  () => layoutWorkspace.value ?? "",
-);
-
-/** The key `applyDock` stores for a workspace: the folder, or `null` for none. */
-function workspaceKey(workspace: WorkspaceInfo | null): string | null {
-  return workspace?.path ?? null;
+export function requestBrowserView(paneId: string): void {
+  browserViewRequests.add(paneId);
 }
 
-function normalizedKey(key: string | null): string {
-  return key ?? "";
-}
-
-/** Mirrors the current active refs back into the active `WorkspaceDock` entry. */
-function syncActiveDockSnapshot(): void {
-  const key = normalizedKey(layoutWorkspace.value);
-  const existing = workspaceDocks.value.find((entry) => entry.key === key);
-  if (existing !== undefined) {
-    existing.tabs = tabs.value;
-    existing.activeTabId = activeTabId.value;
-    existing.focusedId = focusedId.value;
-  }
-}
-
-function ensureWorkspaceDock(workspace: WorkspaceInfo | null): WorkspaceDock {
-  const key = normalizedKey(workspaceKey(workspace));
-  const existing = workspaceDocks.value.find((entry) => entry.key === key);
-  if (existing !== undefined) {
-    if (workspace !== null) existing.workspace = workspace;
-    return existing;
-  }
-  const created: WorkspaceDock = {
-    key,
-    workspace,
-    tabs: [],
-    activeTabId: null,
-    focusedId: null,
-  };
-  workspaceDocks.value = [...workspaceDocks.value, created];
-  return created;
+export function clearBrowserViewRequest(paneId: string): void {
+  browserViewRequests.delete(paneId);
 }
 
 /** Instance ids are local and monotonic: stable keys for Vue, nothing durable. */
@@ -214,12 +279,10 @@ function makeInstance(
   return { id: nextInstanceId(), toolId, context } as ToolInstance;
 }
 
-/** One tab by id, searching the active workspace first and then background workspaces. */
+/** One tab by id, in whichever drawer holds it. */
 export function tabById(id: string | null): DockTab | undefined {
   if (id === null) return undefined;
-  const activeHit = tabs.value.find((tab) => tab.id === id);
-  if (activeHit !== undefined) return activeHit;
-  for (const dock of workspaceDocks.value) {
+  for (const dock of drawerDocks.value) {
     const hit = dock.tabs.find((tab) => tab.id === id);
     if (hit !== undefined) return hit;
   }
@@ -266,12 +329,14 @@ export function tabTitleKey(tab: DockTab): MessageKey {
 }
 
 /**
- * Replaces one tab through `next`, keeping the array (and therefore every other
- * tab's component tree and its tool state) untouched.
+ * Replaces one tab through `next`, in whichever drawer holds it, keeping the
+ * array (and therefore every other tab's component tree and its tool state)
+ * untouched.
  */
 function replaceTab(id: string, next: DockTab): void {
-  tabs.value = tabs.value.map((tab) => (tab.id === id ? next : tab));
-  syncActiveDockSnapshot();
+  const entry = dockEntryContaining(id);
+  if (entry === undefined) return;
+  entry.tabs = entry.tabs.map((tab) => (tab.id === id ? next : tab));
 }
 
 /**
@@ -287,6 +352,7 @@ function mapLeaves(tree: Pane, fn: (leaf: LeafPane) => Pane | null): Pane | null
   const right = mapLeaves(tree.children[1], fn);
   if (left === null) return right;
   if (right === null) return left;
+  if (left === tree.children[0] && right === tree.children[1]) return tree;
   return { kind: "split", direction: tree.direction, children: [left, right] };
 }
 
@@ -309,276 +375,371 @@ function splitAt(
   );
 }
 
-/**
- * Opens one empty tab when the drawer has none, so its first face is the tool
- * chooser and never a strip that only offers `+` (S1).
- *
- * Called when the drawer becomes visible (`App.vue`), and it RECONCILES FIRST for
- * the same reason `openTool` does: a drawer that is not current for its workspace
- * must be cleared before a tab is born in it, or the next reconcile erases the tab
- * that was just seeded.
- *
- * Where the seed deliberately does NOT live: inside `applyDock`. The reconcile runs
- * on inputs the drawer does not control (a settling workspace, a settings list),
- * and seeding there would reopen the tab the human just closed while the drawer was
- * on screen. Reopening the collapsed drawer runs this again, which is what S1 asks
- * for: opening the drawer always shows the chooser.
- *
- * Existing tabs are left exactly as they are — same ids, same active tab, same
- * panes — which is what makes collapsing and reopening free.
- */
-export function openDrawer(
-  workspace: WorkspaceInfo | null,
-  enabled: readonly string[],
-): void {
-  applyDock(workspace, enabled);
-  if (tabs.value.length === 0) addTab();
+function reconcileDockEntry(dock: DrawerDock, available: Set<string>): void {
+  let tabsChanged = false;
+  const nextTabs = dock.tabs.map((tab) => {
+    if (tab.layout === null) return tab;
+    const layout = mapLeaves(tab.layout, (leaf) =>
+      available.has(leaf.instance.toolId) ? leaf : null,
+    );
+    if (layout === tab.layout) return tab;
+    tabsChanged = true;
+    return { ...tab, layout };
+  });
+  if (tabsChanged) {
+    dock.tabs = nextTabs;
+  }
+  const nextActiveTabId = dock.tabs.some((tab) => tab.id === dock.activeTabId)
+    ? dock.activeTabId
+    : (dock.tabs[0]?.id ?? null);
+  if (nextActiveTabId !== dock.activeTabId) {
+    dock.activeTabId = nextActiveTabId;
+  }
+  const active = dock.tabs.find((tab) => tab.id === dock.activeTabId);
+  const panes = tabPanes(active);
+  const nextFocusedId = panes.some((instance) => instance.id === dock.focusedId)
+    ? dock.focusedId
+    : (panes[0]?.id ?? null);
+  if (nextFocusedId !== dock.focusedId) {
+    dock.focusedId = nextFocusedId;
+  }
+}
+
+/** Reconciles every drawer against the set of enabled tools (S5). */
+function reconcileAll(enabled: readonly string[]): void {
+  if (drawerDocks.value.length === 0) return;
+  const available = new Set(enabled);
+  for (const entry of drawerDocks.value) {
+    reconcileDockEntry(entry, available);
+  }
 }
 
 /**
- * Opens a new, EMPTY tab at the end of the strip and switches to it, so the `+` is
- * one click from the chooser. There is no limit on tabs (the request says so
- * explicitly: "No quiero tener un máximo de tools"); the only cap in the model is
- * the panes of one tab.
+ * Selects the drawer for `sessionId` (or the workspace shell when `null`) as the
+ * one the active refs mirror, and reconciles every drawer with enabled tools.
+ * Previous drawers keep their tabs: switching is a view change. Empty drawers
+ * are created lazily on first write so browsing chats never piles up empty entries.
  */
-export function addTab(): string {
+export function applyDock(
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+  sessionId: string | null = null,
+): void {
+  const key = drawerDockKey(sessionId, workspace);
+  activeTarget = { key, sessionId, workspace };
+  const existing = drawerDocks.value.find((entry) => entry.key === key);
+  if (existing !== undefined && workspace !== null) {
+    existing.workspace = workspace;
+  }
+  reconcileAll(enabled);
+  if (activeDockKeyRef.value !== key) {
+    activeDockKeyRef.value = key;
+  }
+}
+
+/** The drawer human/active-session actions write into. */
+function activeDockForWrite(
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+): DrawerDock {
+  reconcileAll(enabled);
+  let entry = activeDockEntry();
+  if (entry === undefined && activeTarget !== null) {
+    const targetMatches =
+      workspace === null ||
+      (activeTarget.workspace?.path ?? null) === workspace.path;
+    if (targetMatches) {
+      entry = ensureDockEntry(
+        activeTarget.key,
+        activeTarget.sessionId,
+        workspace ?? activeTarget.workspace,
+      );
+      activeDockKeyRef.value = entry.key;
+    }
+  }
+  // A write that names another workspace targets that workspace's shell drawer
+  // instead of leaking into whatever drawer happened to be active (the host
+  // keeps the active drawer in step; tests and the no-session shell may not).
+  if (
+    entry === undefined ||
+    (workspace !== null && (entry.workspace?.path ?? null) !== workspace.path)
+  ) {
+    const key = drawerDockKey(null, workspace);
+    entry = ensureDockEntry(key, null, workspace);
+    activeTarget = { key, sessionId: null, workspace };
+    activeDockKeyRef.value = key;
+  } else if (workspace !== null) {
+    entry.workspace = workspace;
+  }
+  return entry;
+}
+
+/**
+ * The drawer a call writes into: an explicit `sessionId` addresses that
+ * session's drawer without making it the visible one; no `sessionId` (or an
+ * empty one) means the active drawer. This is the single rule separating a
+ * background agent's drawer change from the drawer on screen.
+ */
+function targetDock(
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+  sessionId?: string | null,
+): DrawerDock {
+  if (typeof sessionId === "string" && sessionId !== "") {
+    const key = drawerDockKey(sessionId, workspace);
+    const entry = ensureDockEntry(key, sessionId, workspace);
+    reconcileAll(enabled);
+    return entry;
+  }
+  return activeDockForWrite(workspace, enabled);
+}
+
+function addTabTo(entry: DrawerDock): string {
   const tab: DockTab = { id: nextTabId(), title: null, layout: null };
-  tabs.value = [...tabs.value, tab];
-  activeTabId.value = tab.id;
+  entry.tabs = [...entry.tabs, tab];
+  entry.activeTabId = tab.id;
   // An empty tab has no pane to focus.
-  focusedId.value = null;
-  syncActiveDockSnapshot();
+  entry.focusedId = null;
   return tab.id;
 }
 
-/** Switches the drawn tab, and puts the focus on a pane of it. */
-export function activateTab(id: string): void {
-  const tab = tabs.value.find((candidate) => candidate.id === id);
+function activateTabIn(entry: DrawerDock, id: string): void {
+  const tab = entry.tabs.find((candidate) => candidate.id === id);
   if (tab === undefined) return;
-  activeTabId.value = tab.id;
+  entry.activeTabId = tab.id;
   const panes = tabPanes(tab);
-  if (!panes.some((instance) => instance.id === focusedId.value)) {
-    focusedId.value = panes[0]?.id ?? null;
+  if (!panes.some((instance) => instance.id === entry.focusedId)) {
+    entry.focusedId = panes[0]?.id ?? null;
   }
-  syncActiveDockSnapshot();
 }
 
-/**
- * Closes one tab and its panes. The neighbour that takes its place becomes active;
- * closing the last tab leaves the drawer with no tab at all, which is the "no tabs"
- * empty state with the `+` next to it, never an error.
- */
-export function closeTab(id: string): void {
-  const index = tabs.value.findIndex((tab) => tab.id === id);
+function closeTabIn(entry: DrawerDock, id: string): void {
+  const index = entry.tabs.findIndex((tab) => tab.id === id);
   if (index === -1) return;
-  const wasActive = activeTabId.value === id;
-  tabs.value = tabs.value.filter((tab) => tab.id !== id);
-  const neighbour = tabs.value[index] ?? tabs.value[index - 1];
-  if (wasActive) activeTabId.value = neighbour?.id ?? null;
-  // The focus may have lived in the tab that just went away.
-  const panes = tabPanes(activeTab());
-  if (!panes.some((instance) => instance.id === focusedId.value)) {
-    focusedId.value = panes[0]?.id ?? null;
+  const wasActive = entry.activeTabId === id;
+  entry.tabs = entry.tabs.filter((tab) => tab.id !== id);
+  const neighbour = entry.tabs[index] ?? entry.tabs[index - 1];
+  if (wasActive) entry.activeTabId = neighbour?.id ?? null;
+  const active = entry.tabs.find((tab) => tab.id === entry.activeTabId);
+  const panes = tabPanes(active);
+  if (!panes.some((instance) => instance.id === entry.focusedId)) {
+    entry.focusedId = panes[0]?.id ?? null;
   }
-  syncActiveDockSnapshot();
 }
 
-/**
- * The tab holding a pane of one tool, or `undefined` when no tab does.
- *
- * This is the app-wide half of the singleton rule: a pane of a `singleton` tool is
- * unique inside its tab, while a pane of an `appWide` tool is unique in the whole
- * drawer. The agent path (`App.vue`, through `openTool`) uses this to ACTIVATE the
- * tab that already holds the browser instead of opening a second pane, and the
- * chooser uses it to send the human to that tab instead of refusing the click.
- *
- * It only ever sees tabs of the drawer this module is current for: `applyDock`
- * clears them on a workspace change and `setTabTool` refuses a write into a stale
- * one, so a pane counted here is a pane the panel draws.
- */
-export function tabHoldingAppWideTool(toolId: ToolId): DockTab | undefined {
-  return tabs.value.find((tab) =>
+function tabHoldingAppWideToolIn(
+  entry: DrawerDock,
+  toolId: ToolId,
+): DockTab | undefined {
+  return entry.tabs.find((tab) =>
     tabPanes(tab).some((instance) => instance.toolId === toolId),
   );
 }
 
+function setTabToolIn(
+  entry: DrawerDock,
+  tabId: string,
+  toolId: ToolId,
+  workspace: WorkspaceInfo | null,
+): boolean {
+  const tab = entry.tabs.find((candidate) => candidate.id === tabId);
+  if (tab === undefined || tab.layout !== null) return false;
+  const definition = toolById(toolId);
+  if (definition === undefined) return false;
+  // The tab must be born in the drawer that is CURRENT for its workspace: a
+  // background write must name the same workspace the drawer was created for.
+  if ((entry.workspace?.path ?? null) !== (workspace?.path ?? null)) return false;
+  // The app-wide rule is per drawer: each session may own its own page.
+  if (
+    definition.appWide === true &&
+    tabHoldingAppWideToolIn(entry, toolId) !== undefined
+  ) {
+    return false;
+  }
+  const instance = makeInstance(toolId, workspace);
+  entry.tabs = entry.tabs.map((candidate) =>
+    candidate.id === tab.id
+      ? { ...candidate, layout: { kind: "leaf", instance } }
+      : candidate,
+  );
+  entry.activeTabId = tab.id;
+  entry.focusedId = instance.id;
+  return true;
+}
+
+function startToolInTabIn(
+  entry: DrawerDock,
+  tabId: string,
+  toolId: ToolId,
+  workspace: WorkspaceInfo | null,
+): boolean {
+  const tab = entry.tabs.find((candidate) => candidate.id === tabId);
+  if (tab === undefined) return false;
+  if (toolById(toolId)?.appWide === true) {
+    const holder = tabHoldingAppWideToolIn(entry, toolId);
+    if (holder !== undefined && holder.id !== tab.id) {
+      activateTabIn(entry, holder.id);
+      if (tab.layout === null) closeTabIn(entry, tab.id);
+      return true;
+    }
+  }
+  return setTabToolIn(entry, tabId, toolId, workspace);
+}
+
 /**
- * Starts a tool in an EMPTY tab: the empty area becomes the tab's single pane.
- * Refused for a tab that already holds a layout (a running tool is not replaced
- * silently; close it or close the tab), for an id the registry does not ship, for
- * a drawer that is not current for `workspace` (see below), and for an `appWide`
- * tool that already has a pane in ANY tab — the pane would be a second copy of the
- * same page or process, and the human must be sent to the tab that holds it (which
- * is what `tabHoldingAppWideTool` answers, and what `startToolInTab` does).
+ * Opens one empty tab when the drawer has none, so its first face is the tool
+ * chooser and never a strip that only offers `+` (S1).
  */
+export function openDrawer(
+  workspace: WorkspaceInfo | null,
+  enabled: readonly string[],
+  sessionId?: string | null,
+): void {
+  const entry = targetDock(workspace, enabled, sessionId);
+  if (entry.tabs.length === 0) addTabTo(entry);
+}
+
+/**
+ * Opens a new, EMPTY tab at the end of the active drawer's strip and switches to
+ * it, so the `+` is one click from the chooser.
+ */
+export function addTab(): string {
+  let entry = activeDockEntry();
+  if (entry === undefined && activeTarget !== null) {
+    entry = ensureDockEntry(
+      activeTarget.key,
+      activeTarget.sessionId,
+      activeTarget.workspace,
+    );
+    activeDockKeyRef.value = entry.key;
+  }
+  if (entry === undefined) return "";
+  return addTabTo(entry);
+}
+
+/** Switches the drawn tab, and puts the focus on a pane of it. */
+export function activateTab(id: string): void {
+  const entry = dockEntryContaining(id);
+  if (entry !== undefined) activateTabIn(entry, id);
+}
+
+/**
+ * Closes one tab and its panes. The neighbour that takes its place becomes active;
+ * closing the last tab leaves the drawer with no tab at all.
+ */
+export function closeTab(id: string): void {
+  const entry = dockEntryContaining(id);
+  if (entry !== undefined) closeTabIn(entry, id);
+}
+
+/**
+ * The tab holding a pane of one tool, or `undefined` when no tab does. Defaults
+ * to the active drawer; the app-wide rule applies per drawer.
+ */
+export function tabHoldingAppWideTool(
+  toolId: ToolId,
+  entry: DrawerDock | undefined = activeDockEntry(),
+): DockTab | undefined {
+  if (entry === undefined) return undefined;
+  return tabHoldingAppWideToolIn(entry, toolId);
+}
+
+/** Starts a tool in an EMPTY tab belonging to whichever drawer holds it. */
 export function setTabTool(
   tabId: string,
   toolId: ToolId,
   workspace: WorkspaceInfo | null,
 ): boolean {
-  const tab = tabById(tabId);
-  if (tab === undefined || tab.layout !== null) return false;
-  const definition = toolById(toolId);
-  if (definition === undefined) return false;
-  // The tab must be born in the drawer that is CURRENT for its workspace. Writing
-  // into a stale one is what made a pane unreachable: the pending reconcile (a
-  // workspace that settled, a settings list that arrived) cleared the tab after
-  // the fact, and until it ran the pane held an app-wide tool the panel never
-  // drew. `openTool` and the chooser reconcile first, so this only answers a
-  // caller that skipped it — and for that caller, refusing beats writing anyway.
-  if (layoutWorkspace.value !== workspaceKey(workspace)) return false;
-  // The app-wide rule, checked against every tab. The tab being filled is empty,
-  // so it cannot be the one holding it: a second pane is the only way this fires.
-  if (
-    definition.appWide === true &&
-    tabHoldingAppWideTool(toolId) !== undefined
-  ) {
-    return false;
-  }
-  const instance = makeInstance(toolId, workspace);
-  replaceTab(tab.id, { ...tab, layout: { kind: "leaf", instance } });
-  activeTabId.value = tab.id;
-  focusedId.value = instance.id;
-  syncActiveDockSnapshot();
-  return true;
+  const entry = dockEntryContaining(tabId);
+  if (entry === undefined) return false;
+  return setTabToolIn(entry, tabId, toolId, workspace);
 }
 
-/**
- * Starts one tool in an EMPTY tab on the HUMAN's behalf (a click in the chooser),
- * and does what the app-wide rule asks instead of only saying no: when the tool
- * already lives in another tab of the drawer, THAT tab is activated and the empty
- * tab the chooser belongs to goes away, because the request "show me the browser"
- * is already satisfied. A second pane is never created, so 45e9a1d's invariant
- * holds no matter how many tabs the human opens.
- *
- * Answers `true` when the tool is on screen afterwards.
- */
+/** Starts one tool in an EMPTY tab on the HUMAN's behalf (a click in the chooser). */
 export function startToolInTab(
   tabId: string,
   toolId: ToolId,
   workspace: WorkspaceInfo | null,
 ): boolean {
-  const tab = tabById(tabId);
-  if (tab === undefined) return false;
-  if (toolById(toolId)?.appWide === true) {
-    const holder = tabHoldingAppWideTool(toolId);
-    if (holder !== undefined && holder.id !== tab.id) {
-      activateTab(holder.id);
-      // The chooser only exists in an empty tab, and an empty tab left behind is
-      // litter that offers nothing the tab on screen does not already show.
-      if (tab.layout === null) closeTab(tab.id);
-      return true;
-    }
-  }
-  return setTabTool(tabId, toolId, workspace);
+  const entry = dockEntryContaining(tabId);
+  if (entry === undefined) return false;
+  return startToolInTabIn(entry, tabId, toolId, workspace);
 }
 
 /**
- * The one entry point for "open this tool for `workspace`" when the caller has no
- * tab in mind — the agent's `embed-need-view` path in `App.vue`.
- *
- * It RECONCILES FIRST and writes second, and that ordering is the whole point: the
- * reconcile that a workspace change (or a settings list that just arrived) triggers
- * would otherwise run after the write and clear the tab that was just created —
- * leaving the drawer open, empty, and the request silently lost. Reconciling first
- * also means the app-wide lookup below can only see panes the panel draws, and that
- * the tab is created in a drawer that is already current for its workspace, so any
- * later reconcile with the same inputs is a no-op.
- *
- * An app-wide tool that already lives in the drawer is REVEALED, never duplicated;
- * otherwise the drawer's EMPTY active tab becomes the tool, and only when there is
- * none (or the active tab already holds a layout) does a new tab open for it. That
- * second rule is what keeps `openDrawer`'s chooser tab from being left behind as an
- * orphan when the agent opens a pane in a drawer that was just opened.
- *
- * Answers the tab showing the tool, or `null` when the registry does not ship it
- * (nothing is left behind in that case).
+ * The one entry point for "open this tool" when the caller has no tab in mind.
+ * With a `sessionId` it prepares that session's drawer without touching the
+ * visible one; without it, the active drawer.
  */
 export function openTool(
   toolId: ToolId,
   workspace: WorkspaceInfo | null,
   enabled: readonly string[],
+  sessionId?: string | null,
 ): string | null {
-  // The same inputs the host reconciles on, applied NOW instead of after this
-  // write. A pending workspace switch therefore clears the drawer BEFORE the tab
-  // exists, which is the only ordering in which a new tab cannot be wiped.
-  applyDock(workspace, enabled);
+  const entry = targetDock(workspace, enabled, sessionId);
   const definition = toolById(toolId);
   if (definition === undefined) return null;
   if (definition.appWide === true) {
-    const holder = tabHoldingAppWideTool(toolId);
+    const holder = tabHoldingAppWideToolIn(entry, toolId);
     if (holder !== undefined) {
-      activateTab(holder.id);
+      activateTabIn(entry, holder.id);
       return holder.id;
     }
   }
-  const current = activeTab();
+  const current = entry.tabs.find((tab) => tab.id === entry.activeTabId);
   const tabId =
-    current !== undefined && current.layout === null ? current.id : addTab();
-  if (!startToolInTab(tabId, toolId, workspace)) {
-    // Nothing was started: no empty tab is left behind as the trace of the failure.
-    closeTab(tabId);
+    current !== undefined && current.layout === null ? current.id : addTabTo(entry);
+  if (!startToolInTabIn(entry, tabId, toolId, workspace)) {
+    closeTabIn(entry, tabId);
     return null;
   }
   return tabId;
 }
 
 /**
- * Opens or focuses a Document pane pointed at `path`:
- * - If a Document pane already holds that exact `path`, focuses its tab.
- * - If a Document pane is empty (`path === ""`), loads `path` into it.
- * - Otherwise opens a new Document tab so existing open documents stay untouched.
+ * Opens or focuses a Document pane pointed at `path` in the addressed drawer:
+ * an exact path is revealed, an empty Document pane is loaded, and otherwise a
+ * new Document tab opens so existing open documents stay untouched.
  */
 export function openDocumentInDrawer(
   path: string,
   workspace: WorkspaceInfo | null,
   enabled: readonly string[],
+  sessionId?: string | null,
 ): string | null {
   const trimmed = path.trim();
-  applyDock(workspace, enabled);
+  const entry = targetDock(workspace, enabled, sessionId);
   if (!enabled.includes("document")) return null;
 
-  let emptyTarget: { tabId: string; paneId: string } | null = null;
-  for (const tab of tabs.value) {
+  for (const tab of entry.tabs) {
     if (tab.layout === null) continue;
     for (const slot of leafSlots(tab.layout)) {
       if (slot.instance.toolId !== "document") continue;
       if (slot.instance.context.path === trimmed) {
-        activeTabId.value = tab.id;
-        focusedId.value = slot.instance.id;
-        syncActiveDockSnapshot();
+        entry.activeTabId = tab.id;
+        entry.focusedId = slot.instance.id;
         return tab.id;
       }
-      if (emptyTarget === null && slot.instance.context.path === "") {
-        emptyTarget = { tabId: tab.id, paneId: slot.instance.id };
+      if (slot.instance.context.path === "") {
+        const targetPaneId = slot.instance.id;
+        const layout = mapLeaves(tab.layout, (leaf) =>
+          leaf.instance.id === targetPaneId && leaf.instance.toolId === "document"
+            ? {
+                kind: "leaf",
+                instance: { ...leaf.instance, context: { path: trimmed } },
+              }
+            : leaf,
+        );
+        replaceTab(tab.id, { ...tab, layout });
+        entry.activeTabId = tab.id;
+        entry.focusedId = targetPaneId;
+        return tab.id;
       }
     }
   }
 
-  if (emptyTarget !== null) {
-    const tab = tabById(emptyTarget.tabId);
-    if (tab && tab.layout !== null) {
-      const targetPaneId = emptyTarget.paneId;
-      const layout = mapLeaves(tab.layout, (leaf) =>
-        leaf.instance.id === targetPaneId && leaf.instance.toolId === "document"
-          ? {
-              kind: "leaf",
-              instance: {
-                ...leaf.instance,
-                context: { path: trimmed },
-              },
-            }
-          : leaf,
-      );
-      replaceTab(tab.id, { ...tab, layout });
-      activeTabId.value = tab.id;
-      focusedId.value = targetPaneId;
-      syncActiveDockSnapshot();
-      return tab.id;
-    }
-  }
-
-  const tabId = openTool("document", workspace, enabled);
+  const tabId = openTool("document", workspace, enabled, sessionId);
   if (tabId === null) return null;
   const tab = tabById(tabId);
   if (tab && tab.layout !== null) {
@@ -586,10 +747,7 @@ export function openDocumentInDrawer(
       leaf.instance.toolId === "document"
         ? {
             kind: "leaf",
-            instance: {
-              ...leaf.instance,
-              context: { path: trimmed },
-            },
+            instance: { ...leaf.instance, context: { path: trimmed } },
           }
         : leaf,
     );
@@ -598,10 +756,7 @@ export function openDocumentInDrawer(
   return tabId;
 }
 
-/**
- * One-shot target handed to a `FilesTool` pane when a chat link or artifact
- * asks to expand ancestor directories and reveal a specific file or directory.
- */
+/** One-shot target handed to a `FilesTool` pane when a chat link or artifact asks to reveal a path. */
 export interface FilesOpenTarget {
   rootPath: string;
   relPath: string;
@@ -616,21 +771,7 @@ export const filesOpenTarget = ref<FilesOpenTarget | null>(null);
 
 /**
  * S3 of `chat-artifact-previews.md`: opens (or reveals) the Files pane that shows
- * one artifact of `rootPath`.
- *
- * It is the drawer half of a click in the chat, so it must never take the drawer
- * over: the tool strip stays where it is and the artifact is drawn by a `Files`
- * pane, beside whatever the human already had open. Three cases, the same shape
- * `openDocumentInDrawer` uses:
- *
- *  1. a `Files` pane on `rootPath` is already previewing `relPath` — reveal it;
- *  2. a `Files` pane on `rootPath` (or one with no root yet) exists — point it at
- *     the new file and reveal it, so previews do not pile up panes;
- *  3. there is none — open the tool and point the new pane at the file.
- *
- * `null` when the tool is off (`enabledTools`): the inline previews still render
- * (S2), only the click-to-open does nothing. A blank root or path is refused for
- * the same reason — a pane pointed at nothing is a pane nobody asked for.
+ * one artifact of `rootPath` in the active drawer.
  */
 export function openFileInDrawer(
   rootPath: string,
@@ -638,21 +779,20 @@ export function openFileInDrawer(
   workspace: WorkspaceInfo | null,
   enabled: readonly string[],
 ): string | null {
-  applyDock(workspace, enabled);
+  const entry = activeDockForWrite(workspace, enabled);
   if (!enabled.includes("files")) return null;
   const root = rootPath.trim();
   const rel = relPath.trim();
   if (root === "" || rel === "") return null;
 
   let reusable: { tabId: string; paneId: string; rootPath: string } | null = null;
-  for (const tab of tabs.value) {
+  for (const tab of entry.tabs) {
     if (tab.layout === null) continue;
     for (const slot of leafSlots(tab.layout)) {
       if (slot.instance.toolId !== "files") continue;
       const context = slot.instance.context;
       if (context.rootPath !== root && context.rootPath !== "") continue;
       if (context.rootPath === root && context.previewPath === rel) {
-        // Case 1: the same file is already on screen. Reveal, never duplicate.
         filesTargetSeq += 1;
         filesOpenTarget.value = {
           rootPath: root,
@@ -661,13 +801,10 @@ export function openFileInDrawer(
           paneId: slot.instance.id,
           seq: filesTargetSeq,
         };
-        activeTabId.value = tab.id;
-        focusedId.value = slot.instance.id;
-        syncActiveDockSnapshot();
+        entry.activeTabId = tab.id;
+        entry.focusedId = slot.instance.id;
         return tab.id;
       }
-      // Case 2: this pane can be re-pointed at the file. The first candidate
-      // wins, so the leftmost pane of the drawer keeps the role.
       if (reusable === null) {
         reusable = {
           tabId: tab.id,
@@ -679,9 +816,6 @@ export function openFileInDrawer(
   }
 
   if (reusable !== null) {
-    // A pane with no root yet (the drawer opened before a workspace settled)
-    // adopts this one first: `setContextPath` drops the preview, so the file is
-    // written onto the root that just landed.
     if (reusable.rootPath !== root) {
       setContextPath(reusable.tabId, reusable.paneId, root);
     }
@@ -696,9 +830,8 @@ export function openFileInDrawer(
     };
     const updated = tabById(reusable.tabId);
     if (updated !== undefined) {
-      activeTabId.value = updated.id;
-      focusedId.value = reusable.paneId;
-      syncActiveDockSnapshot();
+      entry.activeTabId = updated.id;
+      entry.focusedId = reusable.paneId;
       return updated.id;
     }
   }
@@ -708,10 +841,6 @@ export function openFileInDrawer(
   const tab = tabById(tabId);
   const pane = tab === undefined ? undefined : tabPanes(tab)[0];
   if (pane === undefined || pane.toolId !== "files") return tabId;
-  // `openTool` points a fresh Files pane at the ACTIVE workspace, which is the
-  // root the caller asked for in almost every case. When it is not (a pane that
-  // was already open on another folder), the folder is written first: a preview
-  // path only means something relative to the root it was resolved against.
   if (pane.context.rootPath !== root) {
     setContextPath(tabId, pane.id, root);
   }
@@ -737,13 +866,13 @@ export function openDirectoryInDrawer(
   workspace: WorkspaceInfo | null,
   enabled: readonly string[],
 ): string | null {
-  applyDock(workspace, enabled);
+  const entry = activeDockForWrite(workspace, enabled);
   if (!enabled.includes("files")) return null;
   const root = rootPath.trim();
   const rel = relPath.trim();
   if (root === "") return null;
 
-  for (const tab of tabs.value) {
+  for (const tab of entry.tabs) {
     if (tab.layout === null) continue;
     for (const slot of leafSlots(tab.layout)) {
       if (
@@ -758,9 +887,8 @@ export function openDirectoryInDrawer(
           paneId: slot.instance.id,
           seq: filesTargetSeq,
         };
-        activeTabId.value = tab.id;
-        focusedId.value = slot.instance.id;
-        syncActiveDockSnapshot();
+        entry.activeTabId = tab.id;
+        entry.focusedId = slot.instance.id;
         return tab.id;
       }
     }
@@ -786,15 +914,7 @@ export function openDirectoryInDrawer(
   return tabId;
 }
 
-/**
- * S3: points one `Files` pane's preview at another file, or clears it. The only
- * writer of `context.previewPath`, so a pane can be re-pointed but never
- * half-re-pointed — the same rule `setContextPath` enforces for the folder.
- *
- * `null` closes the preview; `FilesTool` calls this on its own close button so a
- * second click on the same artifact in the chat opens it again instead of finding
- * an identical preview already recorded.
- */
+/** S3: points one `Files` pane's preview at another file, or clears it. */
 export function setFilePreviewPath(
   tabId: string,
   instanceId: string,
@@ -817,23 +937,15 @@ export function setFilePreviewPath(
   replaceTab(tab.id, { ...tab, layout });
 }
 
-/**
- * Splits one pane in two inside its tab. The new pane shows the same tool with the
- * same context, which is the useful starting point: a second Files pane on the same
- * folder, one "Browse" away from a different one; a second shell in the same
- * directory, one `cd` away from another.
- *
- * Refused — and the buttons are hidden, so it cannot be clicked — when the tool is
- * a singleton, when the pane is already at the depth cap, or when THAT TAB already
- * holds `MAX_PANES` panes. Other tabs are never consulted.
- */
+/** Splits one pane in two inside its tab, respecting the singleton and pane caps. */
 export function splitPane(
   tabId: string,
   instanceId: string,
   direction: SplitDirection,
 ): void {
-  const tab = tabById(tabId);
-  if (tab === undefined || tab.layout === null) return;
+  const entry = dockEntryContaining(tabId);
+  const tab = entry?.tabs.find((candidate) => candidate.id === tabId);
+  if (entry === undefined || tab === undefined || tab.layout === null) return;
   const slots = leafSlots(tab.layout);
   if (slots.length >= MAX_PANES) return;
   const slot = slots.find((candidate) => candidate.instance.id === instanceId);
@@ -842,9 +954,6 @@ export function splitPane(
   const twin = {
     ...slot.instance,
     id: nextInstanceId(),
-    // A cloned Files pane starts on the same folder but with no preview: the file
-    // the first pane shows is already on screen there, and copying the preview
-    // would make the new pane look like a second copy of it (S3).
     context:
       slot.instance.toolId === "files"
         ? { ...slot.instance.context, previewPath: null }
@@ -853,26 +962,21 @@ export function splitPane(
   const layout = splitAt(tab.layout, instanceId, direction, twin);
   if (layout === null) return;
   replaceTab(tab.id, { ...tab, layout });
-  focusedId.value = twin.id;
-  syncActiveDockSnapshot();
+  entry.focusedId = twin.id;
 }
 
-/**
- * Closes one pane and collapses its tab's tree around the gap. The LAST pane of a
- * tab is never closed here: a tool needs somewhere to live, and the way to get rid
- * of the tab is closing the tab (which is why the pane button hides itself).
- */
+/** Closes one pane and collapses its tab's tree around the gap. */
 export function closePane(tabId: string, instanceId: string): void {
-  const tab = tabById(tabId);
-  if (tab === undefined || tab.layout === null) return;
+  const entry = dockEntryContaining(tabId);
+  const tab = entry?.tabs.find((candidate) => candidate.id === tabId);
+  if (entry === undefined || tab === undefined || tab.layout === null) return;
   if (tab.layout.kind === "leaf") return;
   const layout = mapLeaves(tab.layout, (leaf) =>
     leaf.instance.id === instanceId ? null : leaf,
   );
   replaceTab(tab.id, { ...tab, layout });
-  if (focusedId.value === instanceId) {
-    focusedId.value = leafSlots(layout)[0]?.instance.id ?? null;
-    syncActiveDockSnapshot();
+  if (entry.focusedId === instanceId) {
+    entry.focusedId = leafSlots(layout)[0]?.instance.id ?? null;
   }
 }
 
@@ -888,11 +992,7 @@ export function contextPath(instance: ToolInstance): string | null {
   }
 }
 
-/**
- * Points one pane at another folder. This is how a second Files pane (or a second
- * shell) gets its OWN root instead of the workspace's: the context is per instance,
- * and the pane remounts on it because the mount key includes it.
- */
+/** Points one pane at another folder (per-instance context). */
 export function setContextPath(
   tabId: string,
   instanceId: string,
@@ -906,9 +1006,6 @@ export function setContextPath(
     if (leaf.instance.id !== instanceId) return leaf;
     const instance = leaf.instance;
     if (instance.toolId === "files") {
-      // A different folder is a different file tree: the preview of the previous
-      // root cannot survive it, so the context drops it (S3 of
-      // `chat-artifact-previews.md`).
       return {
         kind: "leaf",
         instance: {
@@ -923,7 +1020,6 @@ export function setContextPath(
         instance: { ...instance, context: { ...instance.context, cwd: trimmed } },
       };
     }
-    // Changes and Browser read the active workspace; a path is not theirs.
     return leaf;
   });
   replaceTab(tab.id, { ...tab, layout });
@@ -931,76 +1027,81 @@ export function setContextPath(
 
 /** Marks one pane as the one a split starts from, and as the drawn-focused one. */
 export function focusPane(instanceId: string): void {
-  focusedId.value = instanceId;
-  syncActiveDockSnapshot();
+  const entry = activeDockEntry();
+  if (entry !== undefined) entry.focusedId = instanceId;
 }
 
-/** Reconciles one workspace dock against the set of enabled tools. */
-function reconcileDockEntry(dock: WorkspaceDock, available: Set<string>): void {
-  dock.tabs = dock.tabs.map((tab) => {
-    if (tab.layout === null) return tab;
-    const layout = mapLeaves(tab.layout, (leaf) =>
-      available.has(leaf.instance.toolId) ? leaf : null,
-    );
-    return layout === tab.layout ? tab : { ...tab, layout };
-  });
-  if (!dock.tabs.some((tab) => tab.id === dock.activeTabId)) {
-    dock.activeTabId = dock.tabs[0]?.id ?? null;
-  }
-  const active = dock.tabs.find((tab) => tab.id === dock.activeTabId);
-  const panes = tabPanes(active);
-  if (!panes.some((instance) => instance.id === dock.focusedId)) {
-    dock.focusedId = panes[0]?.id ?? null;
+function clearBrowserRequestsFor(dock: DrawerDock): void {
+  for (const pane of panesIn(dock)) {
+    browserViewRequests.delete(pane.id);
   }
 }
 
 /**
- * Reconciles every workspace dock with the active workspace and enabled tools.
- *
- *  1. Switching workspaces swaps the active tab strip to that workspace's
- *     persisted `WorkspaceDock` entry WITHOUT wiping the previous workspace's
- *     tabs, so users can work across multiple workspaces simultaneously and
- *     return to every workspace's tabs intact.
- *  2. Disabling a tool in Settings closes its panes across every workspace dock
- *     (S5: an off tool is never kept mounted in the background).
- */
-export function applyDock(
-  workspace: WorkspaceInfo | null,
-  enabled: readonly string[],
-): void {
-  const key = workspaceKey(workspace);
-  const available = new Set(enabled);
-
-  // Persist any edits made to the previous workspace before switching.
-  if (layoutWorkspace.value !== key) {
-    syncActiveDockSnapshot();
-    layoutWorkspace.value = key;
-  }
-
-  const target = ensureWorkspaceDock(workspace);
-
-  // Reconcile disabled tools across all workspaces so no hidden workspace keeps
-  // a disabled tool (such as Terminal or Browser) running in the background.
-  for (const entry of workspaceDocks.value) {
-    reconcileDockEntry(entry, available);
-  }
-
-  tabs.value = target.tabs;
-  activeTabId.value = target.activeTabId;
-  focusedId.value = target.focusedId;
-}
-
-/**
- * Drops a removed workspace's persisted dock entry so its hidden mounted panes
- * (Terminals, Browser webviews, Files) unmount cleanly.
+ * Drops a removed workspace's persisted drawers (the workspace shell and every
+ * session drawer of that workspace) so their hidden mounted panes unmount.
  */
 export function forgetWorkspaceDock(path: string): void {
-  const key = normalizedKey(path);
-  if (!workspaceDocks.value.some((entry) => entry.key === key)) return;
-  workspaceDocks.value = workspaceDocks.value.filter((entry) => entry.key !== key);
-  if (normalizedKey(layoutWorkspace.value) === key) {
-    tabs.value = [];
-    activeTabId.value = null;
-    focusedId.value = null;
+  const matches = (entry: DrawerDock) => (entry.workspace?.path ?? "") === path;
+  const removed = drawerDocks.value.filter(matches);
+  if (removed.length > 0) {
+    for (const dock of removed) clearBrowserRequestsFor(dock);
+    drawerDocks.value = drawerDocks.value.filter((entry) => !matches(entry));
   }
+  if ((activeTarget?.workspace?.path ?? "") === path) activeTarget = null;
+  if (activeDockEntry() === undefined) activeDockKeyRef.value = null;
+}
+
+/**
+ * Drops a deleted chat session's drawer so its mounted panes (Terminal PTYs,
+ * native Browser webviews, Document disk pollers) unmount immediately.
+ */
+export function forgetSessionDock(sessionId: string): void {
+  const key = drawerDockKey(sessionId, null);
+  const removed = drawerDocks.value.filter((entry) => entry.key === key);
+  if (removed.length > 0) {
+    for (const dock of removed) clearBrowserRequestsFor(dock);
+    drawerDocks.value = drawerDocks.value.filter((entry) => entry.key !== key);
+  }
+  if (activeTarget?.key === key) activeTarget = null;
+  if (activeDockKeyRef.value === key) activeDockKeyRef.value = null;
+}
+
+// ── per-session access for the terminal handoff ──────────────────────────────
+
+/** The drawer entry for one session (or the active one when `sessionId` is absent). */
+export function dockForSession(
+  sessionId: string | null | undefined,
+  workspace: WorkspaceInfo | null,
+): DrawerDock | undefined {
+  if (!sessionId) return activeDockEntry();
+  return drawerDocks.value.find(
+    (entry) => entry.key === drawerDockKey(sessionId, workspace),
+  );
+}
+
+/** The focused pane of one drawer when it holds `toolId`. */
+export function focusedPaneIn(
+  dock: DrawerDock,
+  toolId: ToolId,
+): ToolInstance | undefined {
+  const tab = dock.tabs.find((candidate) => candidate.id === dock.activeTabId);
+  return tabPanes(tab).find(
+    (instance) => instance.id === dock.focusedId && instance.toolId === toolId,
+  );
+}
+
+/** Every pane instance of one drawer, in tab order. */
+export function panesIn(dock: DrawerDock): ToolInstance[] {
+  return dock.tabs.flatMap((tab) => tabPanes(tab));
+}
+
+/** Activates a tab inside one drawer without making that drawer active. */
+export function activateTabInDock(dock: DrawerDock, tabId: string): void {
+  activateTabIn(dock, tabId);
+}
+
+/** Focuses a pane inside one drawer without making that drawer active. */
+export function focusPaneInDock(dock: DrawerDock, paneId: string): void {
+  dock.focusedId = paneId;
 }

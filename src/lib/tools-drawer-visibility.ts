@@ -1,5 +1,5 @@
 // Whether the right tools drawer is shown is a property of the selected chat
-// (issues #2 and #3), unlike the tabs inside it, which stay workspace-scoped.
+// (issues #2 and #3), and the tabs inside it are that chat's own drawer too.
 //
 // `App.vue` owns the two stores: a reactive map keyed by the active session id
 // and the fallback used while no chat is selected. This module owns the rule

@@ -119,6 +119,7 @@ import {
 } from "./browser-tabs";
 import BrowserTabs from "./BrowserTabs.vue";
 import { browserActivity, visibilityRequests } from "./browser-activity";
+import { browserViewRequests, clearBrowserViewRequest } from "./dock";
 
 const props = defineProps<{
   workspace: WorkspaceInfo | null;
@@ -132,6 +133,10 @@ const props = defineProps<{
    * loaded; absent means "on screen".
    */
   visible?: boolean;
+  /** The session whose drawer owns this pane; tags the native views it creates. */
+  sessionId?: string | null;
+  /** This pane's dock instance id, the key for background view requests. */
+  paneId?: string;
 }>();
 
 const activity = browserActivity(() => props.active !== false && props.visible !== false);
@@ -964,6 +969,7 @@ async function createTab(initialTarget: string = START_URL): Promise<void> {
       rect.width,
       rect.height,
       initialTarget,
+      props.sessionId ?? null,
     );
     if (disposed) {
       void embedClose(id).catch(() => {});
@@ -984,6 +990,7 @@ async function createTab(initialTarget: string = START_URL): Promise<void> {
     urlTo(id, initialUrl);
     sentRect = rect;
     sentRectView = id;
+    if (props.paneId) clearBrowserViewRequest(props.paneId);
 
     // If the user switched drawer tabs or opened a modal while `embedCreate`
     // was in flight, keep the new tab alive but immediately hide it natively.
@@ -1007,6 +1014,76 @@ async function createTab(initialTarget: string = START_URL): Promise<void> {
   } finally {
     if (!disposed) creating.value = false;
   }
+}
+
+/**
+ * Creates the pane's page view while the pane is off screen: an agent in a
+ * background session needs a view to drive, but nothing must appear over the
+ * human's current drawer. The view is born at 1x1 and hidden natively; when the
+ * human switches to this session, the visible watcher places and shows the SAME
+ * view (same document, same history).
+ */
+async function createBackgroundTab(): Promise<void> {
+  if (
+    creating.value ||
+    disposed ||
+    surfaceVisible.value ||
+    hasTabs.value ||
+    tabs.value.tabs.length >= MAX_BROWSER_TABS
+  ) {
+    return;
+  }
+  creating.value = true;
+  status.value = null;
+  try {
+    // Born natively hidden in Rust before `mark_ready`, avoiding any 1x1 flash
+    // on the visible drawer and avoiding a post-create hide that could race
+    // with the user switching to this session while `embedCreate` is in flight.
+    const id = await embedCreate(
+      0,
+      0,
+      1,
+      1,
+      START_URL,
+      props.sessionId ?? null,
+      true,
+    );
+    if (disposed) {
+      void embedClose(id).catch(() => {});
+      return;
+    }
+    const initialUrl = await embedUrl(id).catch(() => START_URL);
+    if (disposed) {
+      void embedClose(id).catch(() => {});
+      return;
+    }
+    const opened = openTab(tabs.value, { id, openerId: null });
+    if (!opened.opened) {
+      void embedClose(id).catch(() => {});
+      return;
+    }
+    tabs.value = opened.state;
+    urlTo(id, initialUrl);
+    if (props.paneId) clearBrowserViewRequest(props.paneId);
+    debugLog(`browser pane: created hidden tab ${id} for a background session`);
+    void adoptPendingPopups();
+  } catch (cause) {
+    if (!disposed) {
+      status.value = t("tools.browser.createError", {
+        message: commandErrorMessage(cause),
+      });
+    }
+  } finally {
+    if (!disposed) creating.value = false;
+  }
+}
+
+/** A background agent asked this pane for a view and none exists yet. */
+function maybeCreateHiddenTab(): void {
+  if (disposed) return;
+  if (hasTabs.value || surfaceVisible.value || creating.value) return;
+  if (!props.paneId || !browserViewRequests.has(props.paneId)) return;
+  void createBackgroundTab();
 }
 
 /** Opens a new blank browser tab when the user clicks `+` in the strip. */
@@ -1147,6 +1224,7 @@ async function start(): Promise<void> {
     }
   }
   if (!disposed) activity.start();
+  maybeCreateHiddenTab();
 }
 
 /**
@@ -1199,6 +1277,12 @@ watch(
   { flush: "post" },
 );
 
+// A background session's agent asked for a view while this pane is parked.
+watch(
+  () => (props.paneId ? browserViewRequests.has(props.paneId) : false),
+  () => maybeCreateHiddenTab(),
+);
+
 /**
  * Unified visibility watcher covering drawer tab switches (Browser -> Files ->
  * Browser), drawer collapse/reopen, and modal overlays.
@@ -1226,6 +1310,7 @@ watch(
       void createTab();
       return;
     }
+    if (props.paneId) clearBrowserViewRequest(props.paneId);
     debugLog(`browser pane: revealing ${tabs.value.tabs.length} view(s)`);
     const id = activeViewId.value;
     if (id !== null) void placeAndShow(id);
@@ -1239,6 +1324,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  if (props.paneId) clearBrowserViewRequest(props.paneId);
   activity.stop();
   unwatchLayout();
   if (unsubscribeNav !== null) {

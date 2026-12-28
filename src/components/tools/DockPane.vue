@@ -66,6 +66,8 @@ const props = defineProps<{
   /** The drawer around this pane is on screen (a browser pane needs it too). */
   visible: boolean;
   workspace: WorkspaceInfo | null;
+  /** The session whose drawer owns this pane, or `null` for the workspace shell. */
+  sessionId: string | null;
 }>();
 
 /**
@@ -130,15 +132,20 @@ const binding = computed(() => {
         workspace: props.workspace,
         active: props.active,
         visible: props.visible,
+        sessionId: props.sessionId,
       };
     case "browser":
       // `active`: the pane's tab is drawn, so the child webview may exist.
       // `visible`: the drawer it lives in is drawn, so the view may be shown;
       // when the drawer hides, the pane hides the view instead of closing it.
+      // `sessionId` tags the native view's owner so the agent tools of another
+      // session can neither see nor drive it.
       return {
         workspace: props.workspace,
         active: props.active,
         visible: props.visible,
+        sessionId: props.sessionId,
+        paneId: instance.id,
       };
   }
 });

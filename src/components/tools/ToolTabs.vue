@@ -57,17 +57,17 @@ import { enabledTools } from "@/lib/preferences";
 import DockNode from "./DockNode.vue";
 import {
   activateTab,
+  activeDockKey,
   activeTabId,
-  activeWorkspaceKey,
   addTab,
   applyDock,
   closeTab,
+  drawerDocks,
   startToolInTab,
   tabHoldingAppWideTool,
   tabPanes,
   tabTitleKey,
   tabs,
-  workspaceDocks,
   type DockTab,
 } from "./dock";
 import { toolById, visibleTools, type ToolDefinition } from "./registry";
@@ -76,13 +76,19 @@ const props = withDefaults(
   defineProps<{
     workspace: WorkspaceInfo | null;
     /**
+     * The chat session whose drawer this host draws. `null` is the empty shell,
+     * which keeps a workspace-scoped drawer; every session owns its own so a
+     * background agent cannot open a document or page in the visible drawer.
+     */
+    sessionId?: string | null;
+    /**
      * The drawer around this host is on screen. Only one tool cares — a child
      * webview is not hidden by CSS — and absent means "on screen", so a host
      * rendered somewhere else keeps working.
      */
     visible?: boolean;
   }>(),
-  { visible: true },
+  { visible: true, sessionId: null },
 );
 
 /** S5: the enabled tools, in registry order — the whole tool chooser. */
@@ -109,8 +115,12 @@ function heldElsewhere(tool: ToolDefinition): DockTab | undefined {
  * being reopened after the human flipped a switch while it was collapsed.
  */
 watch(
-  [() => props.workspace?.path ?? null, () => enabledTools.value.join(",")],
-  () => applyDock(props.workspace, enabledTools.value),
+  [
+    () => props.workspace?.path ?? null,
+    () => props.sessionId ?? null,
+    () => enabledTools.value.join(","),
+  ],
+  () => applyDock(props.workspace, enabledTools.value, props.sessionId ?? null),
   { immediate: true },
 );
 
@@ -196,13 +206,15 @@ function start(tabId: string, toolId: ToolDefinition["id"]): void {
       </Button>
     </div>
 
-    <!-- Every workspace's tabs stay mounted (`v-show`), so switching workspaces
-         and switching back preserves live Terminals, Browser tabs, Files, and
-         Documents without teardown. -->
-    <template v-for="dock in workspaceDocks" :key="dock.key">
+    <!-- Every drawer's tabs stay mounted (`v-show`), so switching sessions or
+         workspaces and switching back preserves live Terminals, Browser tabs,
+         Files, and Documents without teardown. Only the active drawer's active
+         tab is drawn; every other pane stays parked (Browser hides its native
+         view). -->
+    <template v-for="dock in drawerDocks" :key="dock.key">
       <div
         v-for="tab in dock.tabs"
-        v-show="dock.key === activeWorkspaceKey && tab.id === activeTabId"
+        v-show="dock.key === activeDockKey && tab.id === activeTabId"
         :key="`${dock.key}:${tab.id}`"
         class="flex min-h-0 flex-1 flex-col"
       >
@@ -211,9 +223,10 @@ function start(tabId: string, toolId: ToolDefinition["id"]): void {
           :node="tab.layout"
           :tab-id="tab.id"
           :depth="0"
-          :active="dock.key === activeWorkspaceKey && tab.id === activeTabId"
+          :active="dock.key === activeDockKey && tab.id === activeTabId"
           :visible="props.visible"
           :workspace="dock.workspace"
+          :session-id="dock.sessionId"
         />
 
         <!-- An empty tab: the chooser. Only enabled tools are offered (S5), and

@@ -1,3 +1,31 @@
+<script lang="ts">
+interface MountedDocPane {
+  path: () => string;
+  active: () => boolean;
+}
+
+/**
+ * Mounted Document panes grouped by session key (`""` for the session-less
+ * shell). Keeps `docSetActive` accurate when a session has multiple Document
+ * tabs (tab switches update it, and closing one tab falls back to a surviving
+ * tab instead of clearing the active document).
+ */
+const mountedDocsBySession = new Map<string, Set<MountedDocPane>>();
+
+function remainingDocumentPath(sessionKey: string): string | null {
+  const panes = mountedDocsBySession.get(sessionKey);
+  if (!panes || panes.size === 0) return null;
+  let fallback: string | null = null;
+  for (const pane of panes) {
+    const p = pane.path();
+    if (!p) continue;
+    if (pane.active()) return p;
+    fallback = p;
+  }
+  return fallback;
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
@@ -80,6 +108,8 @@ const props = defineProps<{
   active?: boolean;
   /** True when the right drawer around this pane is open. */
   visible?: boolean;
+  /** The session whose drawer owns this pane, or null for the workspace shell. */
+  sessionId?: string | null;
 }>();
 
 const isPaneVisible = computed(
@@ -1134,15 +1164,47 @@ function handleWindowFocus(): void {
   void syncFromDiskIfChanged(true);
 }
 
+const docSessionKey = () => props.sessionId ?? "";
+const docPaneHandle: MountedDocPane = {
+  path: () => currentPath.value.trim(),
+  active: () => props.active !== false,
+};
+
+// Report the loaded document, never the initial empty ref: a pane mounting for
+// an agent's `open_document` must not clear the path Rust just recorded for its
+// session before the asynchronous read completes.
+watch(currentPath, (next) => {
+  const trimmed = next.trim();
+  const key = docSessionKey();
+  if (trimmed) {
+    void docSetActive(trimmed, props.sessionId ?? null);
+  } else {
+    void docSetActive(remainingDocumentPath(key), props.sessionId ?? null);
+  }
+});
+
+// Switching between multiple Document tabs in the same session updates the
+// active document reported to `get_open_document`.
 watch(
-  currentPath,
-  (next) => {
-    void docSetActive(next.trim() || null);
+  () => props.active,
+  (isActive) => {
+    if (isActive !== false) {
+      const trimmed = currentPath.value.trim();
+      if (trimmed) {
+        void docSetActive(trimmed, props.sessionId ?? null);
+      }
+    }
   },
-  { immediate: true },
 );
 
 onMounted(() => {
+  const key = docSessionKey();
+  let set = mountedDocsBySession.get(key);
+  if (!set) {
+    set = new Set();
+    mountedDocsBySession.set(key, set);
+  }
+  set.add(docPaneHandle);
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("focus", handleWindowFocus);
   window.addEventListener("mouseup", handleGlobalMouseUp);
@@ -1155,7 +1217,13 @@ onMounted(() => {
 onBeforeUnmount(() => {
   loadGeneration++;
   diskSync.reset();
-  void docSetActive(null);
+  const key = docSessionKey();
+  const set = mountedDocsBySession.get(key);
+  if (set) {
+    set.delete(docPaneHandle);
+    if (set.size === 0) mountedDocsBySession.delete(key);
+  }
+  void docSetActive(remainingDocumentPath(key), props.sessionId ?? null);
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("focus", handleWindowFocus);
   window.removeEventListener("mouseup", handleGlobalMouseUp);

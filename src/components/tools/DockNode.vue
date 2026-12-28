@@ -30,6 +30,8 @@ const props = defineProps<{
   /** Whether the drawer around this tree is on screen (same reason, see DockPane). */
   visible: boolean;
   workspace: WorkspaceInfo | null;
+  /** The session whose drawer owns this tree, or `null` for the workspace shell. */
+  sessionId: string | null;
 }>();
 
 /** `row` lays the children side by side; everything else stacks them. */
@@ -56,6 +58,7 @@ const separatorClass = computed(() =>
       :active="active"
       :visible="visible"
       :workspace="workspace"
+      :session-id="sessionId"
     />
 
     <template v-else>
@@ -67,6 +70,7 @@ const separatorClass = computed(() =>
           :active="active"
           :visible="visible"
           :workspace="workspace"
+          :session-id="sessionId"
         />
       </div>
       <div class="flex min-h-0 min-w-0 flex-1" :class="separatorClass">
@@ -77,6 +81,7 @@ const separatorClass = computed(() =>
           :active="active"
           :visible="visible"
           :workspace="workspace"
+          :session-id="sessionId"
         />
       </div>
     </template>

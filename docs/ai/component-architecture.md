@@ -107,7 +107,17 @@ settings read (S1/S2 of `odd/tasks/drawer-responsiveness-oauth.md`):
 
 - **Visibility follows the selected chat.** `App.vue` remembers whether the drawer was open for
   each chat while the app is running. New chats start closed, and the empty shell has its own
-  visibility state. The dock layout and running tools remain scoped to the workspace.
+  visibility state. The dock layout, documents, terminals and browser views are scoped to the **chat
+  session** (`session:<id>` in `dock.ts`; two chats in one workspace no longer share a drawer). The
+  empty shell keeps a workspace-keyed drawer.
+- **Agent drawer calls stay in their own session.** Each Pi child carries `NABLA_SESSION_ID`, which
+  the MCP registration resolves into the `X-Nabla-Session` request header; the MCP server passes that
+  session through every drawer tool, and `doc-open`, `drawer-open-tool`, `embed-need-view` and
+  `terminal-target` payloads name the owning session and its workspace. A background session's tool
+  call updates its own hidden dock and never opens a document or page in the drawer on screen. Native
+  browser views record their owner session in `embed.rs`, so `list_targets` and every browser tool only
+  see the caller's views; when a background session needs a view its pane creates a 1x1 natively hidden
+  view that the same session's Browser pane places and shows when the human switches to it.
 - **The drawer opens on its chooser.** `openDrawer()` in `src/components/tools/dock.ts` is the only
   path that seeds a tab: it reconciles the dock with the active workspace and the enabled tools
   first, then adds one EMPTY tab when the drawer has none, so choosing a tool is one click instead
