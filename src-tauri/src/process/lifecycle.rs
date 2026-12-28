@@ -221,6 +221,22 @@ impl ProcessManager {
         Ok(AbortOutcome::Settled)
     }
 
+    pub(crate) fn owns_approval(&self, key: &str, header: &str) -> bool {
+        let current = {
+            let sessions = lock(&self.sessions);
+            let Some(RegistryEntry::Live(child)) = sessions.get(key) else {
+                return false;
+            };
+            child.clone()
+        };
+        current.mcp_origin == header
+            && !current.stopping.load(Ordering::Acquire)
+            && matches!(
+                *lock(&current.status),
+                RuntimeStatus::Ready | RuntimeStatus::Running
+            )
+    }
+
     /// Status of a live session, `None` when nothing is running under `key`.
     pub fn status(&self, key: &str) -> Option<SessionSnapshot> {
         enum EntrySnapshot {

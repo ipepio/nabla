@@ -69,6 +69,7 @@ fn spawn_args_match_the_pi_rpc_invocation() {
             permissions_extension: Some(Path::new("/tmp/nabla/extensions/nabla-permissions.ts")),
             subagents_extension: Some(Path::new("/tmp/nabla/extensions/nabla-subagents.ts")),
             data_dir: Some(Path::new("/tmp/nabla")),
+            session_id: None,
             task_access: None,
             delegating: true,
         },
@@ -170,6 +171,7 @@ fn spawn_args_with_the_gate_closed_are_the_invocation_without_delegation() {
             // them, which is the whole point of the gate.
             subagents_extension: None,
             data_dir: Some(Path::new("/d")),
+            session_id: None,
             task_access: None,
             delegating: false,
         },
@@ -209,6 +211,7 @@ fn opening_the_gate_adds_only_the_helpers_and_the_routing_table() {
         permissions_extension: Some(Path::new("/d/nabla-permissions.ts")),
         subagents_extension: subagents,
         data_dir: Some(Path::new("/d")),
+        session_id: None,
         task_access: None,
         delegating,
     };
@@ -339,6 +342,7 @@ fn build_command_forwards_the_data_dir_and_never_the_mode() {
             permissions_extension: Some(Path::new("/data/extensions/nabla-permissions.ts")),
             subagents_extension: None,
             data_dir: Some(Path::new("/data")),
+            session_id: None,
             task_access: None,
             delegating: false,
         },
@@ -497,4 +501,40 @@ fn windows_kill_command_targets_the_process_tree() {
             "4242".to_string()
         ]
     );
+}
+
+// Attribution: the pi child names its Nabla session in the environment so the
+// MCP registration header (`X-Nabla-Session: ${NABLA_SESSION_ID}`) resolves to it.
+#[test]
+fn build_command_names_the_session_for_mcp_attribution() {
+    let command = build_command(
+        "pi",
+        Path::new("/tmp/1.jsonl"),
+        SessionModel {
+            provider: "nan",
+            model: "m",
+            thinking: None,
+        },
+        Path::new("/tmp"),
+        SpawnLayout {
+            session_id: Some("42"),
+            ..SpawnLayout::default()
+        },
+    );
+    let envs: Vec<(String, String)> = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().to_string(),
+                value
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let session = envs
+        .iter()
+        .find(|(name, _)| name == "NABLA_SESSION_ID")
+        .expect("the child must carry its session id");
+    assert_eq!(session.1, "42");
 }

@@ -29,10 +29,19 @@ pub fn registration_draft(endpoint: &Endpoint) -> crate::mcp::McpAddDraft {
         args: Vec::new(),
         env: Vec::new(),
         url: Some(endpoint.url.clone()),
-        headers: vec![crate::mcp::McpKeyValue {
-            key: "Authorization".to_string(),
-            value: format!("Bearer {}", endpoint.token),
-        }],
+        headers: vec![
+            crate::mcp::McpKeyValue {
+                key: "Authorization".to_string(),
+                value: format!("Bearer {}", endpoint.token),
+            },
+            // Child-local, expanded at runtime. The numeric prefix names the
+            // drawer; the per-launch suffix binds host approval to that child.
+            // Never replace this template with a literal child identity.
+            crate::mcp::McpKeyValue {
+                key: "X-Nabla-Session".to_string(),
+                value: "${NABLA_SESSION_ID}".to_string(),
+            },
+        ],
         // `direct`, never pi's default `codemode`: with codemode the tools are
         // only reachable from a codemode script and the model is told about
         // none of them, so `mcp__nabla-browser__navigate` does not exist and the

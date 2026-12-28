@@ -58,6 +58,7 @@ fn extension_ui_request_is_forwarded_then_answered_on_stdin() {
                 options,
                 message,
                 placeholder,
+                ..
             } => Some((
                 id.clone(),
                 method.clone(),
@@ -91,6 +92,56 @@ fn extension_ui_request_is_forwarded_then_answered_on_stdin() {
         manager.answer_ui_request("ghost", "ui-1", &UiAnswer::Cancelled { cancelled: true }),
         Err(ProcessError::NotRunning(_))
     ));
+    manager.stop_all();
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_current_child_can_request_approval_for_its_session() {
+    let scratch = Scratch::new("chat-origin");
+    let tag = scratch.path("launch-tag");
+    let body = FAKE_PI.replace(
+        "printf 'attempt",
+        &format!(
+            "printf '%s' \"$NABLA_SESSION_ID\" > '{}'\nprintf 'attempt",
+            tag.display()
+        ),
+    );
+    let script = write_script(
+        &scratch,
+        "owner.sh",
+        &scratch.path("attempts"),
+        &scratch.path("marker"),
+        &body,
+    );
+    let manager =
+        ProcessManager::with_timeouts(Arc::new(Collected::default()).sink(), test_timeouts());
+    let launch = || {
+        let report = manager
+            .spawn(
+                "17",
+                script.to_str().unwrap(),
+                &scratch.path("17.jsonl"),
+                SessionModel {
+                    provider: TEST_PROVIDER,
+                    model: TEST_MODEL,
+                    thinking: None,
+                },
+                &scratch.dir,
+            )
+            .unwrap();
+        assert_eq!(report.outcome, StartupOutcome::Ready);
+        std::fs::read_to_string(&tag).unwrap()
+    };
+    let first = launch();
+    assert!(manager.owns_approval("17", &first));
+    assert!(!manager.owns_approval("17", "17"));
+    assert!(!manager.owns_approval("18", &first));
+    manager.stop_and_wait("17").unwrap();
+    assert!(!manager.owns_approval("17", &first));
+    let second = launch();
+    assert!(manager.owns_approval("17", &second));
+    assert!(!manager.owns_approval("17", &first));
     manager.stop_all();
 }
 

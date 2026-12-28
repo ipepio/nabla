@@ -915,6 +915,11 @@ fn pty_command(binary: &str, args: &[String]) -> CommandBuilder {
     if let Some(agent_dir) = crate::pi_runtime::agent_dir() {
         command.env("PI_CODING_AGENT_DIR", agent_dir);
     }
+    // The MCP registration's `X-Nabla-Session: ${NABLA_SESSION_ID}` header must
+    // resolve in every pi process that reads this profile's mcp.json. The CLI
+    // bridge is not a chat session, so it names no drawer and the server falls
+    // back to the previously visible behaviour.
+    command.env("NABLA_SESSION_ID", "cli");
     command
 }
 
@@ -938,6 +943,7 @@ fn build_command(resolved: &crate::pi_runtime::ResolvedPi, args: &[String]) -> C
     if let Some(agent_dir) = crate::pi_runtime::agent_dir() {
         command.env("PI_CODING_AGENT_DIR", agent_dir);
     }
+    command.env("NABLA_SESSION_ID", "cli");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

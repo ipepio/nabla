@@ -79,6 +79,7 @@ impl ProcessManager {
 
     fn launch_pi(
         &self,
+        mcp_origin: &str,
         pi_binary: &str,
         session_file: &Path,
         model: SessionModel<'_>,
@@ -107,6 +108,7 @@ impl ProcessManager {
                 task_access: self.task_access.as_ref(),
                 subagents_extension: delegation.extension.as_deref(),
                 data_dir: self.data_dir.as_deref(),
+                session_id: Some(mcp_origin),
                 delegating: delegation.routing_table,
             },
         )
@@ -153,7 +155,8 @@ impl ProcessManager {
             };
         }
 
-        let mut child = match self.launch_pi(pi_binary, session_file, model, cwd) {
+        let mcp_origin = crate::privilege::origin::issue(key);
+        let mut child = match self.launch_pi(&mcp_origin, pi_binary, session_file, model, cwd) {
             Ok(child) => child,
             Err(err) => {
                 reservation.clear_attempt();
@@ -182,6 +185,7 @@ impl ProcessManager {
         reservation.set_pid(pid);
         let (stdin_tx, stdin_rx) = mpsc::channel::<StdinMsg>();
         let session = SessionProcess {
+            mcp_origin,
             activity: AtomicU64::new(0),
             pid,
             stdin: stdin_tx,

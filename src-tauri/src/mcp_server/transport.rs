@@ -1,5 +1,5 @@
 use super::host::ToolHost;
-use super::{Endpoint, dispatch};
+use super::{Endpoint, dispatch, dispatch_for};
 use crate::websearch::SearchGateway;
 use axum::Router;
 use axum::extract::{Query, State};
@@ -105,6 +105,29 @@ fn serve(
     Ok(())
 }
 
+/// Header the MCP registration sends with every request: the Nabla session whose
+/// pi process made the call, resolved from `NABLA_SESSION_ID` in that child.
+/// Absent or malformed names no session, and the dispatcher falls back to the
+/// previously visible drawer behaviour.
+pub(super) const SESSION_HEADER: &str = "x-nabla-session";
+
+/// Reads the caller session id from one request's headers. Bounded and
+/// conservative: the value becomes a map key and an event payload, never SQL or
+/// a path, but it still must not be arbitrary text.
+fn caller_session(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(SESSION_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 /// One JSON-RPC message in, one answer out. Notifications answer `202` with no
 /// body, which is what the spec asks for and what a client waits on.
 async fn handle_post(
@@ -138,31 +161,34 @@ async fn handle_post(
     };
 
     let state_for_blocking = Arc::clone(&state);
-    let dispatched = tokio::task::spawn_blocking(move || match &parsed {
-        // A batch answers with the batch of its non-notification messages, and
-        // with nothing at all when every one of them was a notification.
-        Value::Array(messages) => {
-            let answers: Vec<Value> = messages
-                .iter()
-                .filter_map(|message| {
-                    dispatch(
-                        state_for_blocking.driver.as_ref(),
-                        state_for_blocking.search.as_ref(),
-                        message,
-                    )
-                })
-                .collect();
-            if answers.is_empty() {
-                None
-            } else {
-                Some(Value::Array(answers))
+    let caller = caller_session(&headers);
+    let dispatched = tokio::task::spawn_blocking(move || {
+        let answer = |message: &Value| match caller.as_deref() {
+            Some(session) => dispatch_for(
+                state_for_blocking.driver.as_ref(),
+                state_for_blocking.search.as_ref(),
+                message,
+                Some(session),
+            ),
+            None => dispatch(
+                state_for_blocking.driver.as_ref(),
+                state_for_blocking.search.as_ref(),
+                message,
+            ),
+        };
+        match &parsed {
+            // A batch answers with the batch of its non-notification messages, and
+            // with nothing at all when every one of them was a notification.
+            Value::Array(messages) => {
+                let answers: Vec<Value> = messages.iter().filter_map(answer).collect();
+                if answers.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(answers))
+                }
             }
+            message => answer(message),
         }
-        message => dispatch(
-            state_for_blocking.driver.as_ref(),
-            state_for_blocking.search.as_ref(),
-            message,
-        ),
     })
     .await;
 
@@ -248,4 +274,27 @@ async fn handle_delete(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn the_session_header_is_bounded_and_conservative() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(caller_session(&headers), None);
+        headers.insert(SESSION_HEADER, HeaderValue::from_static("42"));
+        assert_eq!(caller_session(&headers), Some("42".to_string()));
+        headers.insert(SESSION_HEADER, HeaderValue::from_static("  a-b_1  "));
+        assert_eq!(caller_session(&headers), Some("a-b_1".to_string()));
+        headers.insert(SESSION_HEADER, HeaderValue::from_static("bad session"));
+        assert_eq!(caller_session(&headers), None);
+        headers.insert(SESSION_HEADER, HeaderValue::from_static(""));
+        assert_eq!(caller_session(&headers), None);
+        let long = "9".repeat(65);
+        headers.insert(SESSION_HEADER, HeaderValue::from_str(&long).unwrap());
+        assert_eq!(caller_session(&headers), None);
+    }
 }

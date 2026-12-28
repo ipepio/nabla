@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 
 pub(super) fn session_context_result(
     driver: &dyn AgentPaths,
+    session: Option<&str>,
     id: &Value,
     arguments: &Value,
 ) -> Value {
-    let Some(path) = driver.active_session_path() else {
+    let Some(path) = driver.active_session_path(session) else {
         return tool_result(id, "no active Nabla session transcript is available", false);
     };
     let mut turns = crate::acp::transcript::read_session_messages(&path);
@@ -78,7 +79,12 @@ pub(super) fn subagent_list_result(driver: &dyn AgentPaths, id: &Value) -> Value
     tool_result(id, &text, false)
 }
 
-pub(super) fn subagent_run_result(driver: &dyn AgentPaths, id: &Value, arguments: &Value) -> Value {
+pub(super) fn subagent_run_result(
+    driver: &dyn AgentPaths,
+    session: Option<&str>,
+    id: &Value,
+    arguments: &Value,
+) -> Value {
     let Some(data_dir) = driver.data_dir() else {
         return tool_result(id, "subagent configuration is unavailable", true);
     };
@@ -124,6 +130,9 @@ pub(super) fn subagent_run_result(driver: &dyn AgentPaths, id: &Value, arguments
     if let Some(agent_dir) = crate::pi_runtime::agent_dir() {
         cmd.env("PI_CODING_AGENT_DIR", agent_dir);
     }
+    // Keeps the MCP registration's `X-Nabla-Session` header resolvable in this
+    // short-lived child; an unattributed call falls back to `cli`.
+    cmd.env("NABLA_SESSION_ID", session.unwrap_or("cli"));
     cmd.arg("--print").arg("--no-session");
     if !profile.instructions.trim().is_empty() {
         cmd.arg("--system-prompt").arg(&profile.instructions);

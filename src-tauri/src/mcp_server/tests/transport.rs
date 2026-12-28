@@ -42,6 +42,8 @@ fn the_registration_is_one_global_http_server_with_the_token_in_a_header() {
             "http://127.0.0.1:51234/mcp",
             "--header",
             "Authorization=Bearer 0123456789abcdef0123456789abcdef",
+            "--header",
+            "X-Nabla-Session=${NABLA_SESSION_ID}",
         ]
         .iter()
         .map(|arg| arg.to_string())

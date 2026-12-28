@@ -569,6 +569,7 @@ impl Drop for ProcessManager {
 
 /// One managed child process and the channels into its threads.
 struct SessionProcess {
+    mcp_origin: String,
     activity: AtomicU64,
     pid: u32,
     stdin: mpsc::Sender<StdinMsg>,

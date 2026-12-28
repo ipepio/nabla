@@ -29,6 +29,7 @@ async function forward(trimmed) {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
+        ...(process.env.NABLA_SESSION_ID ? { "X-Nabla-Session": process.env.NABLA_SESSION_ID } : {}),
       },
       body: trimmed,
       signal: AbortSignal.timeout(300_000),
@@ -165,15 +166,18 @@ pub fn run_stdio_bridge() -> i32 {
             continue;
         }
         let outcome = runtime.block_on(async {
-            client
+            let mut request = client
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header(
                     reqwest::header::ACCEPT,
                     "application/json, text/event-stream",
                 )
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(trimmed.to_string())
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            if let Ok(origin) = std::env::var("NABLA_SESSION_ID") {
+                request = request.header("X-Nabla-Session", origin);
+            }
+            request.body(trimmed.to_string())
                 .send()
                 .await
         });

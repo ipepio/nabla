@@ -38,6 +38,10 @@ pub(super) struct SpawnLayout<'a> {
     pub(super) subagents_extension: Option<&'a Path>,
     /// Absolute `<data_dir>`; the MODE itself is never part of it.
     pub(super) data_dir: Option<&'a Path>,
+    /// A supervised child receives the numeric row plus a per-launch suffix
+    /// via `NABLA_SESSION_ID`. Only the local approval gate sees the suffix;
+    /// the dispatcher strips it before routing ordinary drawer tools.
+    pub(super) session_id: Option<&'a str>,
     /// S7: whether the delegating routing table joins the system prompt. Same
     /// decision as the extension, so the two can never disagree.
     pub(super) delegating: bool,
@@ -281,13 +285,29 @@ pub(super) fn build_command(
         // Do not export DISPLAY, an inherited SUDO_ASKPASS, or a credential
         // to the headless runtime. Only the approved command sets DISPLAY.
         #[cfg(target_os = "linux")]
-        if layout.permissions_extension.is_some()
-            && let Ok(display) = std::env::var("DISPLAY")
-            && display.starts_with(':')
-            && display[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        {
-            command.env("NABLA_SUDO_DISPLAY", display);
+        if layout.permissions_extension.is_some() {
+            let x11_display = std::env::var("DISPLAY").ok().filter(|display| {
+                display.starts_with(':')
+                    && display[1..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b == b'.')
+            });
+            if let Some(ref display) = x11_display {
+                command.env("NABLA_SUDO_DISPLAY", display);
+            }
+            let has_wayland = std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .is_some_and(|w| !w.trim().is_empty());
+            if x11_display.is_some() || has_wayland {
+                command.env("NABLA_SUDO_POLKIT", "1");
+            }
         }
+    }
+    if let Some(session_id) = layout.session_id {
+        // Per-session drawer attribution: the MCP registration resolves
+        // `${NABLA_SESSION_ID}` into the `X-Nabla-Session` header of every tool
+        // request, so a background session's tool calls apply to its own drawer.
+        command.env("NABLA_SESSION_ID", session_id);
     }
     #[cfg(unix)]
     {
