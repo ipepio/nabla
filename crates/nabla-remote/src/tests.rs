@@ -5,6 +5,12 @@ use tokio::time::{sleep, timeout};
 
 struct Echo;
 impl Handler for Echo {
+    fn supports_folders(&self) -> bool {
+        true
+    }
+    fn folders(&self, grant: FolderGrant, _: Call) -> ResponseFuture {
+        Box::pin(async move { grant.with_current(|| Ok(json!(grant.roots().len()))) })
+    }
     fn handle(&self, _: Scope, _: Call) -> ResponseFuture {
         Box::pin(async { Ok(json!("ok")) })
     }
@@ -112,6 +118,26 @@ async fn encrypted_pairing_scope_fanout_reconnect_and_revocation() {
                 .await
                 .is_err()
         );
+        let browse = || Call::Folders {
+            root_id: None,
+            parts: vec![],
+            offset: 0,
+        };
+        let open = || Call::OpenFolder {
+            root_id: "untrusted".into(),
+            parts: vec![],
+        };
+        assert!(client.call(id, browse()).await.is_err());
+        assert!(client.call(id, open()).await.is_err());
+        assert!(
+            host.change_folder(
+                remote,
+                FolderChange::Share {
+                    path: a.path().to_owned()
+                }
+            )
+            .is_err()
+        );
         events.publish("3", json!({"type":"agent_start"}));
         loop {
             if rx.recv().await.unwrap().session_id == "3" {
@@ -122,7 +148,50 @@ async fn encrypted_pairing_scope_fanout_reconnect_and_revocation() {
         while client.call(id, Call::Start { workspace_id: 1 }).await != Ok(Value::from("ok")) {
             sleep(Duration::from_millis(15)).await;
         }
+        // Control alone cannot enumerate the disk or add workspaces. Revoke without unlinking.
+        assert!(client.call(id, browse()).await.is_err());
+        assert!(client.call(id, open()).await.is_err());
+        let share = || {
+            host.change_folder(
+                remote,
+                FolderChange::Share {
+                    path: a.path().to_owned(),
+                },
+            )
+            .unwrap()
+        };
+        share();
+        let info = client.call(id, Call::Info).await.unwrap();
+        assert_eq!(info["workspaceAccess"], true);
+        assert!(!info.to_string().contains(a.path().to_str().unwrap()));
+        assert_eq!(client.call(id, browse()).await.unwrap(), json!(1));
+        let roots = host.store.folder_roots(remote);
+        assert_eq!(
+            Config::read(a.path()).unwrap().inbound_peers[0].workspace_roots,
+            roots
+        );
+        assert!(host.store.folder_roots(id).is_empty());
+        host.change_folder(
+            remote,
+            FolderChange::Remove {
+                id: roots[0].id.clone(),
+            },
+        )
+        .unwrap();
+        assert!(client.call(id, open()).await.is_err());
+        assert_eq!(
+            client.call(id, Call::Info).await.unwrap()["workspaceAccess"],
+            false
+        );
+        share();
+        assert_ne!(host.store.folder_roots(remote), roots);
         host.grant(remote, Some(Scope::Read)).unwrap();
+        assert!(host.store.folder_roots(remote).is_empty());
+        assert!(
+            host.store.snapshot().inbound_peers[0]
+                .workspace_roots
+                .is_empty()
+        );
         loop {
             if let Ok(info) = client.call(id, Call::Info).await
                 && info["scope"] == "read"
@@ -275,6 +344,10 @@ fn policy_is_closed_and_read_never_controls() {
         "mcp_add",
         "write_shell",
         "sessions.delete",
+        "add_workspace",
+        "workspaces.add",
+        "workspaces.remove",
+        "remote_workspace_folder",
         "connect",
     ] {
         assert!(serde_json::from_value::<Call>(json!({"method":name})).is_err());
@@ -283,6 +356,27 @@ fn policy_is_closed_and_read_never_controls() {
     assert!(!Scope::Read.allows(&send));
     assert!(Scope::Control.allows(&send));
     assert!(Scope::Read.allows(&Call::Workspaces));
+    for (name, params) in [
+        (
+            "workspaces.folders",
+            json!({"rootId":null,"parts":[],"offset":0}),
+        ),
+        (
+            "workspaces.openFolder",
+            json!({"rootId":"x","parts":["test"]}),
+        ),
+        (
+            "sessions.setModel",
+            json!({"target":{"workspaceId":1,"sessionId":3},"modelId":"b","provider":"demo"}),
+        ),
+    ] {
+        let mut wire = json!({"method":name,"params":params});
+        let call: Call = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!Scope::Read.allows(&call));
+        assert!(Scope::Control.allows(&call));
+        wire["params"]["path"] = json!("/tmp");
+        assert!(serde_json::from_value::<Call>(wire).is_err());
+    }
     assert!(serde_json::from_value::<Call>(json!({"method":"sessions.open","params":{"workspaceId":1,"sessionId":3,"path":"anything"}})).is_err());
 }
 

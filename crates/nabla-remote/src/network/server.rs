@@ -2,7 +2,39 @@
 use super::*;
 use serde_json::json;
 
+/// Only the authenticated, currently admitted stream can construct this grant.
+/// Recheck it after directory I/O, immediately before indexing or disclosing names.
+pub struct FolderGrant {
+    net: Arc<Network>,
+    connection: Connection,
+    roots: Vec<WorkspaceRoot>,
+}
+impl FolderGrant {
+    pub fn roots(&self) -> &[WorkspaceRoot] {
+        &self.roots
+    }
+    pub fn with_current<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let peer = self.connection.remote_id();
+        let live = lock(&self.net.incoming);
+        if self.roots.is_empty()
+            || self.connection.close_reason().is_some()
+            || !live
+                .get(&peer)
+                .is_some_and(|c| c.stable_id() == self.connection.stable_id())
+            || self.net.store.folder_roots(peer) != self.roots
+        {
+            return Err("Permission denied".into());
+        }
+        action()
+    }
+}
+
 impl Network {
+    pub(crate) fn change_folder(&self, id: EndpointId, change: FolderChange) -> Result<(), String> {
+        let prepared = change.prepare()?;
+        let _admission = lock(&self.incoming);
+        self.store.apply_folder(id, prepared)
+    }
     pub(super) async fn serve(self: Arc<Self>) {
         let slots = Arc::new(Semaphore::new(40));
         while let Some(incoming) = self.endpoint.accept().await {
@@ -61,7 +93,7 @@ impl Network {
             result = timeout(left,rx) => result.map_err(io::Error::other)?.map(|_|()).map_err(io::Error::other),
         }
     }
-    async fn session(&self, conn: &Connection) -> io::Result<()> {
+    async fn session(self: &Arc<Self>, conn: &Connection) -> io::Result<()> {
         let id = conn.remote_id();
         let (mut tx, hello) = timeout(DIAL, async {
             let (tx, mut rx) = conn.accept_bi().await.map_err(io::Error::other)?;
@@ -117,7 +149,16 @@ impl Network {
             let result: ResponseFuture = match call {
                 Call::Info => {
                     let tasks = self.handler.as_ref().is_some_and(|h| h.supports_tasks());
-                    let info = json!({"name":welcome.name,"scope":scope,"version":1,"tasks":tasks});
+                    let picker = self.handler.as_ref().is_some_and(|h| h.supports_folders());
+                    let models = self
+                        .handler
+                        .as_ref()
+                        .is_some_and(|h| h.supports_model_switch());
+                    let access = picker
+                        && scope == Scope::Control
+                        && !self.store.folder_roots(conn.remote_id()).is_empty();
+                    let info = json!({"name":welcome.name,"scope":scope,"version":1,"tasks":tasks,
+                        "workspacePicker":picker,"workspaceAccess":access,"modelSwitch":models});
                     Box::pin(async move { Ok(info) })
                 }
                 Call::Subscribe if !subscribed => {
@@ -126,6 +167,24 @@ impl Network {
                     Box::pin(async { Ok(Value::Null) })
                 }
                 Call::Subscribe => Box::pin(async { Err("Already subscribed".into()) }),
+                call @ (Call::Folders { .. } | Call::OpenFolder { .. }) => {
+                    let roots = self.store.folder_roots(conn.remote_id());
+                    match &self.handler {
+                        Some(h)
+                            if scope.allows(&call) && h.supports_folders() && !roots.is_empty() =>
+                        {
+                            h.folders(
+                                FolderGrant {
+                                    net: self.clone(),
+                                    connection: conn.clone(),
+                                    roots,
+                                },
+                                call,
+                            )
+                        }
+                        _ => Box::pin(async { Err("Permission denied".into()) }),
+                    }
+                }
                 call if scope.allows(&call) => self
                     .handler
                     .as_ref()

@@ -147,6 +147,30 @@ impl Remote {
             .change(|cfg| cfg.inbound_peers.retain(|p| p.peer_id != peer_id))
             .map_err(|e| e.to_string())
     }
+    // Serialize local edits with profile replacement. Allow removal even when
+    // hosting is off. Directory resolution and disk I/O run off the UI thread.
+    pub async fn change_folder(
+        &self,
+        peer: EndpointId,
+        change: crate::FolderChange,
+    ) -> Result<(), String> {
+        if self.handler.is_none() {
+            return Err("This device is client-only".into());
+        }
+        let slot = self.net.write().await;
+        if let Some(net) = slot.as_ref() {
+            let net = net.clone();
+            return tokio::task::spawn_blocking(move || net.change_folder(peer, change))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if !matches!(change, crate::FolderChange::Remove { .. }) {
+            return Err("Host disabled".into());
+        }
+        Store::load(&self.dir)
+            .map_err(|e| e.to_string())?
+            .apply_folder(peer, change.prepare()?)
+    }
     pub async fn client(&self, action: ClientAction) -> Result<Value, String> {
         match action {
             ClientAction::Status => {

@@ -33,6 +33,9 @@ pub struct Peer {
     pub name: String,
     pub platform: String,
     pub scope: Scope,
+    // Inbound only. Never include paths in Welcome, host.info or events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_roots: Vec<crate::WorkspaceRoot>,
     pub paired_at: u64,
     pub last_seen_at: u64,
 }
@@ -44,6 +47,7 @@ impl Peer {
             name,
             platform,
             scope,
+            workspace_roots: Vec::new(),
             paired_at: t,
             last_seen_at: t,
         }
@@ -125,6 +129,17 @@ impl Store {
             .iter()
             .find(|p| p.peer_id == id)
             .map(|p| p.scope)
+    }
+    pub fn folder_roots(&self, id: EndpointId) -> Vec<crate::WorkspaceRoot> {
+        let cfg = lock(&self.config);
+        if !cfg.host_enabled || self.sealed.load(std::sync::atomic::Ordering::Acquire) {
+            return vec![];
+        }
+        cfg.inbound_peers
+            .iter()
+            .find(|p| p.peer_id == id && p.scope == Scope::Control)
+            .map(|p| p.workspace_roots.clone())
+            .unwrap_or_default()
     }
     pub fn touch(&self, id: EndpointId, inbound: bool) {
         let due = {

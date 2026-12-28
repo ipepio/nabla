@@ -29,6 +29,7 @@ use tokio::{
 
 mod client;
 mod server;
+pub use server::FolderGrant;
 const DIAL: Duration = Duration::from_secs(15);
 const RPC: Duration = Duration::from_secs(45);
 const PLATFORM: &str = std::env::consts::OS;
@@ -278,6 +279,9 @@ impl Network {
                 if let Some(s) = scope {
                     if let Some(p) = cfg.inbound_peers.iter_mut().find(|p| p.peer_id == id) {
                         p.scope = s;
+                        if s == Scope::Read {
+                            p.workspace_roots.clear();
+                        }
                     }
                 } else {
                     cfg.inbound_peers.retain(|p| p.peer_id != id)

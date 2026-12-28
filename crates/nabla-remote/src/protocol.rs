@@ -35,6 +35,16 @@ pub enum Call {
     Subscribe,
     #[serde(rename = "workspaces.list")]
     Workspaces,
+    // These are not add_workspace: the caller can only select a host-issued
+    // grant id plus individual directory names, never an absolute host path.
+    #[serde(rename = "workspaces.folders")]
+    Folders {
+        root_id: Option<String>,
+        parts: Vec<String>,
+        offset: u32,
+    },
+    #[serde(rename = "workspaces.openFolder")]
+    OpenFolder { root_id: String, parts: Vec<String> },
     #[serde(rename = "sessions.list")]
     Sessions { workspace_id: i64 },
     #[serde(rename = "sessions.historyPage")]
@@ -131,7 +141,9 @@ impl Scope {
             | TaskList { .. }
             | TaskHistory { .. }
             | Models => true,
-            TaskRun { .. }
+            Folders { .. }
+            | OpenFolder { .. }
+            | TaskRun { .. }
             | TaskPause { .. }
             | TaskCancel { .. }
             | TaskAnswer { .. }

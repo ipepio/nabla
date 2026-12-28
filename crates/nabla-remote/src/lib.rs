@@ -2,7 +2,10 @@
 mod service;
 pub use service::{ClientAction, Remote};
 mod events;
+mod folders;
+pub use folders::{FolderChange, WorkspaceRoot, directory_identity};
 mod network;
+pub use network::FolderGrant;
 mod protocol;
 pub use events::Events;
 pub use iroh::EndpointId;
@@ -14,6 +17,15 @@ pub type ResponseFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + S
 pub trait Handler: Send + Sync {
     fn supports_tasks(&self) -> bool {
         false
+    }
+    fn supports_model_switch(&self) -> bool {
+        false
+    }
+    fn supports_folders(&self) -> bool {
+        false
+    }
+    fn folders(&self, _: FolderGrant, _: Call) -> ResponseFuture {
+        Box::pin(async { Err("Permission denied".into()) })
     }
     /// Host-derived scope, not a wire field. Read and control may share a method
     /// without sharing the contents of a pending approval.
