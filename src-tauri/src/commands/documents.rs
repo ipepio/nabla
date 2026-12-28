@@ -2,13 +2,26 @@ use super::{AppState, lock};
 use crate::file_revision::file_revision;
 use tauri::State;
 
-/// Records the Markdown document currently open in Nabla's Document pane so agents
-/// can inspect and edit it via the `get_open_document` MCP tool.
+/// Records the Markdown document currently open in one Document pane so the
+/// session that owns that pane can inspect and edit it via `get_open_document`.
+/// The key is the Nabla session id; an absent id writes the shared fallback.
 #[tauri::command]
-pub fn doc_set_active(state: State<'_, AppState>, path: Option<String>) -> Result<(), String> {
+pub fn doc_set_active(
+    state: State<'_, AppState>,
+    path: Option<String>,
+    session_id: Option<String>,
+) -> Result<(), String> {
     let clean = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let key = session_id.unwrap_or_default();
     let mut guard = lock(&state.active_document_path);
-    *guard = clean;
+    match clean {
+        Some(path) => {
+            guard.insert(key, path);
+        }
+        None => {
+            guard.remove(&key);
+        }
+    }
     Ok(())
 }
 

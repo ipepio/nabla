@@ -507,3 +507,81 @@ pub(super) const VIEW_TOOLS: [&str; 9] = [
     "forward",
     "reload",
 ];
+
+// Attribution: a tool call from a chat session passes that session to the
+// driver on every lookup and on the pane request, so its own drawer is used.
+#[test]
+fn attributed_calls_carry_their_session_to_the_driver() {
+    let driver = FakeDriver::one();
+    let answer = dispatch_for_session(
+        &driver,
+        &request(
+            "tools/call",
+            json!({ "name": "navigate", "arguments": { "url": "https://example.org/" } }),
+        ),
+        Some("42"),
+    )
+    .expect("answer");
+    assert_eq!(answer["result"]["isError"], false);
+    assert_eq!(
+        driver.view_sessions.lock().unwrap().last().cloned(),
+        Some(Some("42".to_string()))
+    );
+
+    let opening = FakeDriver::opening(vec![LiveView {
+        id: "embed-9".to_string(),
+        url: "https://example.org/".to_string(),
+    }]);
+    let answer = dispatch_for_session(
+        &opening,
+        &request(
+            "tools/call",
+            json!({ "name": "navigate", "arguments": { "url": "https://example.org/" } }),
+        ),
+        Some("42"),
+    )
+    .expect("answer");
+    assert_eq!(answer["result"]["isError"], false);
+    assert_eq!(
+        *opening.ensured.lock().unwrap(),
+        vec![(Some("42".to_string()), VIEW_WAIT)]
+    );
+}
+
+#[test]
+fn open_document_and_open_tool_name_the_calling_session() {
+    let driver = FakeDriver::one();
+    let answer = dispatch_for_session(
+        &driver,
+        &request(
+            "tools/call",
+            json!({ "name": "open_document", "arguments": { "path": "/tmp/report.md" } }),
+        ),
+        Some("42"),
+    )
+    .expect("answer");
+    assert_eq!(answer["result"]["isError"], false);
+    assert_eq!(
+        driver.opened_documents.lock().unwrap().as_slice(),
+        [(Some("42".to_string()), "/tmp/report.md".to_string())]
+    );
+
+    let answer = dispatch_for_session(
+        &driver,
+        &request(
+            "tools/call",
+            json!({ "name": "open_tool", "arguments": { "tool": "files", "path": "/tmp" } }),
+        ),
+        Some("42"),
+    )
+    .expect("answer");
+    assert_eq!(answer["result"]["isError"], false);
+    assert_eq!(
+        driver.opened_tools.lock().unwrap().as_slice(),
+        [(
+            Some("42".to_string()),
+            "files".to_string(),
+            Some("/tmp".to_string())
+        )]
+    );
+}

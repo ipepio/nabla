@@ -35,6 +35,9 @@ pub fn debug_log(message: String) {
 /// webview, so calling it from the main thread would stall the app, and on Windows
 /// it deadlocks. The blocking build runs on a worker thread instead.
 #[tauri::command]
+// The Tauri command seam takes each argument as its own key, so grouping them
+// would only move the shape into a nested payload; the count is the seam itself.
+#[allow(clippy::too_many_arguments)]
 pub async fn embed_create(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
@@ -43,12 +46,26 @@ pub async fn embed_create(
     width: f64,
     height: f64,
     url: Option<String>,
+    session_id: Option<String>,
+    hidden: Option<bool>,
 ) -> Result<String, String> {
     let embeds = state.embeds.clone();
-    tauri::async_runtime::spawn_blocking(move || embeds.create(&app, x, y, width, height, url))
-        .await
-        .map_err(display_err)?
-        .map_err(display_err)
+    let hidden = hidden.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        embeds.create(
+            &app,
+            x,
+            y,
+            width,
+            height,
+            url,
+            session_id.as_deref(),
+            hidden,
+        )
+    })
+    .await
+    .map_err(display_err)?
+    .map_err(display_err)
 }
 
 /// Moves and resizes one view, in logical units. The UI calls this with the panel

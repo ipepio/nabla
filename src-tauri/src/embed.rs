@@ -46,10 +46,12 @@
 // Payloads serialize camelCase, like every other payload of the seam: the
 // `embed-nav` event is `{ viewId, url }`.
 //
-// The other event this module owns carries no payload: [`NEED_VIEW_EVENT`] is a
-// one-way request — "a tool needs a view" — that the MCP bridge emits and the app
-// UI answers by creating the pane, with its own rect (`auto-open-pane.md`, S3).
-// The wait for that answer is [`EmbedSessions::wait_for_first_view`].
+// The other event this module owns is [`NEED_VIEW_EVENT`]: a one-way, per-session
+// request — "a tool in this session needs a view" — that the MCP bridge emits and
+// the app UI answers by creating the pane for that session's drawer (visible when
+// it is the selected chat, hidden 1x1 when it is a background one), with its own
+// rect (`auto-open-pane.md`, S3). The wait for that answer is
+// [`EmbedSessions::wait_for_first_view`].
 //
 // Popups (`drawer-responsiveness-oauth.md`, S3/L3) — a page that calls
 // `window.open` or clicks `target=_blank` gets a tab INSIDE the browser pane, not
@@ -404,6 +406,12 @@ struct Inner {
     /// How many views left the registry. A close is the "no" a tool waiting for a
     /// pane has to respect, and it is the only reason this counter exists.
     closed: AtomicUsize,
+    /// How many times `close_all` drained the registry; cancels every waiter
+    /// regardless of owner (including waits whose session has no view yet).
+    closed_all: AtomicUsize,
+    /// Closes per session owner, so a background session closing its own pane
+    /// cannot abort another session's wait for its view.
+    closed_owners: Mutex<std::collections::HashMap<String, usize>>,
     /// Signalled on every registry change, under `views`: a view was registered
     /// (wake a waiter) or removed (cancel it).
     changed: Condvar,
@@ -432,6 +440,8 @@ impl EmbedSessions {
                 views: Mutex::new(Vec::new()),
                 next_index: AtomicUsize::new(0),
                 closed: AtomicUsize::new(0),
+                closed_all: AtomicUsize::new(0),
+                closed_owners: Mutex::new(std::collections::HashMap::new()),
                 changed: Condvar::new(),
                 profile_dir,
             }),
@@ -461,12 +471,32 @@ impl EmbedSessions {
     /// provider session (`drawer-responsiveness-oauth.md`, S3: protect human auth
     /// and agent target), so it is never offered to a tool — the page that opened
     /// it is the agent's target, and stays the only one.
+    #[cfg(test)]
     pub fn ready_views(&self) -> Vec<EmbeddedView> {
+        self.ready_views_for(None)
+    }
+
+    /// The ready page views one session may drive. `None` keeps the legacy
+    /// behaviour (every open page view) for unattributed callers.
+    pub fn ready_views_for(&self, owner: Option<&str>) -> Vec<EmbeddedView> {
         lock(&self.inner.views)
             .iter()
             .filter(|entry| entry.ready && !entry.view.is_popup())
+            .filter(|entry| match owner {
+                Some(owner) => entry.owner.as_deref() == Some(owner),
+                None => true,
+            })
             .map(|entry| entry.view.clone())
             .collect()
+    }
+
+    /// The session that owns one view, if any. Used when a popup inherits the
+    /// drawer of the page that opened it.
+    fn owner_of(&self, view_id: &str) -> Option<String> {
+        lock(&self.inner.views)
+            .iter()
+            .find(|entry| entry.view.id == view_id)
+            .and_then(|entry| entry.owner.clone())
     }
 
     /// Whether one id names a view a tool may drive: a PAGE the platform has
@@ -477,10 +507,20 @@ impl EmbedSessions {
     /// guessed popup id is refused instead of driving a page the human is signing
     /// in on.
     pub fn is_ready(&self, view_id: &str) -> bool {
+        self.is_ready_for(view_id, None)
+    }
+
+    /// Whether one id names a page view the caller may drive. With an owner, the
+    /// view must belong to that session's drawer.
+    pub fn is_ready_for(&self, view_id: &str, owner: Option<&str>) -> bool {
         lock(&self.inner.views)
             .iter()
             .find(|entry| entry.view.id == view_id)
-            .is_some_and(|entry| entry.ready && !entry.view.is_popup())
+            .is_some_and(|entry| {
+                entry.ready
+                    && !entry.view.is_popup()
+                    && owner.is_none_or(|owner| entry.owner.as_deref() == Some(owner))
+            })
     }
 
     /// The ready popups, with the view that opened each one.
@@ -559,21 +599,40 @@ impl EmbedSessions {
     /// cancels the wait instead of leaving it to run out the clock (S4,
     /// respect-close). The signal is snapshotted when the wait starts, so a close
     /// from before it is not its business.
-    pub fn wait_for_first_view(&self, timeout: Duration) -> bool {
+    pub fn wait_for_first_view(&self, timeout: Duration, owner: Option<&str>) -> bool {
         let started = Instant::now();
         let closed_before = self.inner.closed.load(Ordering::SeqCst);
+        let closed_all_before = self.inner.closed_all.load(Ordering::SeqCst);
+        let owner_closed_before = owner.and_then(|owner| {
+            lock(&self.inner.closed_owners)
+                .get(owner)
+                .copied()
+        });
         let mut views = lock(&self.inner.views);
         loop {
             // Before the views on purpose: a registration and the close that
             // follows it can be two halves of "the pane came and went", and then
-            // the human's no is the honest answer.
-            if self.inner.closed.load(Ordering::SeqCst) != closed_before {
+            // the human's no is the honest answer. An owned wait only listens to
+            // closes of its own session's views or a global `close_all`.
+            if self.inner.closed_all.load(Ordering::SeqCst) != closed_all_before
+                || match owner {
+                    Some(owner) => {
+                        let now = lock(&self.inner.closed_owners)
+                            .get(owner)
+                            .copied()
+                            .unwrap_or(0);
+                        now != owner_closed_before.unwrap_or(0)
+                    }
+                    None => self.inner.closed.load(Ordering::SeqCst) != closed_before,
+                }
+            {
                 return false;
             }
-            if views
-                .iter()
-                .any(|entry| entry.ready && !entry.view.is_popup())
-            {
+            if views.iter().any(|entry| {
+                entry.ready
+                    && !entry.view.is_popup()
+                    && owner.is_none_or(|owner| entry.owner.as_deref() == Some(owner))
+            }) {
                 return true;
             }
             let elapsed = started.elapsed();
@@ -594,21 +653,28 @@ impl EmbedSessions {
     /// Takes the next free label and registers the view before the webview
     /// exists, so the navigation handler always finds its own id. Refuses over
     /// the cap without allocating anything.
+    #[cfg(test)]
     fn reserve(&self, url: String) -> Result<EmbeddedView, EmbedError> {
-        self.reserve_with(url, None)
+        self.reserve_with(url, None, None)
     }
 
     /// The popup half of [`Self::reserve`]: same cap, same monotonic label, and the
     /// opener recorded — which is what the pane turns into a tab next to its page,
     /// what a close follows, and what keeps the popup out of the agent's list.
-    fn reserve_popup(&self, url: String, opener_id: &str) -> Result<EmbeddedView, EmbedError> {
-        self.reserve_with(url, Some(opener_id.to_string()))
+    fn reserve_popup(
+        &self,
+        url: String,
+        opener_id: &str,
+        owner: Option<String>,
+    ) -> Result<EmbeddedView, EmbedError> {
+        self.reserve_with(url, Some(opener_id.to_string()), owner)
     }
 
     fn reserve_with(
         &self,
         url: String,
         opener: Option<String>,
+        owner: Option<String>,
     ) -> Result<EmbeddedView, EmbedError> {
         let mut views = lock(&self.inner.views);
         if views.len() >= MAX_VIEWS {
@@ -629,6 +695,7 @@ impl EmbedSessions {
             // The platform has not built anything yet: the entry exists for the
             // navigation handler and for the id, not for a tool to drive.
             ready: false,
+            owner,
         });
         // Woken while the lock is still held: a waiter cannot miss this
         // notification, because it re-checks the registry under the lock. A
@@ -665,6 +732,13 @@ impl EmbedSessions {
     fn forget(&self, view_id: &str) -> Option<EmbeddedView> {
         let mut views = lock(&self.inner.views);
         self.inner.closed.fetch_add(1, Ordering::SeqCst);
+        if let Some(owner) = views
+            .iter()
+            .find(|entry| entry.view.id == view_id)
+            .and_then(|entry| entry.owner.clone())
+        {
+            *lock(&self.inner.closed_owners).entry(owner).or_insert(0) += 1;
+        }
         // Woken while the lock is still held, and even when nothing is removed:
         // the waiter re-checks the registry and the close counter under the lock.
         self.inner.changed.notify_all();
@@ -681,6 +755,7 @@ impl EmbedSessions {
         let mut views = lock(&self.inner.views);
         let mut openers: Vec<String> = roots.to_vec();
         let mut taken: Vec<EmbeddedView> = Vec::new();
+        let mut closed_owners: Vec<String> = Vec::new();
         loop {
             let index = views.iter().position(|entry| {
                 entry
@@ -692,12 +767,20 @@ impl EmbedSessions {
             let Some(index) = index else { break };
             let entry = views.remove(index);
             openers.push(entry.view.id.clone());
+            if let Some(owner) = entry.owner {
+                closed_owners.push(owner);
+            }
             taken.push(entry.view);
         }
         if !taken.is_empty() {
             // Closing something is the human's no, exactly as `forget` reports it:
             // a tool waiting for a pane must not keep waiting on it.
             self.inner.closed.fetch_add(1, Ordering::SeqCst);
+            let mut owners = lock(&self.inner.closed_owners);
+            for owner in closed_owners {
+                *owners.entry(owner).or_insert(0) += 1;
+            }
+            drop(owners);
             self.inner.changed.notify_all();
         }
         taken
@@ -746,11 +829,17 @@ impl EmbedSessions {
         take(&mut views, view_id)
     }
 
+    /// Drops per-owner close bookkeeping when a chat session is deleted.
+    pub fn forget_owner(&self, owner: &str) {
+        lock(&self.inner.closed_owners).remove(owner);
+    }
+
     /// Removes every view and answers them, for `close_all`.
     fn drain(&self) -> Vec<EmbeddedView> {
         let mut views = lock(&self.inner.views);
         let drained = std::mem::take(&mut *views);
         self.inner.closed.fetch_add(1, Ordering::SeqCst);
+        self.inner.closed_all.fetch_add(1, Ordering::SeqCst);
         self.inner.changed.notify_all();
         drained.into_iter().map(|entry| entry.view).collect()
     }
@@ -762,6 +851,11 @@ struct Registered {
     view: EmbeddedView,
     /// `Window::add_child` answered: the label names a live child webview.
     ready: bool,
+    /// The Nabla session whose drawer created this view (popups inherit it).
+    /// Agent tools only see and drive views owned by their own session; `None`
+    /// is a view created by the session-less workspace drawer or an
+    /// unattributed driver.
+    owner: Option<String>,
 }
 
 /// Closes the child webview a label names, and answers whether one was there.
@@ -820,7 +914,8 @@ fn popup_request(
         debug_line!("popup request {request} from {opener_id} refused by the url policy");
         return NewWindowResponse::Deny;
     }
-    let Ok(view) = embeds.reserve_popup(DEFAULT_URL.to_string(), opener_id) else {
+    let owner = embeds.owner_of(opener_id);
+    let Ok(view) = embeds.reserve_popup(DEFAULT_URL.to_string(), opener_id, owner) else {
         debug_line!("popup request {request} from {opener_id} refused: no free view slot");
         return NewWindowResponse::Deny;
     };
@@ -997,6 +1092,7 @@ impl EmbedSessions {
     /// The webview also answers `window.open` and `target=_blank`
     /// ([`popup_request`]): a second window is not a new pane, it is a tab of this
     /// one (`drawer-responsiveness-oauth.md`, S3/L3).
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         app: &AppHandle,
@@ -1005,6 +1101,8 @@ impl EmbedSessions {
         width: f64,
         height: f64,
         url: Option<String>,
+        owner: Option<&str>,
+        hidden: bool,
     ) -> Result<String, EmbedError> {
         let initial = match url {
             Some(raw) => validate_url(&raw)?,
@@ -1022,7 +1120,7 @@ impl EmbedSessions {
         // The entry exists before the webview does: the navigation handler can
         // fire while it is still being built and must find the id it reports on.
         // A failed build removes the entry again, so no slot leaks.
-        let view = self.reserve(initial)?;
+        let view = self.reserve_with(initial, None, owner.map(str::to_string))?;
         let registry = self.clone();
         let emitter = app.clone();
         let navigated_id = view.id.clone();
@@ -1078,6 +1176,12 @@ impl EmbedSessions {
                 // it into a `gtk::Overlay` positioned by exact coordinates.
                 #[cfg(target_os = "linux")]
                 linux_gtk::attach_to_overlay(&window, &webview, &view.id, placed);
+                // Background session views are born natively hidden BEFORE
+                // `mark_ready` wakes the waiting MCP tool, preventing any 1x1
+                // flash on the active drawer.
+                if hidden {
+                    let _ = webview.hide();
+                }
                 // Ready HERE, not when it was reserved: a tool that waited for a
                 // pane must never act on a label the platform has not built yet.
                 if !self.mark_ready(&view.id) {
@@ -1509,6 +1613,7 @@ mod linux_gtk {
 impl EmbedSessions {
     // No `Window::add_child` on mobile: the registry exists so `AppState` stays
     // uniform, and every operation answers a readable refusal.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         _app: &tauri::AppHandle,
@@ -1517,6 +1622,8 @@ impl EmbedSessions {
         _width: f64,
         _height: f64,
         _url: Option<String>,
+        _owner: Option<&str>,
+        _hidden: bool,
     ) -> Result<String, EmbedError> {
         Err(EmbedError::Unsupported)
     }
@@ -1851,7 +1958,7 @@ mod tests {
             let sessions = sessions.clone();
             std::thread::spawn(move || {
                 let started = Instant::now();
-                let opened = sessions.wait_for_first_view(Duration::from_millis(300));
+                let opened = sessions.wait_for_first_view(Duration::from_millis(300), None);
                 (opened, started.elapsed())
             })
         };
@@ -1896,7 +2003,7 @@ mod tests {
         assert!(sessions.mark_ready(&view.id), "the platform built it");
 
         let started = Instant::now();
-        assert!(sessions.wait_for_first_view(Duration::from_secs(10)));
+        assert!(sessions.wait_for_first_view(Duration::from_secs(10), None));
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "an open view is not a wait, took {:?}",
@@ -1916,7 +2023,7 @@ mod tests {
         sessions.reserve(DEFAULT_URL.into()).expect("reserved");
 
         let started = Instant::now();
-        let opened = sessions.wait_for_first_view(Duration::from_millis(120));
+        let opened = sessions.wait_for_first_view(Duration::from_millis(120), None);
         let waited = started.elapsed();
 
         assert!(
@@ -1948,7 +2055,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let opened = sessions.wait_for_first_view(Duration::from_secs(10));
+        let opened = sessions.wait_for_first_view(Duration::from_secs(10), None);
         let waited = started.elapsed();
         ui.join().expect("the creating thread panicked");
 
@@ -2014,7 +2121,7 @@ mod tests {
         let sessions = EmbedSessions::new();
 
         let started = Instant::now();
-        let opened = sessions.wait_for_first_view(Duration::from_millis(80));
+        let opened = sessions.wait_for_first_view(Duration::from_millis(80), None);
         let waited = started.elapsed();
 
         assert!(!opened, "silence is a no, not an invented view");
@@ -2034,7 +2141,7 @@ mod tests {
         let sessions = EmbedSessions::new();
         let waiting = {
             let sessions = sessions.clone();
-            std::thread::spawn(move || sessions.wait_for_first_view(Duration::from_secs(10)))
+            std::thread::spawn(move || sessions.wait_for_first_view(Duration::from_secs(10), None))
         };
         // The waiter is asleep in its wait by now: nothing registers in these
         // tests, so the close cannot race with a view appearing.
@@ -2095,7 +2202,7 @@ mod tests {
             assert!(creating.mark_ready(&view.id));
         });
 
-        assert!(sessions.wait_for_first_view(Duration::from_secs(10)));
+        assert!(sessions.wait_for_first_view(Duration::from_secs(10), None));
         ui.join().expect("the creating thread panicked");
     }
 
@@ -2115,7 +2222,7 @@ mod tests {
         let sessions = EmbedSessions::new();
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         let popup = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("popup");
 
         assert_eq!(popup.opener.as_deref(), Some(page.id.as_str()));
@@ -2135,7 +2242,7 @@ mod tests {
     fn a_ready_popup_is_neither_listed_nor_driveable() {
         let sessions = EmbedSessions::new();
         let popup = sessions
-            .reserve_popup("https://accounts.example.com/".into(), "embed-404")
+            .reserve_popup("https://accounts.example.com/".into(), "embed-404", None)
             .expect("popup");
         assert!(sessions.mark_ready(&popup.id), "the platform built it");
 
@@ -2145,7 +2252,7 @@ mod tests {
         // A tool waiting for a pane is not answered by a popup either: the wait is
         // about a view the agent can act on.
         let started = Instant::now();
-        assert!(!sessions.wait_for_first_view(Duration::from_millis(60)));
+        assert!(!sessions.wait_for_first_view(Duration::from_millis(60), None));
         assert!(started.elapsed() >= Duration::from_millis(60));
 
         // The page view the human does drive is still listed after a popup exists.
@@ -2160,13 +2267,13 @@ mod tests {
         let sessions = EmbedSessions::new();
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         let first = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("first");
         let second = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("second");
         let nested = sessions
-            .reserve_popup(DEFAULT_URL.into(), &first.id)
+            .reserve_popup(DEFAULT_URL.into(), &first.id, None)
             .expect("nested");
 
         let mut closed: Vec<String> = sessions
@@ -2193,13 +2300,13 @@ mod tests {
         let sessions = EmbedSessions::new();
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         let first = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("first");
         let second = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("second");
         let nested = sessions
-            .reserve_popup(DEFAULT_URL.into(), &first.id)
+            .reserve_popup(DEFAULT_URL.into(), &first.id, None)
             .expect("nested");
 
         assert_eq!(
@@ -2216,13 +2323,13 @@ mod tests {
         let sessions = EmbedSessions::new();
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         let popup = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("popup");
         let nested = sessions
-            .reserve_popup(DEFAULT_URL.into(), &popup.id)
+            .reserve_popup(DEFAULT_URL.into(), &popup.id, None)
             .expect("nested");
         let sibling = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("sibling");
 
         let closed: Vec<String> = sessions
@@ -2249,7 +2356,7 @@ mod tests {
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         assert!(sessions.mark_ready(&page.id));
         let popup = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("popup");
 
         // Reserved is not built: the pane could not place a view that has no
@@ -2285,10 +2392,10 @@ mod tests {
         let sessions = EmbedSessions::new();
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         let popup = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("popup");
         let nested = sessions
-            .reserve_popup(DEFAULT_URL.into(), &popup.id)
+            .reserve_popup(DEFAULT_URL.into(), &popup.id, None)
             .expect("nested");
         let other_page = sessions.reserve(DEFAULT_URL.into()).expect("other page");
 
@@ -2316,11 +2423,11 @@ mod tests {
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         for _ in 1..MAX_VIEWS {
             sessions
-                .reserve_popup(DEFAULT_URL.into(), &page.id)
+                .reserve_popup(DEFAULT_URL.into(), &page.id, None)
                 .expect("room for one more");
         }
         assert_eq!(
-            sessions.reserve_popup(DEFAULT_URL.into(), &page.id),
+            sessions.reserve_popup(DEFAULT_URL.into(), &page.id, None),
             Err(EmbedError::TooMany(MAX_VIEWS)),
             "a popup is a webview: the cap is the cap"
         );
@@ -2360,7 +2467,7 @@ mod tests {
         let sessions = EmbedSessions::new();
         let page = sessions.reserve(DEFAULT_URL.into()).expect("page");
         let popup = sessions
-            .reserve_popup(DEFAULT_URL.into(), &page.id)
+            .reserve_popup(DEFAULT_URL.into(), &page.id, None)
             .expect("popup");
         let closed: Vec<String> = sessions
             .take_popups_of(std::slice::from_ref(&page.id))
@@ -2371,6 +2478,82 @@ mod tests {
         assert!(!sessions.set_url(&popup.id, "https://example.com/"));
         assert_eq!(sessions.get(&popup.id), None);
         assert!(sessions.open_popup_tabs().is_empty());
+    }
+
+    #[test]
+    fn views_are_scoped_to_the_session_that_owns_them() {
+        let sessions = EmbedSessions::new();
+        let a = sessions
+            .reserve_with(DEFAULT_URL.into(), None, Some("A".into()))
+            .expect("A");
+        let b = sessions
+            .reserve_with(DEFAULT_URL.into(), None, Some("B".into()))
+            .expect("B");
+        let unowned = sessions.reserve(DEFAULT_URL.into()).expect("unowned");
+        for view in [&a, &b, &unowned] {
+            assert!(sessions.mark_ready(&view.id));
+        }
+        let ids = |owner: Option<&str>| -> Vec<String> {
+            sessions
+                .ready_views_for(owner)
+                .into_iter()
+                .map(|view| view.id)
+                .collect()
+        };
+        assert_eq!(ids(Some("A")), vec![a.id.clone()]);
+        assert_eq!(ids(Some("B")), vec![b.id.clone()]);
+        assert_eq!(
+            ids(None),
+            vec![a.id.clone(), b.id.clone(), unowned.id.clone()]
+        );
+        assert!(sessions.is_ready_for(&a.id, Some("A")));
+        assert!(!sessions.is_ready_for(&a.id, Some("B")));
+        assert!(sessions.is_ready_for(&a.id, None));
+    }
+
+    #[test]
+    fn a_close_in_another_session_does_not_cancel_an_owned_wait() {
+        let sessions = EmbedSessions::new();
+        let other = sessions
+            .reserve_with(DEFAULT_URL.into(), None, Some("A".into()))
+            .expect("A");
+        assert!(sessions.mark_ready(&other.id));
+        let waiter = sessions.clone();
+        let handle = std::thread::spawn(move || {
+            waiter.wait_for_first_view(Duration::from_millis(800), Some("B"))
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        sessions.forget(&other.id);
+        std::thread::sleep(Duration::from_millis(40));
+        let b = sessions
+            .reserve_with(DEFAULT_URL.into(), None, Some("B".into()))
+            .expect("B");
+        assert!(sessions.mark_ready(&b.id));
+        assert!(
+            handle.join().unwrap(),
+            "a close in session A must not abort session B's wait"
+        );
+    }
+
+    #[test]
+    fn drain_cancels_an_owned_wait_even_when_the_owner_has_no_view_yet() {
+        let sessions = EmbedSessions::new();
+        let waiter = sessions.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            waiter.wait_for_first_view(Duration::from_secs(2), Some("B"))
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        sessions.drain();
+        assert!(
+            !handle.join().unwrap(),
+            "drain (close_all) must cancel an owned wait immediately"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait should exit promptly instead of timing out"
+        );
+        sessions.forget_owner("B");
     }
 
     // Nothing below runs without a real window: `embed_create`, `set_bounds`,

@@ -62,7 +62,7 @@ fn a_tool_asks_the_app_for_a_pane_and_uses_the_view_it_opens() {
     );
     assert_eq!(
         *driver.ensured.lock().unwrap(),
-        vec![VIEW_WAIT],
+        vec![(None, VIEW_WAIT)],
         "the tool waits with the shared bound"
     );
     assert_eq!(
@@ -173,9 +173,9 @@ fn a_named_view_is_never_a_request_to_open_a_pane() {
             "{name}: the named-missing answer, not the no-view one"
         );
         assert!(
-            driver.views().is_empty(),
+            driver.views(None).is_empty(),
             "{name}: nothing was opened behind the caller: {:?}",
-            driver.views()
+            driver.views(None)
         );
         assert!(driver.navigated.lock().unwrap().is_empty(), "{name}");
         assert!(driver.evaluated.lock().unwrap().is_empty(), "{name}");
@@ -257,7 +257,7 @@ fn a_view_that_disappeared_is_retried_once_after_the_pane_reopens() {
     );
     assert_eq!(
         driver
-            .views()
+            .views(None)
             .iter()
             .map(|view| view.id.as_str())
             .collect::<Vec<_>>(),
@@ -332,14 +332,14 @@ fn get_url_never_answers_the_url_of_an_evicted_view() {
     };
 
     assert_eq!(
-        Action::GetUrl.run(&driver, &stale),
+        Action::GetUrl.run(&driver, None, &stale),
         Err(DriverFailure::ViewGone),
         "a snapshot the registry no longer holds is not an answer"
     );
     // And a live entry still answers with its own url, without a script.
     let live = FakeDriver::one();
     assert_eq!(
-        Action::GetUrl.run(&live, &stale),
+        Action::GetUrl.run(&live, None, &stale),
         Ok("https://example.com/".to_string())
     );
     assert!(

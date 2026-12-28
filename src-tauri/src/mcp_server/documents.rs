@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 pub(super) fn export_docx_result(
     driver: &dyn DesktopAccess,
+    session: Option<&str>,
     id: &Value,
     arguments: &Value,
 ) -> Value {
@@ -25,7 +26,7 @@ pub(super) fn export_docx_result(
         .filter(|s| !s.is_empty());
 
     let clean_input = input.strip_prefix('@').unwrap_or(input);
-    driver.open_document(clean_input);
+    driver.open_document(session, clean_input);
 
     match docx_export::export_markdown_to_docx(input, output) {
         Ok(path) => tool_result(id, &path.display().to_string(), false),
@@ -35,6 +36,7 @@ pub(super) fn export_docx_result(
 
 pub(super) fn open_document_result(
     driver: &dyn DesktopAccess,
+    session: Option<&str>,
     id: &Value,
     arguments: &Value,
 ) -> Value {
@@ -47,12 +49,16 @@ pub(super) fn open_document_result(
         return error(id, -32602, "open_document needs a `path` argument");
     };
     let clean = path.strip_prefix('@').unwrap_or(path);
-    driver.open_document(clean);
+    driver.open_document(session, clean);
     tool_result(id, &format!("opened document `{clean}` in Nabla"), false)
 }
 
-pub(super) fn get_open_document_result(driver: &dyn DesktopAccess, id: &Value) -> Value {
-    let Some(path) = driver.active_document_path() else {
+pub(super) fn get_open_document_result(
+    driver: &dyn DesktopAccess,
+    session: Option<&str>,
+    id: &Value,
+) -> Value {
+    let Some(path) = driver.active_document_path(session) else {
         return tool_result(
             id,
             "No document is currently open in Nabla's Document pane.",
@@ -86,7 +92,12 @@ pub(super) fn get_open_document_result(driver: &dyn DesktopAccess, id: &Value) -
     }
 }
 
-pub(super) fn open_tool_result(driver: &dyn DesktopAccess, id: &Value, arguments: &Value) -> Value {
+pub(super) fn open_tool_result(
+    driver: &dyn DesktopAccess,
+    session: Option<&str>,
+    id: &Value,
+    arguments: &Value,
+) -> Value {
     let Some(tool) = arguments
         .get("tool")
         .and_then(Value::as_str)
@@ -108,7 +119,7 @@ pub(super) fn open_tool_result(driver: &dyn DesktopAccess, id: &Value, arguments
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    driver.open_tool(&normalized, path);
+    driver.open_tool(session, &normalized, path);
     tool_result(
         id,
         &format!("requested Nabla to open tool `{normalized}` in the right drawer"),

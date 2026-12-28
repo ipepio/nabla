@@ -5,13 +5,14 @@ use serde_json::Value;
 
 pub(super) fn call_browser(
     driver: &dyn WebviewDriver,
+    session: Option<&str>,
     name: &str,
     id: &Value,
     arguments: &Value,
 ) -> Value {
     let asked_view = arguments.get("viewId").and_then(Value::as_str);
 
-    let mut views = driver.views();
+    let mut views = driver.views(session);
     if name == "list_targets" {
         return tool_result(id, &targets_text(&views), false);
     }
@@ -27,10 +28,10 @@ pub(super) fn call_browser(
         // hung call. A false answer is not a failure of the app but a state of it:
         // the human closed the pane, or the Browser tool is off in Settings (S5 —
         // nothing is enabled behind the human's back).
-        if !driver.ensure_view(VIEW_WAIT) {
+        if !driver.ensure_view(session, VIEW_WAIT) {
             return tool_result(id, NO_VIEW_ERROR, true);
         }
-        views = driver.views();
+        views = driver.views(session);
     }
 
     let view = match resolve_view(&views, asked_view) {
@@ -50,9 +51,9 @@ pub(super) fn call_browser(
     // — which reads to the model as "the app is broken" — into either the work it
     // asked for or the honest no-view answer. Everything else is an answer: a
     // script error, a refused url, a selector that matches nothing.
-    let outcome = match action.run(driver, &view) {
-        Err(DriverFailure::ViewGone) => match reopen(driver, asked_view) {
-            Ok(view) => action.run(driver, &view),
+    let outcome = match action.run(driver, session, &view) {
+        Err(DriverFailure::ViewGone) => match reopen(driver, session, asked_view) {
+            Ok(view) => action.run(driver, session, &view),
             Err(message) => Err(DriverFailure::other(message)),
         },
         outcome => outcome,
@@ -78,11 +79,15 @@ pub(super) fn call_browser(
 /// gone is re-resolved against the registry as it is now and answered by name —
 /// not replaced with whatever the app would open next. That keeps the second
 /// `ensure_view` in this file obeying the first one's rule.
-pub(super) fn reopen(driver: &dyn WebviewDriver, asked: Option<&str>) -> Result<LiveView, String> {
-    if asked.is_none() && !driver.ensure_view(VIEW_WAIT) {
+pub(super) fn reopen(
+    driver: &dyn WebviewDriver,
+    session: Option<&str>,
+    asked: Option<&str>,
+) -> Result<LiveView, String> {
+    if asked.is_none() && !driver.ensure_view(session, VIEW_WAIT) {
         return Err(NO_VIEW_ERROR.to_string());
     }
-    let views = driver.views();
+    let views = driver.views(session);
     resolve_view(&views, asked).cloned()
 }
 
@@ -143,13 +148,14 @@ impl Action {
     pub(super) fn run(
         &self,
         driver: &dyn WebviewDriver,
+        session: Option<&str>,
         view: &LiveView,
     ) -> Result<String, DriverFailure> {
         match self {
             Action::Navigate(url) => driver
-                .navigate(&view.id, url)
+                .navigate(session, &view.id, url)
                 .map(|()| format!("navigated `{}` to {url}", view.id)),
-            Action::Eval(script) => driver.eval(&view.id, script),
+            Action::Eval(script) => driver.eval(session, &view.id, script),
             // The url the registry holds for this view: the agent's own navigation
             // is not the only way it changes, so the page is never asked. The
             // registry is re-read rather than trusted from the snapshot this call
@@ -157,31 +163,37 @@ impl Action {
             // for a view nobody has, which is the stale url this tool must never
             // report.
             Action::GetUrl => {
-                if driver.views().iter().any(|live| live.id == view.id) {
+                if driver.views(session).iter().any(|live| live.id == view.id) {
                     Ok(view.url.clone())
                 } else {
                     Err(DriverFailure::ViewGone)
                 }
             }
-            Action::GetTitle => driver.eval(&view.id, TITLE_SCRIPT),
-            Action::Click(selector) => run_script(driver, view, &click_script(selector)),
+            Action::GetTitle => driver.eval(session, &view.id, TITLE_SCRIPT),
+            Action::Click(selector) => {
+                run_script(driver, session, view, &click_script(selector))
+            }
             Action::Type { selector, text } => {
-                run_script(driver, view, &type_script(selector, text))
+                run_script(driver, session, view, &type_script(selector, text))
             }
             Action::Back => history(
                 driver,
+                session,
                 view,
                 "history.back()",
                 "went back one history entry",
             ),
             Action::Forward => history(
                 driver,
+                session,
                 view,
                 "history.forward()",
                 "went forward one history entry",
             ),
-            Action::Reload => history(driver, view, "location.reload()", "reloaded the page"),
-            Action::Screenshot => driver.eval(&view.id, SCREENSHOT_SCRIPT),
+            Action::Reload => {
+                history(driver, session, view, "location.reload()", "reloaded the page")
+            }
+            Action::Screenshot => driver.eval(session, &view.id, SCREENSHOT_SCRIPT),
         }
     }
 }
@@ -195,10 +207,11 @@ impl Action {
 /// an `isError` result the model can read and retry.
 fn run_script(
     driver: &dyn WebviewDriver,
+    session: Option<&str>,
     view: &LiveView,
     script: &str,
 ) -> Result<String, DriverFailure> {
-    let answer = driver.eval(&view.id, script)?;
+    let answer = driver.eval(session, &view.id, script)?;
     match serde_json::from_str::<Value>(&answer) {
         Ok(value) => match value.get("error").and_then(Value::as_str) {
             Some(message) => Err(DriverFailure::other(message)),
@@ -212,11 +225,14 @@ fn run_script(
 /// platform serializes `history.back()` as `null`, which tells the model nothing.
 pub(super) fn history(
     driver: &dyn WebviewDriver,
+    session: Option<&str>,
     view: &LiveView,
     script: &str,
     done: &str,
 ) -> Result<String, DriverFailure> {
-    driver.eval(&view.id, script).map(|_| done.to_string())
+    driver
+        .eval(session, &view.id, script)
+        .map(|_| done.to_string())
 }
 
 /// The page's own title, read where the page is.

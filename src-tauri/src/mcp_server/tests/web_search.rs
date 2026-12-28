@@ -269,7 +269,7 @@ fn web_search_never_asks_for_a_browser_view() {
         answer_text(&answer)
     );
     assert_eq!(driver.asks(), 0, "search opens no pane");
-    assert!(driver.views().is_empty(), "and creates no view");
+    assert!(driver.views(None).is_empty(), "and creates no view");
     assert!(driver.navigated.lock().unwrap().is_empty());
     assert!(driver.evaluated.lock().unwrap().is_empty());
 }
