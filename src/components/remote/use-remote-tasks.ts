@@ -10,6 +10,7 @@ export interface TaskPanelProps {
   online: boolean;
   control: boolean;
   foreground: number;
+  mobile?: boolean;
 }
 
 export function useRemoteTasks(props: TaskPanelProps) {
@@ -23,7 +24,8 @@ export function useRemoteTasks(props: TaskPanelProps) {
   const loading = ref(false);
   const failed = ref(false);
   const actionFailed = ref(false);
-  const canAct = computed(() => props.online && props.control && !busy.value && !failed.value);
+  const fresh = ref(false);
+  const canAct = computed(() => props.online && props.control && !busy.value && !failed.value && (!props.mobile || fresh.value));
   let revision = 0;
   let disposed = false;
   let off: (() => void) | undefined;
@@ -61,6 +63,7 @@ export function useRemoteTasks(props: TaskPanelProps) {
         }
       }
       failed.value = false;
+      fresh.value = true;
     } catch {
       if (ticket === revision) failed.value = true;
     } finally {
@@ -72,7 +75,8 @@ export function useRemoteTasks(props: TaskPanelProps) {
   }
 
   function navigate(id: string | null, cursor: string | null = null) {
-    if (busy.value || !props.online) return;
+    // Returning to the local board from a phone detail is navigation, not an RPC.
+    if (busy.value || (!props.online && (id !== null || !props.mobile))) return;
     runId.value = id;
     detail.value = null;
     before.value = cursor;
@@ -119,6 +123,7 @@ export function useRemoteTasks(props: TaskPanelProps) {
 
   watch([() => props.online, () => props.foreground, () => props.control], () => {
     confirmation.value = null;
+    fresh.value = false;
     revision++;
     loading.value = false;
     refresh();
