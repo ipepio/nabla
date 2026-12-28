@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 /// Every tool this server offers, in catalog order. Kept as data so a name that
 /// is listed but not dispatched (or the reverse) fails a test instead of the
 /// model's next call.
-pub(super) const TOOL_NAMES: [&str; 31] = [
+pub(super) const TOOL_NAMES: [&str; 32] = [
     "navigate",
     "eval",
     "get_url",
@@ -34,6 +34,7 @@ pub(super) const TOOL_NAMES: [&str; 31] = [
     "skill_list",
     "skill_get",
     "admin_action",
+    "admin_sudo",
     "list_targets",
 ];
 
@@ -498,6 +499,26 @@ pub(super) fn tool_catalog() -> Vec<Value> {
                 "type": "object", "additionalProperties": false,
                 "properties": { "action": { "type": "string", "enum": ["install_ffmpeg", "install_pdftotext", "flush_dns"] } },
                 "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "admin_sudo",
+            "description": "Run one standalone administrator command through Nabla's host-side graphical sudo authorization (works in both Pi and ACP sessions without a TTY). Always asks the human for confirmation even in YOLO mode, accepts only a plain executable and plain arguments (no shell operators, shells, nested sudo, or sudo options), and authenticates via the OS graphical askpass helper. Prefer `admin_action` for built-in operations; never request credentials or retry automatically on refusal/timeout.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "program": {
+                        "type": "string",
+                        "description": "Target executable name or /usr/bin|/bin path (e.g. `pacman`, `systemctl`, `/usr/bin/pacman`). Never `sudo` or a shell."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Plain arguments passed directly to the program (no spaces, shell operators, redirections, or sudo options)."
+                    }
+                },
+                "required": ["program"]
             }
         }),
         json!({

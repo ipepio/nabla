@@ -61,6 +61,7 @@ fn tools_list_exposes_the_whole_catalog_with_schemas() {
         tool["inputSchema"]["required"].clone()
     };
     assert_eq!(required("admin_action"), json!(["action"]));
+    assert_eq!(required("admin_sudo"), json!(["program"]));
     assert_eq!(required("navigate"), json!(["url"]));
     assert_eq!(required("eval"), json!(["script"]));
     assert_eq!(required("click"), json!(["selector"]));
@@ -112,27 +113,40 @@ fn tools_list_exposes_the_whole_catalog_with_schemas() {
 #[test]
 fn admin_actions_validate_before_asking_and_fail_closed_without_native_ui() {
     let driver = FakeDriver::one();
-    let call = |args| dispatch(&driver, &request("tools/call", json!({
-        "name": "admin_action", "arguments": args,
+    let call = |name, args| dispatch(&driver, &request("tools/call", json!({
+        "name": name, "arguments": args,
     }))).unwrap();
-    assert_eq!(call(json!({"action":"flush_dns", "command":"ignored"}))["error"]["code"], -32602);
-    assert_eq!(call(json!({"action":"flush_dns"}))["result"]["isError"], true);
+    assert_eq!(call("admin_action", json!({"action":"flush_dns", "command":"ignored"}))["error"]["code"], -32602);
+    assert_eq!(call("admin_action", json!({"action":"flush_dns"}))["result"]["isError"], true);
+    assert_eq!(call("admin_sudo", json!({"program":"bash", "args":["-c","id"]}))["error"]["code"], -32602);
+    assert_eq!(call("admin_sudo", json!({"program":"pacman", "password":"x"}))["error"]["code"], -32602);
+    assert_eq!(call("admin_sudo", json!({"program":"pacman", "args":["-U","/tmp/a.pkg.tar.zst"]}))["result"]["isError"], true);
 }
 
 #[test]
 fn tools_list_hides_subagent_tools_when_delegation_is_disabled() {
     struct DataDirDriver(std::path::PathBuf);
     impl WebviewDriver for DataDirDriver {
-        fn views(&self) -> Vec<LiveView> {
+        fn views(&self, _session: Option<&str>) -> Vec<LiveView> {
             Vec::new()
         }
-        fn ensure_view(&self, _timeout: Duration) -> bool {
+        fn ensure_view(&self, _session: Option<&str>, _timeout: Duration) -> bool {
             false
         }
-        fn navigate(&self, _label: &str, _url: &str) -> Result<(), DriverFailure> {
+        fn navigate(
+            &self,
+            _session: Option<&str>,
+            _label: &str,
+            _url: &str,
+        ) -> Result<(), DriverFailure> {
             Ok(())
         }
-        fn eval(&self, _label: &str, _script: &str) -> Result<String, DriverFailure> {
+        fn eval(
+            &self,
+            _session: Option<&str>,
+            _label: &str,
+            _script: &str,
+        ) -> Result<String, DriverFailure> {
             Ok(String::new())
         }
     }

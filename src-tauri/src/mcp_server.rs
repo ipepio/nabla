@@ -145,6 +145,19 @@ pub fn dispatch(
     search: &dyn SearchGateway,
     request: &Value,
 ) -> Option<Value> {
+    dispatch_for(driver, search, request, None)
+}
+
+/// Dispatches one message attributed to `session` (the `X-Nabla-Session` header
+/// of its pi child). Drawer and transcript capabilities act on that session's
+/// own state; `None` keeps the previously visible behaviour for unattributed
+/// callers. The protocol itself is identical for every caller.
+pub fn dispatch_for(
+    driver: &dyn ToolHost,
+    search: &dyn SearchGateway,
+    request: &Value,
+    session: Option<&str>,
+) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -166,7 +179,7 @@ pub fn dispatch(
         }
         "ping" => Some(json!({})),
         "tools/list" => Some(json!({ "tools": visible_tool_catalog(driver) })),
-        "tools/call" => return Some(call_tool(driver, search, &id, &params)),
+        "tools/call" => return Some(call_tool(driver, search, &id, &params, session)),
         _ => None,
     };
 
@@ -228,49 +241,70 @@ fn call_tool(
     search: &dyn SearchGateway,
     id: &Value,
     params: &Value,
+    session: Option<&str>,
 ) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     if !TOOL_NAMES.contains(&name) {
         return error(id, -32602, &format!("unknown tool `{name}`"));
     }
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+    // Only the two host approval handlers see the per-launch suffix. All
+    // ordinary tools (including delegation) receive just the numeric label.
+    let origin = session;
+    let session = origin.map(crate::privilege::origin::label);
     match name {
         "admin_action" => {
             let Ok(request) = serde_json::from_value::<crate::privilege::Request>(arguments) else {
                 return error(id, -32602, "Expected one supported admin action, no command or options");
             };
-            match driver.admin_action(request) {
+            match driver.admin_action(origin, request) {
                 Ok(()) => tool_result(id, "System operation completed.", false),
                 Err(reason) => tool_result(id, &reason, true),
             }
         }
+        "admin_sudo" => {
+            let Ok(request) = serde_json::from_value::<crate::privilege::SudoRequest>(arguments) else {
+                return error(
+                    id,
+                    -32602,
+                    "Expected `program` and an optional plain `args` string array with no extra fields",
+                );
+            };
+            if let Err(reason) = crate::privilege::validate_sudo_request(&request) {
+                return error(id, -32602, &reason);
+            }
+            match driver.admin_sudo(origin, request) {
+                Ok(output) => tool_result(id, &output, false),
+                Err(reason) => tool_result(id, &reason, true),
+            }
+        }
         WEB_SEARCH => web_search_result(search, id, &arguments),
-        EXPORT_DOCX => export_docx_result(driver, id, &arguments),
-        OPEN_DOCUMENT => open_document_result(driver, id, &arguments),
-        GET_OPEN_DOCUMENT => get_open_document_result(driver, id),
+        EXPORT_DOCX => export_docx_result(driver, session, id, &arguments),
+        OPEN_DOCUMENT => open_document_result(driver, session, id, &arguments),
+        GET_OPEN_DOCUMENT => get_open_document_result(driver, session, id),
         MEMORY_SAVE => memory_save_result(driver, id, &arguments),
         MEMORY_SEARCH => memory_search_result(driver, id, &arguments),
         MEMORY_FORGET => memory_forget_result(driver, id, &arguments),
-        TERMINAL_LIST => terminal_list_result(driver, id),
-        TERMINAL_READ => terminal_read_result(driver, id, &arguments),
-        TERMINAL_WRITE => terminal_write_result(driver, id, &arguments),
+        TERMINAL_LIST => terminal_list_result(driver, session, id),
+        TERMINAL_READ => terminal_read_result(driver, session, id, &arguments),
+        TERMINAL_WRITE => terminal_write_result(driver, session, id, &arguments),
         OPEN_TOOL
             if arguments["tool"]
                 .as_str()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("terminal")) =>
         {
-            open_terminal_result(driver, id, &arguments)
+            open_terminal_result(driver, session, id, &arguments)
         }
-        OPEN_TOOL => open_tool_result(driver, id, &arguments),
-        SESSION_CONTEXT => session_context_result(driver, id, &arguments),
+        OPEN_TOOL => open_tool_result(driver, session, id, &arguments),
+        SESSION_CONTEXT => session_context_result(driver, session, id, &arguments),
         SUBAGENT_LIST => subagent_list_result(driver, id),
-        SUBAGENT_RUN => subagent_run_result(driver, id, &arguments),
+        SUBAGENT_RUN => subagent_run_result(driver, session, id, &arguments),
         WORKTREE_LIST => worktree_list_result(id, &arguments),
         WORKTREE_CREATE => worktree_create_result(driver, id, &arguments),
         WORKTREE_REMOVE => worktree_remove_result(driver, id, &arguments),
         SKILL_LIST => skill_list_result(driver, id, &arguments),
         SKILL_GET => skill_get_result(driver, id, &arguments),
-        _ => call_browser(driver, name, id, &arguments),
+        _ => call_browser(driver, session, name, id, &arguments),
     }
 }
 

@@ -29,8 +29,10 @@ pub struct AppState {
     pub acp: crate::acp::AcpManager,
     /// Path to the currently active Nabla session JSONL (read by `session_context` MCP tool).
     pub active_session_path: Arc<Mutex<Option<PathBuf>>>,
-    /// Path to the currently open Markdown document in the Document drawer (read by `get_open_document` MCP tool).
-    pub active_document_path: Arc<Mutex<Option<String>>>,
+    /// Markdown document currently open per drawer session (read by the
+    /// `get_open_document` MCP tool for the calling session). The empty key is
+    /// the fallback for an unattributed call or a workspace-scoped drawer.
+    pub active_document_path: Arc<Mutex<std::collections::HashMap<String, String>>>,
     /// S1/S3 of `pi-cli-bridge.md`: the allowlisted bridge to the `pi` command
     /// line and the registry of interactive sessions it started.
     pub cli: CliSessions,

@@ -70,6 +70,10 @@ ${surfaces.join("\n")}`;
   // Xt's original LED indicator and keyboard grabs must not be changed. Do
   // not replace the authentication label that sudo passes to the OS helper.
   const askpass = `! Scoped to the system sudo askpass process; not the desktop X resource database.
+*background: ${c("card")}
+*foreground: ${c("foreground")}
+*topShadowColor: ${c("border")}
+*bottomShadowColor: ${c("border")}
 *Dialog.title: sudo | X11 SSH Askpass
 *Dialog.background: ${c("card")}
 *Dialog.foreground: ${c("foreground")}

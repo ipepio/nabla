@@ -15,6 +15,8 @@ use std::time::Instant;
 /// the entry it answered for, because that is what the real driver does before
 /// it reports the failure. A fake that kept the dead entry would let a retry
 /// hit the same view again and prove nothing.
+type OpenedTool = (Option<String>, String, Option<String>);
+
 struct FakeDriver {
     views: Mutex<Vec<LiveView>>,
     navigated: Mutex<Vec<(String, String)>>,
@@ -29,8 +31,14 @@ struct FakeDriver {
     opens: Vec<LiveView>,
     /// The views `opens` has registered so far.
     opened: Mutex<Vec<LiveView>>,
-    /// Every `ensure_view` call, with the timeout it was asked for.
-    ensured: Mutex<Vec<Duration>>,
+    /// Every `ensure_view` call, with the session it named and the timeout.
+    ensured: Mutex<Vec<(Option<String>, Duration)>>,
+    /// Documents the app was asked to open, with the owning session.
+    opened_documents: Mutex<Vec<(Option<String>, String)>>,
+    /// Tools the app was asked to open, with the owning session.
+    opened_tools: Mutex<Vec<OpenedTool>>,
+    /// The session argument of every `views` call.
+    view_sessions: Mutex<Vec<Option<String>>>,
 }
 
 /// The next scripted answer: entries are popped in order and the last one
@@ -56,6 +64,9 @@ impl FakeDriver {
             opens: Vec::new(),
             opened: Mutex::new(Vec::new()),
             ensured: Mutex::new(Vec::new()),
+            opened_documents: Mutex::new(Vec::new()),
+            opened_tools: Mutex::new(Vec::new()),
+            view_sessions: Mutex::new(Vec::new()),
         }
     }
 
@@ -114,7 +125,22 @@ impl FakeDriver {
     }
 }
 
-impl DesktopAccess for FakeDriver {}
+impl DesktopAccess for FakeDriver {
+    fn open_document(&self, session: Option<&str>, path: &str) {
+        self.opened_documents
+            .lock()
+            .unwrap()
+            .push((session.map(str::to_string), path.to_string()));
+    }
+
+    fn open_tool(&self, session: Option<&str>, tool: &str, path: Option<&str>) {
+        self.opened_tools.lock().unwrap().push((
+            session.map(str::to_string),
+            tool.to_string(),
+            path.map(str::to_string),
+        ));
+    }
+}
 impl TerminalAccess for FakeDriver {}
 impl MemoryAccess for FakeDriver {}
 impl AgentPaths for FakeDriver {}
@@ -122,14 +148,21 @@ impl WorkspaceAccess for FakeDriver {}
 impl ToolHost for FakeDriver {}
 
 impl WebviewDriver for FakeDriver {
-    fn views(&self) -> Vec<LiveView> {
+    fn views(&self, session: Option<&str>) -> Vec<LiveView> {
+        self.view_sessions
+            .lock()
+            .unwrap()
+            .push(session.map(str::to_string));
         let mut views = self.views.lock().unwrap().clone();
         views.extend(self.opened.lock().unwrap().iter().cloned());
         views
     }
 
-    fn ensure_view(&self, timeout: Duration) -> bool {
-        self.ensured.lock().unwrap().push(timeout);
+    fn ensure_view(&self, session: Option<&str>, timeout: Duration) -> bool {
+        self.ensured
+            .lock()
+            .unwrap()
+            .push((session.map(str::to_string), timeout));
         if self.opens.is_empty() {
             return false;
         }
@@ -140,7 +173,12 @@ impl WebviewDriver for FakeDriver {
         true
     }
 
-    fn navigate(&self, view_id: &str, url: &str) -> Result<(), DriverFailure> {
+    fn navigate(
+        &self,
+        _session: Option<&str>,
+        view_id: &str,
+        url: &str,
+    ) -> Result<(), DriverFailure> {
         self.navigated
             .lock()
             .unwrap()
@@ -152,7 +190,12 @@ impl WebviewDriver for FakeDriver {
         answer
     }
 
-    fn eval(&self, view_id: &str, script: &str) -> Result<String, DriverFailure> {
+    fn eval(
+        &self,
+        _session: Option<&str>,
+        view_id: &str,
+        script: &str,
+    ) -> Result<String, DriverFailure> {
         self.evaluated
             .lock()
             .unwrap()
@@ -287,6 +330,15 @@ impl Searcher for ScriptedSearcher {
 /// `super::dispatch` with their own scripted gateway.
 fn dispatch(driver: &dyn ToolHost, request: &Value) -> Option<Value> {
     super::dispatch(driver, &crate::websearch::NoSearch, request)
+}
+
+/// The dispatcher with a caller session, as the HTTP binding calls it.
+fn dispatch_for_session(
+    driver: &dyn ToolHost,
+    request: &Value,
+    session: Option<&str>,
+) -> Option<Value> {
+    super::dispatch_for(driver, &crate::websearch::NoSearch, request, session)
 }
 
 fn request(method: &str, params: Value) -> Value {

@@ -60,19 +60,25 @@ const SHELL_TOOLS = new Set([
 ]);
 
 // An ordinary Pi bash call, not a new privileged RPC or a replacement for sudo.
-// The OS helper communicates directly with sudo. No secret is ever a tool input,
-// an extension response, a command argument or part of the chat transcript.
+// Prefer Polkit (`pkexec --disable-internal-agent`) so Wayland/X11 desktops use
+// their native authentication agent with proper UTF-8 keyboard handling; fall
+// back to `x11-ssh-askpass` only when `pkexec` is absent. No secret is ever a
+// tool input, an extension response, a command argument or part of the chat.
+const PKEXEC = "/usr/bin/pkexec";
 const ASKPASS = "/usr/lib/ssh/x11-ssh-askpass";
 function trustedHelper(path: string): boolean {
   try {
-    const parents = path === ASKPASS
-      ? ["/usr", "/usr/lib", "/usr/lib/ssh"]
-      : ["/usr", "/usr/share", "/usr/share/nabla", "/usr/share/nabla/auth"];
+    const parents = path === PKEXEC
+      ? ["/usr", "/usr/bin"]
+      : path === ASKPASS
+        ? ["/usr", "/usr/lib", "/usr/lib/ssh"]
+        : ["/usr", "/usr/share", "/usr/share/nabla", "/usr/share/nabla/auth"];
     return [...parents, path].every(name => {
       const metadata = lstatSync(name);
       if (metadata.uid !== 0 || (metadata.mode & 0o022) !== 0) return false;
       if (name !== path) return metadata.isDirectory();
-      return metadata.isFile() && (path !== ASKPASS || (metadata.mode & 0o111) !== 0);
+      const needsExec = path === ASKPASS || path === PKEXEC;
+      return metadata.isFile() && (!needsExec || (metadata.mode & 0o111) !== 0);
     });
   } catch { return false; }
 }
@@ -87,25 +93,36 @@ type Consent = { hasUI: boolean; ui: Pick<ExtensionContext["ui"], "confirm"> };
 export async function graphicalSudo(
   input: { command: string }, ctx: Consent,
   display = process.env.NABLA_SUDO_DISPLAY, trusted = trustedHelper,
+  polkitEnabled = process.env.NABLA_SUDO_POLKIT === "1",
 ) {
   const deny = (reason: string) => ({ block: true as const, reason: `Nothing ran. ${reason}` });
   if (currentPolicy("read").mode === "read") return deny(readModeReason("bash"));
   const command = input.command;
   const direct = /^[ \t]*(?:\/usr\/bin\/|\/bin\/)?sudo[ \t]+(?:--[ \t]+)?((?:\/usr\/bin\/|\/bin\/)?[a-zA-Z0-9_][a-zA-Z0-9_.+-]*(?:[ \t]+[a-zA-Z0-9_./:=,+@%-]+)*)[ \t]*$/.exec(command);
   if (!direct || command.length > 2048) {
-    return deny("Use admin_action for supported operations. Otherwise submit one standalone sudo command with plain arguments, no shell operators or sudo options. Never supply credentials or use a terminal as a fallback.");
+    return deny("Use admin_action or admin_sudo for administrator operations. Otherwise submit one standalone sudo command with plain arguments, no shell operators or sudo options. Never supply credentials or use a terminal as a fallback.");
   }
-  if (!ctx.hasUI || !display || !/^:\d+(?:\.\d+)?$/.test(display) || !trusted(ASKPASS)) {
-    return deny("Graphical sudo is unavailable. Check the local display and system x11-ssh-askpass package. Do not retry in a terminal or request a password.");
+  const hasX11Display = Boolean(display && /^:\d+(?:\.\d+)?$/.test(display));
+  const usePkexec = (polkitEnabled || hasX11Display) && trusted(PKEXEC);
+  const useAskpass = !usePkexec && hasX11Display && trusted(ASKPASS);
+  if (!ctx.hasUI || (!usePkexec && !useAskpass)) {
+    return deny("Graphical authorization is unavailable. Check Polkit (pkexec) or the local display and system x11-ssh-askpass package. Do not retry in a terminal or request a password.");
   }
   const confirmed = await ctx.ui.confirm("Nabla — Administrator authorization", command, { timeout: 60_000 });
   const policy = currentPolicy("read");
-  if (!confirmed || policy.mode === "read" || !trusted(ASKPASS) || input.command !== command) {
+  const helperStillTrusted = usePkexec ? trusted(PKEXEC) : trusted(ASKPASS);
+  if (!confirmed || policy.mode === "read" || !helperStillTrusted || input.command !== command) {
     return deny("Approval declined, expired or changed. Do not retry automatically.");
+  }
+  const argv = direct[1];
+  if (usePkexec) {
+    // `--disable-internal-agent` guarantees pkexec never falls back to a TTY prompt.
+    // `direct[1]` starts with a validated executable name or /usr/bin|/bin path (never `-`).
+    input.command = `${PKEXEC} --disable-internal-agent ${argv}`;
+    return undefined;
   }
   // -k ignores cached credentials for this invocation and never refreshes the
   // timestamp. -A prohibits a terminal prompt. -- ends all sudo options.
-  const argv = direct[1];
   // Xt reads this palette only for this invocation. Never load a path from
   // the user, change the desktop X resources, or replace the system helper.
   const asset = policy.theme === "light" ? "/usr/share/nabla/auth/askpass-light.ad"

@@ -1,5 +1,5 @@
 use crate::embed::EmbedError;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
@@ -18,8 +18,10 @@ pub struct LiveView {
 /// wire, and what an unknown method answers. None of those need a webview — or
 /// even a window — to be verified.
 pub trait WebviewDriver: Send + Sync + 'static {
-    /// Every open view, in a stable order.
-    fn views(&self) -> Vec<LiveView>;
+    /// Every open view the caller may drive, in a stable order. A named session
+    /// sees only views its own drawer created; `None` (an unattributed call)
+    /// keeps the previously visible behaviour.
+    fn views(&self, session: Option<&str>) -> Vec<LiveView>;
 
     /// Asks the app to open the browser pane and waits at most `timeout` for a
     /// view the platform has actually built to exist (`auto-open-pane.md`,
@@ -29,31 +31,47 @@ pub trait WebviewDriver: Send + Sync + 'static {
     /// exists, and a tool that acted on that reservation reached the platform
     /// too early. Required, not defaulted: a driver that cannot open a pane must
     /// say so, otherwise a tool would report "no view" without ever having asked.
-    fn ensure_view(&self, timeout: Duration) -> bool;
+    fn ensure_view(&self, session: Option<&str>, timeout: Duration) -> bool;
 
     /// Navigates one existing view. The url is validated by the driver, which is
     /// where the `http`/`https`/`about:blank` rule already lives.
-    fn navigate(&self, view_id: &str, url: &str) -> Result<(), DriverFailure>;
+    fn navigate(
+        &self,
+        session: Option<&str>,
+        view_id: &str,
+        url: &str,
+    ) -> Result<(), DriverFailure>;
 
     /// Runs a script in one existing view and answers what the platform
     /// serialized from it.
-    fn eval(&self, view_id: &str, script: &str) -> Result<String, DriverFailure>;
+    fn eval(
+        &self,
+        session: Option<&str>,
+        view_id: &str,
+        script: &str,
+    ) -> Result<String, DriverFailure>;
 }
 
 pub trait DesktopAccess {
-    fn admin_action(&self, _request: crate::privilege::Request) -> Result<(), String> {
+    fn admin_action(&self, _session: Option<&str>, _request: crate::privilege::Request) -> Result<(), String> {
         Err("Native authorization unavailable".into())
     }
 
-    /// Notifies the UI to open/focus a Markdown document in the right drawer.
-    fn open_document(&self, _path: &str) {}
+    fn admin_sudo(&self, _session: Option<&str>, _request: crate::privilege::SudoRequest) -> Result<String, String> {
+        Err("Native authorization unavailable".into())
+    }
+
+    /// Notifies the UI to open/focus a Markdown document in the drawer of the
+    /// calling session (or the visible drawer when the call is unattributed).
+    fn open_document(&self, _session: Option<&str>, _path: &str) {}
 
     /// Fire-and-forget tools only. Terminal requests require the correlated
     /// TerminalAccess handoff instead of an unacknowledged drawer change.
-    fn open_tool(&self, _tool: &str, _path: Option<&str>) {}
+    fn open_tool(&self, _session: Option<&str>, _tool: &str, _path: Option<&str>) {}
 
-    /// Path to the Markdown document currently open in Nabla's Document pane.
-    fn active_document_path(&self) -> Option<String> {
+    /// Path to the Markdown document currently open in the calling session's
+    /// Document pane.
+    fn active_document_path(&self, _session: Option<&str>) -> Option<String> {
         None
     }
 }
@@ -65,6 +83,7 @@ pub trait TerminalAccess {
 
     fn terminal_target(
         &self,
+        _session: Option<&str>,
         _intent: crate::shell::target::Intent,
         _asked: Option<&str>,
     ) -> Result<crate::shell::target::Reply, String> {
@@ -95,8 +114,8 @@ pub trait AgentPaths {
         None
     }
 
-    /// Path to the active Nabla session's JSONL transcript (for `session_context`).
-    fn active_session_path(&self) -> Option<std::path::PathBuf> {
+    /// Path to the calling Nabla session's JSONL transcript (for `session_context`).
+    fn active_session_path(&self, _session: Option<&str>) -> Option<std::path::PathBuf> {
         None
     }
 }
@@ -164,7 +183,7 @@ pub struct EmbedDriver {
     shells: crate::shell::ShellSessions,
     data_dir: std::path::PathBuf,
     active_session_path: Arc<Mutex<Option<std::path::PathBuf>>>,
-    active_document_path: Arc<Mutex<Option<String>>>,
+    active_document_path: Arc<Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl EmbedDriver {
@@ -175,7 +194,7 @@ impl EmbedDriver {
         shells: crate::shell::ShellSessions,
         data_dir: std::path::PathBuf,
         active_session_path: Arc<Mutex<Option<std::path::PathBuf>>>,
-        active_document_path: Arc<Mutex<Option<String>>>,
+        active_document_path: Arc<Mutex<std::collections::HashMap<String, String>>>,
     ) -> EmbedDriver {
         EmbedDriver {
             app,
@@ -215,12 +234,59 @@ impl EmbedDriver {
     /// Whether a call may run at all: the registry is checked first, before the
     /// platform is asked anything, because it is the primary signal. A reserved
     /// entry is not enough — `mark_ready` is what says the webview exists.
-    fn driveable(&self, view_id: &str) -> Result<(), DriverFailure> {
-        match self.embeds.is_ready(view_id) {
+    fn driveable(&self, owner: Option<&str>, view_id: &str) -> Result<(), DriverFailure> {
+        match self.embeds.is_ready_for(view_id, owner) {
             true => Ok(()),
             false => Err(DriverFailure::ViewGone),
         }
     }
+
+    /// Resolves the `X-Nabla-Session` header to a known session row (single
+    /// indexed lookup, without scanning workspaces).
+    fn resolve_session_row(&self, session: Option<&str>) -> Option<crate::store::SessionRow> {
+        let id = session?.trim().parse::<i64>().ok()?;
+        let state = tauri::Manager::try_state::<crate::commands::AppState>(&self.app)?;
+        state.store.session_by_id(id).ok().flatten()
+    }
+
+    /// Resolves just the normalized owner id for view/document scoping.
+    fn resolve_owner(&self, session: Option<&str>) -> Option<String> {
+        self.resolve_session_row(session)
+            .map(|row| row.id.to_string())
+    }
+
+    /// Normalizes the session named by an MCP request into a known Nabla session
+    /// row plus its workspace. Used only by drawer-opening calls that need the
+    /// workspace snapshot in their UI event payload.
+    fn resolve_caller(&self, session: Option<&str>) -> Option<ResolvedCaller> {
+        let row = self.resolve_session_row(session)?;
+        let state = tauri::Manager::try_state::<crate::commands::AppState>(&self.app)?;
+        let workspace = state
+            .store
+            .list_workspaces()
+            .ok()?
+            .into_iter()
+            .find(|workspace| workspace.id == row.workspace_id);
+        Some(ResolvedCaller {
+            session_id: row.id.to_string(),
+            workspace,
+        })
+    }
+
+    /// The event fields a drawer change carries: the owning session id and its
+    /// workspace snapshot, both `null` for an unattributed call.
+    fn caller_payload(caller: &Option<ResolvedCaller>) -> Value {
+        json!({
+            "sessionId": caller.as_ref().map(|c| c.session_id.clone()),
+            "workspace": caller.as_ref().and_then(|c| c.workspace.clone()),
+        })
+    }
+}
+
+/// A session resolved from the `X-Nabla-Session` header.
+struct ResolvedCaller {
+    session_id: String,
+    workspace: Option<crate::store::Workspace>,
 }
 
 /// Whether the platform said the **webview itself** is missing.
@@ -248,12 +314,13 @@ pub(super) fn missing_webview(error: &EmbedError) -> bool {
 }
 
 impl WebviewDriver for EmbedDriver {
-    fn views(&self) -> Vec<LiveView> {
+    fn views(&self, session: Option<&str>) -> Vec<LiveView> {
+        let owner = self.resolve_owner(session);
         // The READY views: a label reserved for a webview the platform is still
         // building names nothing a tool can drive, and listing it would hand the
         // model an id that answers "no embedded browser" on first use.
         self.embeds
-            .ready_views()
+            .ready_views_for(owner.as_deref())
             .into_iter()
             .map(|view| LiveView {
                 id: view.id,
@@ -262,7 +329,7 @@ impl WebviewDriver for EmbedDriver {
             .collect()
     }
 
-    fn ensure_view(&self, timeout: Duration) -> bool {
+    fn ensure_view(&self, session: Option<&str>, timeout: Duration) -> bool {
         // Ask, then wait, in that order. The app UI owns the geometry (S3): this
         // only says "a tool needs a view", and the pane that opens creates it with
         // the rect it measured. The wait answers on a view the platform has BUILT
@@ -270,26 +337,49 @@ impl WebviewDriver for EmbedDriver {
         // a label whose webview is still being created. A failed emit is not
         // special-cased: the wait then answers the same way as a pane nobody
         // opened.
-        let _ = self.app.emit(crate::embed::NEED_VIEW_EVENT, ());
+        let caller = self.resolve_caller(session);
+        let owner = caller.as_ref().map(|c| c.session_id.as_str());
+        let _ = self
+            .app
+            .emit(crate::embed::NEED_VIEW_EVENT, Self::caller_payload(&caller));
         let started = Instant::now();
-        let opened = self.embeds.wait_for_first_view(timeout);
-        let ids: Vec<String> = self.views().into_iter().map(|view| view.id).collect();
-        debug_line!(
-            "ensure_view asked, answer={opened} after {}ms, ready views={ids:?}",
-            started.elapsed().as_millis()
-        );
+        let opened = self.embeds.wait_for_first_view(timeout, owner);
+        if cfg!(debug_assertions) {
+            let ids: Vec<String> = self
+                .embeds
+                .ready_views_for(owner)
+                .into_iter()
+                .map(|view| view.id)
+                .collect();
+            debug_line!(
+                "ensure_view asked, answer={opened} after {}ms, ready views={ids:?}",
+                started.elapsed().as_millis()
+            );
+        }
         opened
     }
 
-    fn navigate(&self, view_id: &str, url: &str) -> Result<(), DriverFailure> {
-        self.driveable(view_id)?;
+    fn navigate(
+        &self,
+        session: Option<&str>,
+        view_id: &str,
+        url: &str,
+    ) -> Result<(), DriverFailure> {
+        let owner = self.resolve_owner(session);
+        self.driveable(owner.as_deref(), view_id)?;
         self.embeds
             .navigate(&self.app, view_id, url)
             .map_err(|error| self.failure(view_id, error))
     }
 
-    fn eval(&self, view_id: &str, script: &str) -> Result<String, DriverFailure> {
-        self.driveable(view_id)?;
+    fn eval(
+        &self,
+        session: Option<&str>,
+        view_id: &str,
+        script: &str,
+    ) -> Result<String, DriverFailure> {
+        let owner = self.resolve_owner(session);
+        self.driveable(owner.as_deref(), view_id)?;
         self.embeds
             .eval(&self.app, view_id, script)
             .map_err(|error| self.failure(view_id, error))
@@ -297,28 +387,43 @@ impl WebviewDriver for EmbedDriver {
 }
 
 impl DesktopAccess for EmbedDriver {
-    fn admin_action(&self, request: crate::privilege::Request) -> Result<(), String> {
-        crate::privilege::execute(&self.app, request)
+    fn admin_action(&self, session: Option<&str>, request: crate::privilege::Request) -> Result<(), String> {
+        crate::privilege::execute(&self.app, crate::privilege::origin::parse(session)?, request)
     }
 
-    fn open_document(&self, path: &str) {
+    fn admin_sudo(&self, session: Option<&str>, request: crate::privilege::SudoRequest) -> Result<String, String> {
+        crate::privilege::execute_sudo(&self.app, crate::privilege::origin::parse(session)?, request)
+    }
+
+    fn open_document(&self, session: Option<&str>, path: &str) {
+        let caller = self.resolve_caller(session);
+        let key = caller
+            .as_ref()
+            .map(|c| c.session_id.clone())
+            .unwrap_or_default();
         if let Ok(mut guard) = self.active_document_path.lock() {
-            *guard = Some(path.to_string());
+            guard.insert(key, path.to_string());
         }
-        let _ = self.app.emit("doc-open", json!({ "path": path }));
+        let mut payload = Self::caller_payload(&caller);
+        payload["path"] = json!(path);
+        let _ = self.app.emit("doc-open", payload);
     }
 
-    fn open_tool(&self, tool: &str, path: Option<&str>) {
-        let _ = self
-            .app
-            .emit("drawer-open-tool", json!({ "tool": tool, "path": path }));
+    fn open_tool(&self, session: Option<&str>, tool: &str, path: Option<&str>) {
+        let caller = self.resolve_caller(session);
+        let mut payload = Self::caller_payload(&caller);
+        payload["tool"] = json!(tool);
+        payload["path"] = json!(path);
+        let _ = self.app.emit("drawer-open-tool", payload);
     }
 
-    fn active_document_path(&self) -> Option<String> {
-        self.active_document_path
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+    fn active_document_path(&self, session: Option<&str>) -> Option<String> {
+        let owner = self.resolve_owner(session);
+        let guard = self.active_document_path.lock().ok()?;
+        match owner {
+            Some(session_id) => guard.get(&session_id).cloned(),
+            None => guard.get("").cloned(),
+        }
     }
 }
 
@@ -335,12 +440,18 @@ impl TerminalAccess for EmbedDriver {
 
     fn terminal_target(
         &self,
+        session: Option<&str>,
         intent: crate::shell::target::Intent,
         asked: Option<&str>,
     ) -> Result<crate::shell::target::Reply, String> {
+        let caller = self.resolve_caller(session).map(|caller| crate::shell::target::Caller {
+            drawer_session_id: caller.session_id,
+            workspace: caller.workspace,
+        });
         self.shells.targets.resolve(
             intent,
             asked,
+            caller,
             |request| self.app.emit_to("main", "terminal-target", request).is_ok(),
             Duration::from_secs(8),
         )
@@ -367,7 +478,10 @@ impl AgentPaths for EmbedDriver {
         Some(state.config_dir.clone())
     }
 
-    fn active_session_path(&self) -> Option<std::path::PathBuf> {
+    fn active_session_path(&self, session: Option<&str>) -> Option<std::path::PathBuf> {
+        if let Some(row) = self.resolve_session_row(session) {
+            return Some(std::path::PathBuf::from(row.pi_session_path));
+        }
         self.active_session_path.lock().ok().and_then(|g| g.clone())
     }
 }

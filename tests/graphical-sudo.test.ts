@@ -60,13 +60,31 @@ test("missing trusted desktop helper, compound commands, alternate credential ch
   assert.equal(input.command, "sudo example");
 });
 
+test("prefers native Polkit (pkexec --disable-internal-agent) when available, even without DISPLAY", async t => {
+  fixture(t);
+  const input = { command: "sudo -- /usr/bin/pacman -U /tmp/nabla.pkg.tar.zst" };
+  const answer = await graphicalSudo(
+    input,
+    { hasUI: true, ui: { confirm: async () => true } },
+    undefined,
+    path => path === "/usr/bin/pkexec",
+    true,
+  );
+  assert.equal(answer, undefined);
+  assert.equal(
+    input.command,
+    "/usr/bin/pkexec --disable-internal-agent /usr/bin/pacman -U /tmp/nabla.pkg.tar.zst",
+  );
+});
+
 test("only known system palettes are eligible; missing styles do not change the helper or approval", async t => {
   const set = fixture(t);
   const ctx = { hasUI: true, ui: { confirm: async () => true } };
+  const askpassAndStyles = (path: string) => path !== "/usr/bin/pkexec";
   for (const mode of ["dark", "light", "system", "../../other"]) {
     set("write", mode);
     const input = { command: "sudo example" };
-    await graphicalSudo(input, ctx, display, () => true);
+    await graphicalSudo(input, ctx, display, askpassAndStyles);
     if (mode === "light" || mode === "dark") {
       assert.ok(input.command.includes(`XENVIRONMENT=/usr/share/nabla/auth/askpass-${mode}.ad `));
     } else assert.doesNotMatch(input.command, /XENVIRONMENT/);
