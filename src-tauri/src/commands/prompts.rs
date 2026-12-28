@@ -81,16 +81,23 @@ pub async fn send_prompt(
             let _ = runtime.stop_and_wait(&key);
             let live = align_acp_live(&store, &acp, &config_dir, &key, &row, &pair)?;
             if !live {
-                let wire_model =
-                    crate::acp::catalog::resolve_wire_model(agent_id, &pair.model, None);
-                acp.spawn_session(
-                    &key,
+                let effort = settings::load(&settings_file(&config_dir))
+                    .ok()
+                    .and_then(|s| s.thinking().map(str::to_string));
+                let wire_model = crate::acp::catalog::resolve_wire_model(
                     agent_id,
-                    &wire_model,
-                    Path::new(&workspace.path),
-                    PathBuf::from(&row.pi_session_path),
-                    mcp_endpoint.as_ref(),
-                )?;
+                    &pair.model,
+                    effort.as_deref(),
+                );
+                acp.spawn_session(crate::acp::AcpSpawnRequest {
+                    session_key: &key,
+                    agent_id,
+                    model_id: &wire_model,
+                    effort: effort.as_deref(),
+                    cwd: Path::new(&workspace.path),
+                    transcript_path: PathBuf::from(&row.pi_session_path),
+                    mcp: mcp_endpoint.as_ref(),
+                })?;
             }
             let img_pairs = images
                 .into_iter()

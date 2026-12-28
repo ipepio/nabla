@@ -177,9 +177,9 @@ pub(super) fn align_acp_live(
         crate::acp::catalog::split_effort_suffix(&live, &live).0
     };
     if current != pair.model {
-        if pair.model == "default" {
-            // No protocol call undoes a concrete `session/set_model`: the caller
-            // reopens this session on the agent's own default.
+        if pair.model == "default" && !acp.supports_default_model_switch(key) {
+            // Legacy adapters have no protocol call that undoes a concrete
+            // `session/set_model`: reopen this session on the agent's default.
             acp.stop_session(key);
             return Ok(false);
         }
@@ -283,18 +283,14 @@ pub(super) fn set_session_model_core(
     }
 
     if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&provider) {
-        let spec = crate::acp::catalog::resolve_launch(&env.data_dir, agent_id)?;
+        let _spec = crate::acp::catalog::resolve_launch(&env.data_dir, agent_id)?;
         let current_effort = settings::load(&settings_file(&env.config_dir))
             .ok()
             .and_then(|s| s.thinking().map(str::to_string));
         let wire_model =
             crate::acp::catalog::resolve_wire_model(agent_id, &model_id, current_effort.as_deref());
         let requested = SessionModelInfo {
-            name: if model_id == "default" {
-                spec.name
-            } else {
-                env.display_name(&provider, &model_id)
-            },
+            name: env.display_name(&provider, &model_id),
             provider: provider.clone(),
             id: model_id.clone(),
         };
@@ -317,10 +313,10 @@ pub(super) fn set_session_model_core(
             let already_default = model_id == "default"
                 && env.acp.model_id_for_session(&key).as_deref() == Some("default");
             if !already_default {
-                if model_id == "default" {
-                    // No protocol call can undo a concrete `session/set_model`;
-                    // restart this same session on its JSONL with the agent's
-                    // default, after which the spawn below is the confirmation.
+                if model_id == "default" && !env.acp.supports_default_model_switch(&key) {
+                    // Legacy adapters have no protocol call that undoes a
+                    // concrete `session/set_model`: restart this same session
+                    // on its JSONL with the agent's default.
                     env.acp.stop_session(&key);
                 } else {
                     env.acp.set_model(&key, &wire_model)?;
@@ -349,14 +345,15 @@ pub(super) fn set_session_model_core(
         let workspace = workspace_by_id(&env.store, workspace_id)?;
         // A rejected `session/set_model` is an error, not a successful spawn with
         // a warning. The child it left behind must not keep writing this JSONL.
-        if let Err(err) = env.acp.spawn_session(
-            &key,
+        if let Err(err) = env.acp.spawn_session(crate::acp::AcpSpawnRequest {
+            session_key: &key,
             agent_id,
-            &wire_model,
-            Path::new(&workspace.path),
-            PathBuf::from(&row.pi_session_path),
-            env.mcp.as_ref(),
-        ) {
+            model_id: &wire_model,
+            effort: current_effort.as_deref(),
+            cwd: Path::new(&workspace.path),
+            transcript_path: PathBuf::from(&row.pi_session_path),
+            mcp: env.mcp.as_ref(),
+        }) {
             if env.acp.has_session(&key) {
                 env.acp.stop_session(&key);
             }

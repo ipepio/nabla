@@ -183,8 +183,9 @@ pub async fn open_session(
         let workspace = workspace_by_id(&store, row.workspace_id)?;
         let effort = settings::load(&settings_file(&config_dir))
             .ok()
-            .and_then(|s| s.thinking());
-        let wire_model = crate::acp::catalog::resolve_wire_model(agent_id, &pair.model, effort);
+            .and_then(|s| s.thinking().map(str::to_string));
+        let wire_model =
+            crate::acp::catalog::resolve_wire_model(agent_id, &pair.model, effort.as_deref());
         let acp = state.acp.clone();
         let mcp = state.mcp_endpoint.clone();
         let agent = agent_id.to_string();
@@ -192,14 +193,15 @@ pub async fn open_session(
         let cwd = PathBuf::from(&workspace.path);
         let transcript_path = PathBuf::from(&row.pi_session_path);
         tauri::async_runtime::spawn_blocking(move || {
-            acp.spawn_session(
-                &spawn_key,
-                &agent,
-                &wire_model,
-                &cwd,
+            acp.spawn_session(crate::acp::AcpSpawnRequest {
+                session_key: &spawn_key,
+                agent_id: &agent,
+                model_id: &wire_model,
+                effort: effort.as_deref(),
+                cwd: &cwd,
                 transcript_path,
-                mcp.as_ref(),
-            )
+                mcp: mcp.as_ref(),
+            })
         })
         .await
         .map_err(|err| format!("the ACP session could not open: {err}"))??;

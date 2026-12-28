@@ -12,6 +12,7 @@
 //! - Supports live `session/set_model` switching inside the same ACP session.
 
 pub mod catalog;
+pub mod discovery;
 pub mod protocol;
 pub mod transcript;
 
@@ -62,6 +63,10 @@ pub(crate) fn build_acp_system_context(
         out.push_str(
             "- Nabla's built-in `nabla-browser` MCP server is disabled for ACP sessions in Settings.\n",
         );
+    } else {
+        out.push_str(
+            "- Never run `sudo` directly in your native shell (ACP shells have no graphical askpass). Use Nabla's `admin_action` or `admin_sudo` MCP tool instead so Nabla handles confirmation and graphical OS authentication.\n",
+        );
     }
     if orchestrate_via_nabla {
         if expose_nabla_subagents {
@@ -91,8 +96,14 @@ struct PendingPermission {
 }
 
 struct AcpSessionHandle {
+    mcp_origin: String,
     agent_id: String,
     model_id: Mutex<String>,
+    model_config_id: Mutex<Option<String>>,
+    model_allows_default: AtomicBool,
+    effort_config_id: Mutex<Option<String>>,
+    effort_level: Mutex<Option<String>>,
+    effort_levels: Mutex<Vec<String>>,
     pid: u32,
     acp_session_id: Mutex<Option<String>>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -200,6 +211,20 @@ impl AcpSessionHandle {
             .unwrap_or_default()
     }
 
+    /// Advertises ACP native `session.promptSuggestions` ONLY when AI
+    /// follow-up suggestions are enabled AND the human did not choose a
+    /// dedicated Pi suggestion model (preventing double suggestion requests
+    /// and avoiding unnecessary Claude/Codex quota usage).
+    fn native_prompt_suggestions_enabled(&self) -> bool {
+        settings::load(&self.config_dir.join("settings.json"))
+            .map(|s| {
+                s.suggest_next_prompt
+                    && settings::parse_pi_model_pair(s.suggest_next_prompt_model.as_deref())
+                        .is_none()
+            })
+            .unwrap_or(false)
+    }
+
     fn is_delegation_active(&self) -> bool {
         crate::agents::load(&crate::agents::config_path(&self.data_dir))
             .map(|cfg| cfg.delegation_active())
@@ -255,6 +280,7 @@ impl AcpSessionHandle {
                 method: "select".to_string(),
                 title: Some(format!("Permission: {}", req.title)),
                 options: Some(labels),
+                allow_custom: false,
                 message: req.raw_input,
                 placeholder: None,
             },
@@ -315,14 +341,61 @@ impl AcpSessionHandle {
         ))
     }
 
+    fn apply_config_option(&self, config_id: &str, value: &str) -> Result<Value, String> {
+        let sid = self.wait_until_session_ready()?;
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req =
+            protocol::build_session_set_config_option_request(req_id, &sid, config_id, value);
+        self.send_rpc_request(req_id, &req, Some(Duration::from_secs(15)))
+    }
+
+    fn sync_effort_from_payload(&self, payload: &Value, emit_if_present: bool) {
+        let Some(opt) = protocol::effort_config_option(payload) else {
+            return;
+        };
+        if let Ok(mut cid) = self.effort_config_id.lock() {
+            *cid = Some(opt.id);
+        }
+        if let Ok(mut levels) = self.effort_levels.lock() {
+            *levels = opt.values;
+        }
+        if let Some(cur) = opt.current_value {
+            let changed = self
+                .effort_level
+                .lock()
+                .map(|mut prev| {
+                    let diff = prev.as_deref() != Some(cur.as_str());
+                    *prev = Some(cur.clone());
+                    diff
+                })
+                .unwrap_or(false);
+            if emit_if_present || changed {
+                (self.sink)(
+                    &self.session_key,
+                    &AgentEvent::ThinkingLevelChanged { level: cur },
+                );
+            }
+        }
+    }
+
     fn apply_model(&self, model_id: &str) -> Result<(), String> {
-        if model_id.trim().is_empty() || model_id == "default" {
+        if model_id.trim().is_empty() {
+            return Ok(());
+        }
+        if model_id == "default" && !self.model_allows_default.load(Ordering::Relaxed) {
             return Ok(());
         }
         let sid = self.wait_until_session_ready()?;
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = protocol::build_session_set_model_request(req_id, &sid, model_id);
-        self.send_rpc_request(req_id, &req, Some(Duration::from_secs(15)))
+        let config_id = self.model_config_id.lock().ok().and_then(|g| g.clone());
+        let req = match config_id.as_deref() {
+            Some(cid) => {
+                protocol::build_session_set_config_option_request(req_id, &sid, cid, model_id)
+            }
+            None => protocol::build_session_set_model_request(req_id, &sid, model_id),
+        };
+        let res = self
+            .send_rpc_request(req_id, &req, Some(Duration::from_secs(15)))
             .map_err(|err| {
                 eprintln!(
                     "nabla: ACP agent {} failed to switch model to `{model_id}`: {err}",
@@ -336,7 +409,68 @@ impl AcpSessionHandle {
         if let Ok(mut m) = self.model_id.lock() {
             *m = model_id.to_string();
         }
+        self.sync_effort_from_payload(&res, false);
         Ok(())
+    }
+
+    fn apply_effort(&self, level: &str) -> Result<String, String> {
+        let normalized = level.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err("effort level is required".to_string());
+        }
+        let config_id = self.effort_config_id.lock().ok().and_then(|g| g.clone());
+        if let Some(cid) = config_id {
+            let res = self.apply_config_option(&cid, &normalized).map_err(|err| {
+                eprintln!(
+                    "nabla: ACP agent {} failed to set effort `{normalized}`: {err}",
+                    self.agent_id
+                );
+                format!(
+                    "ACP agent {} rejected effort `{normalized}`: {err}",
+                    self.agent_id
+                )
+            })?;
+            let confirmed = protocol::effort_config_option(&res)
+                .and_then(|opt| {
+                    if let Ok(mut levels) = self.effort_levels.lock()
+                        && !opt.values.is_empty()
+                    {
+                        *levels = opt.values;
+                    }
+                    opt.current_value
+                })
+                .unwrap_or_else(|| normalized.clone());
+            if let Ok(mut cur) = self.effort_level.lock() {
+                *cur = Some(confirmed.clone());
+            }
+            (self.sink)(
+                &self.session_key,
+                &AgentEvent::ThinkingLevelChanged {
+                    level: confirmed.clone(),
+                },
+            );
+            return Ok(confirmed);
+        }
+
+        // Legacy adapters encode effort in the wire model id (e.g. `...-high`).
+        let current_model = self
+            .model_id
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|_| "default".to_string());
+        let wire_model =
+            catalog::resolve_wire_model(&self.agent_id, &current_model, Some(&normalized));
+        self.apply_model(&wire_model)?;
+        if let Ok(mut cur) = self.effort_level.lock() {
+            *cur = Some(normalized.clone());
+        }
+        (self.sink)(
+            &self.session_key,
+            &AgentEvent::ThinkingLevelChanged {
+                level: normalized.clone(),
+            },
+        );
+        Ok(normalized)
     }
 
     fn kill(&self) {
@@ -384,6 +518,17 @@ impl AcpSessionHandle {
     }
 }
 
+/// Parameters required to start or align an ACP session child.
+pub struct AcpSpawnRequest<'a> {
+    pub session_key: &'a str,
+    pub agent_id: &'a str,
+    pub model_id: &'a str,
+    pub effort: Option<&'a str>,
+    pub cwd: &'a Path,
+    pub transcript_path: PathBuf,
+    pub mcp: Option<&'a Endpoint>,
+}
+
 /// Manages all live ACP child processes for the Nabla host.
 #[derive(Clone)]
 pub struct AcpManager {
@@ -392,6 +537,7 @@ pub struct AcpManager {
     /// loaded their JSONL file, so returning to a core model reloads the file.
     dirty_for_core: Arc<Mutex<HashSet<String>>>,
     sink: EventSink,
+    on_catalog_updated: Option<Arc<dyn Fn() + Send + Sync>>,
     config_dir: PathBuf,
     data_dir: PathBuf,
 }
@@ -402,9 +548,20 @@ impl AcpManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             dirty_for_core: Arc::new(Mutex::new(HashSet::new())),
             sink,
+            on_catalog_updated: None,
             config_dir,
             data_dir,
         }
+    }
+
+    /// Registers a callback fired whenever a live ACP session discovers a
+    /// newer model or effort catalog than what was cached on disk.
+    pub fn with_catalog_listener(
+        mut self,
+        listener: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.on_catalog_updated = Some(listener);
+        self
     }
 
     pub fn has_session(&self, session_key: &str) -> bool {
@@ -445,6 +602,12 @@ impl AcpManager {
             .unwrap_or_default()
     }
 
+    pub(crate) fn owns_approval(&self, key: &str, header: &str) -> bool {
+        let handle = self.sessions.lock().ok().and_then(|sessions| sessions.get(key).cloned());
+        handle.is_some_and(|h| h.mcp_origin == header && !h.stop_requested.load(Ordering::Acquire)
+            && h.status.lock().is_ok_and(|s| matches!(*s,RuntimeStatus::Ready | RuntimeStatus::Running)))
+    }
+
     pub fn status(&self, session_key: &str) -> Option<AcpStatusSnapshot> {
         let handle = self.sessions.lock().ok()?.get(session_key).cloned()?;
         let status = *handle.status.lock().ok()?;
@@ -456,7 +619,8 @@ impl AcpManager {
         })
     }
 
-    /// Switches the model inside an already-running ACP session via `session/set_model`.
+    /// Switches the model inside an already-running ACP session via
+    /// `session/set_config_option` (ACP v1) or `session/set_model` (legacy).
     pub fn set_model(&self, session_key: &str, model_id: &str) -> Result<(), String> {
         let handle = self
             .sessions
@@ -468,17 +632,50 @@ impl AcpManager {
         handle.apply_model(model_id)
     }
 
+    /// Whether the live ACP session explicitly lists `"default"` as a
+    /// selectable model in `configOptions` (allowing an in-place switch back
+    /// to `"default"` without restarting the child).
+    pub fn supports_default_model_switch(&self, session_key: &str) -> bool {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_key).cloned())
+            .is_some_and(|h| h.model_allows_default.load(Ordering::Relaxed))
+    }
+
+    /// Returns the effort levels advertised by a live ACP session, if any.
+    pub fn thinking_levels_for_session(&self, session_key: &str) -> Option<Vec<String>> {
+        let handle = self.sessions.lock().ok()?.get(session_key).cloned()?;
+        let levels = handle.effort_levels.lock().ok()?.clone();
+        (!levels.is_empty()).then_some(levels)
+    }
+
+    /// Applies an effort level to a live ACP session via ACP v1
+    /// `session/set_config_option` (`category: "thought_level"`) or legacy
+    /// wire-model suffix mapping.
+    pub fn set_effort(&self, session_key: &str, level: &str) -> Result<String, String> {
+        let handle = self
+            .sessions
+            .lock()
+            .map_err(|_| "ACP sessions lock poisoned".to_string())?
+            .get(session_key)
+            .cloned()
+            .ok_or_else(|| format!("ACP session {session_key} is not running"))?;
+        handle.apply_effort(level)
+    }
+
     /// Spawns and initializes an ACP child process (`initialize` + `session/new`
-    /// + optional `session/set_model`) with Nabla's HTTP MCP server injected.
-    pub fn spawn_session(
-        &self,
-        session_key: &str,
-        agent_id: &str,
-        model_id: &str,
-        cwd: &Path,
-        transcript_path: PathBuf,
-        mcp: Option<&Endpoint>,
-    ) -> Result<(), String> {
+    /// + optional model/effort config) with Nabla's HTTP MCP server injected.
+    pub fn spawn_session(&self, req: AcpSpawnRequest<'_>) -> Result<(), String> {
+        let AcpSpawnRequest {
+            session_key,
+            agent_id,
+            model_id,
+            effort,
+            cwd,
+            transcript_path,
+            mcp,
+        } = req;
         if let Some(existing) = self
             .sessions
             .lock()
@@ -501,9 +698,10 @@ impl AcpManager {
                     .lock()
                     .map(|m| m.clone())
                     .unwrap_or_default();
+                let can_switch_default = existing.model_allows_default.load(Ordering::Relaxed);
                 if current_model != model_id
                     && !model_id.is_empty()
-                    && model_id != "default"
+                    && (model_id != "default" || can_switch_default)
                     && let Err(err) = existing.apply_model(model_id)
                 {
                     existing.set_status(RuntimeStatus::Ready, Some(err.clone()));
@@ -551,6 +749,9 @@ impl AcpManager {
         if let Ok(joined) = std::env::join_paths(path_dirs) {
             cmd.env("PATH", joined);
         }
+        // Keeps the ACP agent's MCP requests attributed to its own drawer.
+        let mcp_origin = crate::privilege::origin::issue(session_key);
+        cmd.env("NABLA_SESSION_ID", &mcp_origin);
 
         let mut child = cmd.spawn().map_err(|e| {
             format!(
@@ -573,10 +774,16 @@ impl AcpManager {
             .ok_or_else(|| "ACP child stderr unavailable".to_string())?;
 
         let handle = Arc::new(AcpSessionHandle {
+            mcp_origin,
             agent_id: spec.id.clone(),
             // `default` until `session/set_model` really succeeds: a request that
             // fails must never leave the handle claiming the model it asked for.
             model_id: Mutex::new("default".to_string()),
+            model_config_id: Mutex::new(None),
+            model_allows_default: AtomicBool::new(false),
+            effort_config_id: Mutex::new(None),
+            effort_level: Mutex::new(None),
+            effort_levels: Mutex::new(Vec::new()),
             pid,
             acp_session_id: Mutex::new(None),
             stdin: Mutex::new(Some(stdin)),
@@ -741,7 +948,10 @@ impl AcpManager {
 
         // Handshake 1: initialize
         let init_id = handle.next_id.fetch_add(1, Ordering::Relaxed);
-        let init_req = protocol::build_initialize_request(init_id);
+        let init_req = protocol::build_initialize_request_with_options(
+            init_id,
+            handle.native_prompt_suggestions_enabled(),
+        );
         let init_result = match handle.send_rpc_request(init_id, &init_req, Some(INIT_TIMEOUT)) {
             Ok(v) => v,
             Err(err) => {
@@ -789,6 +999,7 @@ impl AcpManager {
                 effective_mcp,
                 transport,
                 bridge_cmd.as_ref(),
+                Some(&handle.mcp_origin),
             );
             handle.send_rpc_request(new_id, &new_req, Some(INIT_TIMEOUT))
         };
@@ -860,6 +1071,33 @@ impl AcpManager {
         if let Ok(mut guard) = handle.acp_session_id.lock() {
             *guard = Some(acp_sid);
         }
+        if let Ok(mut guard) = handle.model_config_id.lock() {
+            *guard = protocol::model_config_option_id(&session_result);
+        }
+        handle.model_allows_default.store(
+            protocol::model_option_supports_value(&session_result, "default"),
+            Ordering::Relaxed,
+        );
+        handle.sync_effort_from_payload(&session_result, false);
+
+        if discovery::record_from_session_response(&self.data_dir, &spec.id, &session_result)
+            && let Some(ref listener) = self.on_catalog_updated
+        {
+            listener();
+        }
+
+        // Route tool permissions through Nabla's `session/request_permission`
+        // gate when an adapter defaults to an autonomous internal mode (e.g.
+        // `@agentclientprotocol/claude-agent-acp` starting in `"auto"`).
+        if let Some((mode_config_id, manual_value)) =
+            protocol::manual_mode_config_option(&session_result)
+            && let Err(err) = handle.apply_config_option(&mode_config_id, manual_value)
+        {
+            eprintln!(
+                "nabla: ACP agent {} failed to switch permission mode to `{manual_value}`: {err}",
+                spec.name
+            );
+        }
 
         // Apply the requested model inside this ACP session if not "default".
         let mut model_warning: Option<String> = None;
@@ -868,6 +1106,60 @@ impl AcpManager {
             && let Err(err) = handle.apply_model(model_id)
         {
             model_warning = Some(err);
+        }
+
+        // Apply the requested effort via ACP v1 `session/set_config_option`
+        // only when the adapter actually advertises that level (e.g. Pi's
+        // default `"off"` is never sent to Claude Code or Codex). Otherwise
+        // announce the adapter's real active effort so the composer chip stays
+        // accurate.
+        if model_warning.is_none() {
+            let has_v1_effort = handle
+                .effort_config_id
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            if has_v1_effort {
+                let wanted = effort
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let supported = wanted.as_deref().is_some_and(|lvl| {
+                    handle
+                        .effort_levels
+                        .lock()
+                        .map(|levels| levels.iter().any(|l| l == lvl))
+                        .unwrap_or(false)
+                });
+                let already_active = wanted.as_deref().is_some_and(|lvl| {
+                    handle
+                        .effort_level
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .as_deref()
+                        == Some(lvl)
+                });
+                if supported && !already_active {
+                    if let Some(lvl) = wanted.as_deref()
+                        && let Err(err) = handle.apply_effort(lvl)
+                    {
+                        eprintln!(
+                            "nabla: ACP agent {} ignored initial effort `{lvl}`: {err}",
+                            spec.name
+                        );
+                    }
+                } else if let Some(current) = handle
+                    .effort_level
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                {
+                    (handle.sink)(
+                        &handle.session_key,
+                        &AgentEvent::ThinkingLevelChanged { level: current },
+                    );
+                }
+            }
         }
 
         handle.set_status(RuntimeStatus::Ready, model_warning.clone());
@@ -956,6 +1248,10 @@ impl AcpManager {
         );
 
         handle.set_status(RuntimeStatus::Running, None);
+        (handle.sink)(
+            &handle.session_key,
+            &AgentEvent::PromptSuggestion { suggestion: None },
+        );
         (handle.sink)(&handle.session_key, &AgentEvent::AgentStart);
         (handle.sink)(&handle.session_key, &AgentEvent::TurnStart);
 
@@ -1148,14 +1444,15 @@ done
         let sink: crate::process::EventSink = Arc::new(|_, _| {});
         let manager = AcpManager::new(sink, dir.clone(), dir.clone());
         let err = manager
-            .spawn_session(
-                "s1",
-                &agent_id,
-                "wire-low",
-                &dir,
-                dir.join("session.jsonl"),
-                None,
-            )
+            .spawn_session(AcpSpawnRequest {
+                session_key: "s1",
+                agent_id: &agent_id,
+                model_id: "wire-low",
+                effort: None,
+                cwd: &dir,
+                transcript_path: dir.join("session.jsonl"),
+                mcp: None,
+            })
             .expect_err("a rejected set_model must be an error");
         assert!(
             err.contains("rejected") || err.contains("wire-low"),
@@ -1175,6 +1472,196 @@ done
         );
 
         manager.stop_session("s1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_session_uses_set_config_option_for_v1_adapters() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nabla-acp-config-opt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("requests.log");
+        let script = dir.join("fake-v1-acp.sh");
+        let body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{}"
+  id=`printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'`
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s1","configOptions":[{{"id":"model","category":"model","currentValue":"opus","options":[{{"value":"default","name":"Default (recommended)","description":"Opus 5.6"}},{{"value":"opus","name":"Opus 5.6"}},{{"value":"sonnet","name":"Sonnet 5.6"}}]}},{{"id":"effort","category":"thought_level","currentValue":"default","options":[{{"value":"default","name":"Default"}},{{"value":"low","name":"Low"}},{{"value":"high","name":"High"}}]}},{{"id":"mode","category":"mode","currentValue":"auto","options":[{{"value":"default"}},{{"value":"auto"}}]}}]}}}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"effort","category":"thought_level","currentValue":"high","options":[{{"value":"default"}},{{"value":"low"}},{{"value":"high"}}]}}]}}}}\n' "$id" ;;
+    *'"method":"session/set_model"'*) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"Method not found: session/set_model"}}}}\n' "$id" ;;
+    *) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            log.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let agents = catalog::save_custom_agent(
+            &dir,
+            catalog::CustomAcpAgentDraft {
+                name: "V1 ACP".to_string(),
+                command: script.to_string_lossy().to_string(),
+                args: Vec::new(),
+                login_command: None,
+                login_args: Vec::new(),
+            },
+        )
+        .expect("register fake v1 agent");
+        let agent_id = agents
+            .iter()
+            .find(|agent| agent.custom)
+            .expect("custom agent listed")
+            .id
+            .clone();
+
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let events_sink = Arc::clone(&events);
+        let sink: crate::process::EventSink = Arc::new(move |_, ev| {
+            if let Ok(mut list) = events_sink.lock() {
+                list.push(ev.clone());
+            }
+        });
+        let manager = AcpManager::new(sink, dir.clone(), dir.clone());
+        manager
+            .spawn_session(AcpSpawnRequest {
+                session_key: "s1",
+                agent_id: &agent_id,
+                model_id: "sonnet",
+                effort: Some("high"),
+                cwd: &dir,
+                transcript_path: dir.join("s.jsonl"),
+                mcp: None,
+            })
+            .expect("v1 adapter should succeed via session/set_config_option");
+        assert_eq!(manager.model_id_for_session("s1").as_deref(), Some("sonnet"));
+        assert!(manager.supports_default_model_switch("s1"));
+        assert_eq!(
+            manager.thinking_levels_for_session("s1"),
+            Some(vec!["default".into(), "low".into(), "high".into()])
+        );
+        // Live session also persisted its discovered catalog to disk.
+        let discovered = discovery::cached_catalog(&dir, &agent_id).expect("cached catalog");
+        assert_eq!(discovered.models[0].name, "Default (Opus 5.6)");
+        assert_eq!(discovered.models[1].name, "Opus 5.6");
+
+        // Switching effort live uses `session/set_config_option` with `configId: "effort"`.
+        let confirmed = manager.set_effort("s1", "high").expect("set_effort");
+        assert_eq!(confirmed, "high");
+
+        // Switching back to `"default"` works in-place when advertised in `configOptions`.
+        manager.set_model("s1", "default").expect("switch back to default");
+        assert_eq!(manager.model_id_for_session("s1").as_deref(), Some("default"));
+
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            sent.contains(r#""method":"session/set_config_option""#)
+                && sent.contains(r#""configId":"mode""#)
+                && sent.contains(r#""value":"default""#),
+            "must switch autonomous mode back to default: {sent}"
+        );
+        assert!(
+            sent.contains(r#""configId":"model""#) && sent.contains(r#""value":"sonnet""#),
+            "must switch model via session/set_config_option: {sent}"
+        );
+        assert!(
+            sent.contains(r#""configId":"effort""#) && sent.contains(r#""value":"high""#),
+            "must apply effort via session/set_config_option: {sent}"
+        );
+        assert!(
+            !sent.contains(r#""method":"session/set_model""#),
+            "must not call legacy session/set_model when configOptions advertises model: {sent}"
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|ev| matches!(
+                ev,
+                AgentEvent::ThinkingLevelChanged { level } if level == "high"
+            )),
+            "must emit ThinkingLevelChanged for ACP effort updates"
+        );
+        // Native promptSuggestions capability is NOT advertised when
+        // `suggest_next_prompt` is off (the default).
+        assert!(
+            !sent.contains("promptSuggestions"),
+            "must not advertise promptSuggestions when disabled: {sent}"
+        );
+
+        manager.stop_session("s1");
+
+        // Enable `suggest_next_prompt` with no dedicated model -> advertises
+        // `clientCapabilities.session.promptSuggestions` on `initialize`.
+        let _ = std::fs::remove_file(&log);
+        crate::settings::save(
+            &dir.join("settings.json"),
+            &crate::settings::Settings {
+                suggest_next_prompt: true,
+                suggest_next_prompt_model: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager
+            .spawn_session(AcpSpawnRequest {
+                session_key: "s2",
+                agent_id: &agent_id,
+                model_id: "default",
+                effort: None,
+                cwd: &dir,
+                transcript_path: dir.join("s2.jsonl"),
+                mcp: None,
+            })
+            .expect("spawn with native prompt suggestions");
+        let sent_native = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            sent_native.contains(r#""promptSuggestions":{}"#),
+            "must advertise session.promptSuggestions when enabled without custom model: {sent_native}"
+        );
+        manager.stop_session("s2");
+
+        // Configure a dedicated Pi model -> suppresses native ACP capability
+        // so the ACP agent does not spend extra quota.
+        let _ = std::fs::remove_file(&log);
+        crate::settings::save(
+            &dir.join("settings.json"),
+            &crate::settings::Settings {
+                suggest_next_prompt: true,
+                suggest_next_prompt_model: Some("nan/deepseek-v4-flash".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager
+            .spawn_session(AcpSpawnRequest {
+                session_key: "s3",
+                agent_id: &agent_id,
+                model_id: "default",
+                effort: None,
+                cwd: &dir,
+                transcript_path: dir.join("s3.jsonl"),
+                mcp: None,
+            })
+            .expect("spawn with dedicated suggestion model");
+        let sent_custom = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            !sent_custom.contains("promptSuggestions"),
+            "must omit native promptSuggestions when a dedicated Pi model is configured: {sent_custom}"
+        );
+        manager.stop_session("s3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

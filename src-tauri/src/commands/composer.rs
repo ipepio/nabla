@@ -191,7 +191,11 @@ pub fn session_thinking_levels(
     let key = session_id.to_string();
     let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
     if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider) {
+        if let Some(live_levels) = state.acp.thinking_levels_for_session(&key) {
+            return Ok(live_levels);
+        }
         return Ok(crate::acp::catalog::thinking_levels_for(
+            &state.data_dir,
             agent_id,
             &pair.model,
         ));
@@ -214,31 +218,35 @@ pub fn set_session_thinking_level(
     let pair = resolve_session_model_pair(&state.store, &state.config_dir, &row)?;
     if let Some(agent_id) = crate::acp::catalog::acp_agent_id(&pair.provider).map(str::to_string) {
         let normalized = level.trim().to_ascii_lowercase();
-        let allowed = crate::acp::catalog::thinking_levels_for(&agent_id, &pair.model);
+        let allowed = state
+            .acp
+            .thinking_levels_for_session(&key)
+            .unwrap_or_else(|| {
+                crate::acp::catalog::thinking_levels_for(&state.data_dir, &agent_id, &pair.model)
+            });
         if !allowed.is_empty() && !allowed.iter().any(|l| l == &normalized) {
             return Err(format!(
                 "unsupported effort level `{normalized}` for {}",
                 pair.model
             ));
         }
-        {
+        let applied = if state.acp.has_session(&key) {
+            // A rejected effort is not a success: the command reports it instead
+            // of answering `Ok` with a level the live child never took.
+            state.acp.set_effort(&key, &normalized)?
+        } else {
+            normalized
+        };
+        // Persist standard Pi levels into `settings.json`, without overwriting
+        // it with ACP-only tokens such as `"default"`, `"ultra"` or `"persistent"`.
+        if let Some(std_level) = crate::settings::parse_thinking_level(&applied) {
             let _writer = settings::write_guard();
             let path = settings_path(&state);
             let mut s = settings::load(&path).map_err(display_err)?;
-            s.thinking_level = normalized.clone();
+            s.thinking_level = std_level.to_string();
             settings::save(&path, &s).map_err(display_err)?;
         }
-        if state.acp.has_session(&key) {
-            let wire_model = crate::acp::catalog::resolve_wire_model(
-                &agent_id,
-                &pair.model,
-                Some(normalized.as_str()),
-            );
-            // A rejected effort is not a success: the command reports it instead
-            // of answering `Ok` with a level the live child never took.
-            state.acp.set_model(&key, &wire_model)?;
-        }
-        return Ok(normalized);
+        return Ok(applied);
     }
     set_thinking_level_for(&state.config_dir, &state.runtime, &key, &level)
 }

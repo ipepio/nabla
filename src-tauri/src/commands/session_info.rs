@@ -103,12 +103,6 @@ fn model_display_name(
     credentials: &Path,
     data_dir: &Path,
 ) -> String {
-    if model_id == "default"
-        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(provider)
-        && let Ok(spec) = crate::acp::catalog::resolve_launch(data_dir, agent_id)
-    {
-        return spec.name;
-    }
     let mut providers =
         crate::providers::read_provider_models_with_catalog(models, catalog, credentials)
             .unwrap_or_default();
@@ -120,6 +114,12 @@ fn model_display_name(
         && !model.name.trim().is_empty()
     {
         return model.name.clone();
+    }
+    if model_id == "default"
+        && let Some(agent_id) = crate::acp::catalog::acp_agent_id(provider)
+        && let Ok(spec) = crate::acp::catalog::resolve_launch(data_dir, agent_id)
+    {
+        return spec.name;
     }
     model_id.to_string()
 }

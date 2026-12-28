@@ -303,14 +303,15 @@ fn reusing_a_live_acp_session_applies_the_sessions_persisted_pair() {
 
     let sink: crate::process::EventSink = Arc::new(|_, _| {});
     let acp = crate::acp::AcpManager::new(sink, fixture.config_dir(), fixture.dir.clone());
-    acp.spawn_session(
-        &key,
-        &agent_id,
-        "first",
-        &fixture.dir,
-        fixture.path("acp.jsonl"),
-        None,
-    )
+    acp.spawn_session(crate::acp::AcpSpawnRequest {
+        session_key: &key,
+        agent_id: &agent_id,
+        model_id: "first",
+        effort: None,
+        cwd: &fixture.dir,
+        transcript_path: fixture.path("acp.jsonl"),
+        mcp: None,
+    })
     .expect("spawn the fake ACP child");
 
     fixture
