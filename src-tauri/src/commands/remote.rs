@@ -5,7 +5,9 @@ use nabla_remote::{Call, ClientAction, EndpointId, Remote, Scope, Target};
 use serde_json::{Value, json};
 use tauri::{Manager, State};
 
+mod folders;
 mod task_calls;
+pub(crate) use folders::dispatch as remote_folders;
 
 fn local(view: &tauri::Webview) -> Result<(), String> {
     if view.label() != "main" {
@@ -71,6 +73,16 @@ pub async fn remote_grant(
     remote.grant(peer_id, scope).await
 }
 #[tauri::command]
+pub async fn remote_workspace_folder(
+    webview: tauri::Webview,
+    remote: State<'_, Remote>,
+    peer_id: EndpointId,
+    change: nabla_remote::FolderChange,
+) -> Result<(), String> {
+    local(&webview)?;
+    remote.change_folder(peer_id, change).await
+}
+#[tauri::command]
 pub fn remote_take(
     webview: tauri::Webview,
     queue: State<'_, Queue>,
@@ -94,6 +106,12 @@ pub fn remote_reply(
 /// Do not expose local-only authorization requests, even to a controller. Validate
 /// the answer against the workstation's pending question, never against a client-supplied title.
 fn shareable(q: &Value) -> bool {
+    if q["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with(crate::privilege::chat::PREFIX))
+    {
+        return false;
+    }
     let summary = q.to_string().to_ascii_lowercase();
     summary.len() <= 16384
         && matches!(
@@ -130,10 +148,18 @@ fn valid_answer(q: &Value, a: &Value) -> bool {
     match q["method"].as_str() {
         Some("confirm") => a["confirmed"].is_boolean(),
         Some("select") => {
-            a["value"].is_string()
-                && q["options"]
-                    .as_array()
-                    .is_some_and(|v| v.contains(&a["value"]))
+            let Some(text) = a["value"].as_str() else {
+                return false;
+            };
+            q["options"].as_array().is_some_and(|options| {
+                options.contains(&a["value"])
+                    || (q["allowCustom"] == true
+                        && q["id"]
+                            .as_str()
+                            .is_some_and(|id| !id.starts_with("acp-perm-"))
+                        && !text.trim().is_empty()
+                        && text.len() <= 16_384)
+            })
         }
         Some("input" | "editor") => a["value"].as_str().is_some_and(|s| s.len() <= 16384),
         _ => false,
@@ -162,7 +188,9 @@ pub(crate) async fn remote_dispatch(
     let state = app.state::<AppState>();
     let queue = app.state::<Queue>();
     let target = match &call {
-        Call::Info | Call::Subscribe => return Err("Transport only".into()),
+        Call::Info | Call::Subscribe | Call::Folders { .. } | Call::OpenFolder { .. } => {
+            return Err("Transport only".into());
+        }
         Call::TaskList { .. }
         | Call::TaskHistory { .. }
         | Call::TaskRun { .. }
@@ -283,7 +311,7 @@ async fn dispatch_session(
             Ok(json!(session.status))
         }
         Call::Stop(_) => {
-            super::stop_session(state, ws, id).await?;
+            super::stop_session(app.state(), state, ws, id).await?;
             queue.run(app, target, Task::Stopped).await
         }
         Call::SetModel {
@@ -384,6 +412,19 @@ mod tests {
         let select = json!({"id":"2","method":"select","options":["allow","deny"]});
         assert!(valid_answer(&select, &json!({"value":"allow"})));
         assert!(!valid_answer(&select, &json!({"value":"invented"})));
+        let mut custom = select.clone();
+        custom["allowCustom"] = json!(true);
+        assert!(valid_answer(&custom, &json!({"value":"My own reply"})));
+        assert!(!valid_answer(&custom, &json!({"value":"   "})));
+        assert!(!valid_answer(&custom, &json!({"value":"A".repeat(16_385)})));
+        custom["id"] = json!("acp-perm-3");
+        assert!(!valid_answer(&custom, &json!({"value":"My own reply"})));
+        assert!(!shareable(
+            &json!({"method":"local_admin","id":"local-admin:1"})
+        ));
+        assert!(!shareable(
+            &json!({"method":"confirm","id":"local-admin:1"})
+        ));
         assert!(!valid_answer(
             &select,
             &json!({"confirmed":true,"value":"allow"})

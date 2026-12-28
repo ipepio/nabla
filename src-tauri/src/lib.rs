@@ -143,6 +143,7 @@ pub fn run() {
             // bridge from a pi process to the webview (S6): each event leaves
             // as `agent-event` with the camelCase `{ sessionId, event }`
             // envelope the TS contracts mirror (R4).
+            app.manage(privilege::chat::Pending::default());
             requests::install(app.handle());
             let handle = app.handle().clone();
             let events = nabla_remote::Events::default();
@@ -219,13 +220,18 @@ pub fn run() {
             // degradation for a local port a firewall may refuse.
             let active_session_path: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> =
                 Arc::new(std::sync::Mutex::new(None));
-            let active_document_path: Arc<std::sync::Mutex<Option<String>>> =
-                Arc::new(std::sync::Mutex::new(None));
+            let active_document_path: Arc<
+                std::sync::Mutex<std::collections::HashMap<String, String>>,
+            > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let acp_catalog_handle = app.handle().clone();
             let acp = acp::AcpManager::new(
                 bridge,
                 config_dir.clone(),
                 data_dir.clone(),
-            );
+            )
+            .with_catalog_listener(Arc::new(move || {
+                let _ = acp_catalog_handle.emit(commands::ACP_CATALOG_UPDATED_EVENT, ());
+            }));
             let mcp_endpoint = mcp_server::start(
                 Arc::new(mcp_server::EmbedDriver::new(
                     app.handle().clone(),
@@ -372,6 +378,15 @@ pub fn run() {
                     "the registration thread could not start".to_string(),
                 ));
             }
+            let acp_discover_handle = app.handle().clone();
+            let acp_discover_dir = app.state::<AppState>().data_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("nabla-acp-discover".to_string())
+                .spawn(move || {
+                    if acp::discovery::refresh_enabled_catalogs(&acp_discover_dir, true) {
+                        let _ = acp_discover_handle.emit(commands::ACP_CATALOG_UPDATED_EVENT, ());
+                    }
+                });
             if let Ok(boot_settings) = settings::load(&commands::settings_file(
                 &app.state::<AppState>().config_dir,
             )) {
@@ -385,6 +400,7 @@ pub fn run() {
             commands::remote_offer,
             commands::remote_decide,
             commands::remote_grant,
+            commands::remote_workspace_folder,
             commands::remote_take,
             commands::remote_reply,
             commands::list_workspaces,
@@ -610,6 +626,7 @@ pub fn run() {
             commands::voice_record_cancel,
             commands::acp_list_agents,
             commands::acp_set_agent_enabled,
+            commands::acp_refresh_models,
             commands::acp_set_agent_extra_args,
             commands::acp_save_custom_agent,
             commands::acp_delete_custom_agent,

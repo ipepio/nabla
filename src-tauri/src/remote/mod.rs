@@ -12,6 +12,20 @@ use tokio::sync::oneshot;
 
 struct Desktop(AppHandle);
 impl Handler for Desktop {
+    fn supports_model_switch(&self) -> bool {
+        true
+    }
+    fn supports_folders(&self) -> bool {
+        true
+    }
+    fn folders(&self, grant: nabla_remote::FolderGrant, call: Call) -> ResponseFuture {
+        let app = self.0.clone();
+        Box::pin(async move {
+            crate::commands::remote_folders(app, grant, call)
+                .await
+                .map_err(|_| "Folder unavailable".to_owned())
+        })
+    }
     fn supports_tasks(&self) -> bool {
         self.0
             .try_state::<crate::tasks::Service>()
