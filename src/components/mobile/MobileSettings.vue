@@ -1,15 +1,15 @@
 <script setup lang="ts">
 // Phone settings (S1, S2, S5). Everything here is this device's: it never reads or
 // writes a workstation's settings. Reachable offline and before any pairing.
-import { computed, ref } from 'vue';
-import { ChevronRightIcon, CircleAlertIcon, Loader2Icon, MonitorIcon, PlusIcon } from '@lucide/vue';
+import { computed, ref, onMounted } from 'vue';
+import { ChevronRightIcon, CircleAlertIcon, Loader2Icon, MonitorIcon, PlusIcon, AudioLinesIcon } from '@lucide/vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { RemoteStatus } from '@/contracts/types';
 import { deviceState } from '@/lib/remote-routing';
 import { t } from '@/lib/i18n';
-import { appLock, loadError, loadMobileSettings, saveError, saving, settings, updateMobileSettings, voiceModels } from '@/lib/mobile-app';
+import { appLock, loadError, loadMobileSettings, refreshVoiceModels, saveError, saving, settings, updateMobileSettings, voiceModels } from '@/lib/mobile-app';
 import { MOBILE_LANGUAGES, MOBILE_TEXT_SIZES, MOBILE_THEMES, type MobileSettingsPatch } from '@/lib/mobile-settings';
 import MobileChoice from './MobileChoice.vue';
 import MobileHeader from './MobileHeader.vue';
@@ -43,7 +43,8 @@ async function setLock(next: boolean) {
   await updateMobileSettings({ appLock: next });
 }
 
-const modelName = (id: string) => voiceModels.value.find(m => m.id === id)?.name ?? (id || t('mobile.voice.none'));
+onMounted(()=>{void refreshVoiceModels().catch(()=>{});});
+const modelName = (id: string) => voiceModels.value.find(m => m.id === id)?.name ?? t('mobile.voice.none');
 const voiceSummary = computed(() => t('mobile.settings.voiceSummary', {
   stt: modelName(settings.value.voice.sttModel),
   tts: settings.value.voice.ttsModel ? modelName(settings.value.voice.ttsModel) : t('mobile.voice.none'),
@@ -51,7 +52,7 @@ const voiceSummary = computed(() => t('mobile.settings.voiceSummary', {
 </script>
 <template>
   <MobileVoice v-if="page==='voice'" @back="page='main'" />
-  <div v-else class="flex min-h-0 flex-1 flex-col text-sm">
+  <div v-else class="m-push flex min-h-0 flex-1 flex-col text-sm">
     <MobileHeader :back="t('mobile.back')" :title="t('mobile.settings')" @back="emit('close')" />
     <div class="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-4 pt-4 pb-[calc(env(safe-area-inset-bottom)+24px)]">
       <Alert v-if="loadError" variant="destructive">
@@ -79,23 +80,20 @@ const voiceSummary = computed(() => t('mobile.settings.voiceSummary', {
         </div>
       </section>
 
+      <button type="button" class="m-card m-row" @click="page='voice'">
+        <span class="m-icon"><AudioLinesIcon class="size-5" /></span>
+        <span class="min-w-0 flex-1">
+          <span class="block font-semibold">{{ t('settings.section.voice') }}</span>
+          <span class="mt-1 block text-xs text-muted-foreground">{{ voiceSummary }}</span>
+        </span>
+        <ChevronRightIcon class="size-4 shrink-0 text-muted-foreground" />
+      </button>
       <section class="space-y-2">
         <h2 class="font-semibold">{{ t('mobile.settings.privacy') }}</h2>
         <div class="divide-y overflow-hidden rounded-xl border bg-card">
           <MobileSwitchRow :label="t('mobile.settings.lock')" :hint="t('mobile.settings.lockHint')" :checked="settings.appLock" :disabled="blocked || appLock.status.value==='authenticating'" @update:checked="setLock" />
           <MobileSwitchRow :label="t('mobile.settings.notifications')" :hint="t('mobile.settings.notificationsHint')" :checked="settings.notifications" :disabled="blocked" @update:checked="notifications => save({ notifications })" />
         </div>
-      </section>
-
-      <section class="space-y-2">
-        <h2 class="font-semibold">{{ t('settings.section.voice') }}</h2>
-        <button type="button" class="flex min-h-14 w-full items-center gap-3 overflow-hidden rounded-xl border bg-card px-4 py-3 text-start transition-colors active:bg-accent" @click="page='voice'">
-          <span class="min-w-0 flex-1">
-            <span class="block font-medium">{{ t('settings.section.voice') }}</span>
-            <span class="mt-0.5 block truncate text-xs text-muted-foreground">{{ voiceSummary }}</span>
-          </span>
-          <ChevronRightIcon class="size-4 shrink-0 text-muted-foreground" />
-        </button>
       </section>
 
       <section class="space-y-2">
