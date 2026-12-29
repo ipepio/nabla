@@ -9,7 +9,8 @@ import {
   ref,
   watch,
 } from "vue";
-import { PanelRightOpenIcon, XIcon } from "@lucide/vue";
+import { BotIcon, PanelRightOpenIcon, XIcon } from "@lucide/vue";
+import { editParentAgents } from './session-agents/launch';
 import ChatEmptyState from "@/components/chat/ChatEmptyState.vue";
 import { isFork } from "@/components/forks/identity";
 import LiveActivityBar from "@/components/chat/LiveActivityBar.vue";
@@ -506,6 +507,8 @@ onUnmounted(() => {
       v-if="isEmptyState && !showsSubagentView"
       class="absolute top-2 right-2 z-10 flex items-center gap-1"
     >
+      <Button v-if="proposalWorkspace && currentSession" variant="ghost" size="icon-sm" :aria-label="t('sessionAgents.title')" :title="t('sessionAgents.title')"
+        @click="editParentAgents(currentSession.workspaceId, currentSession.sessionId, activeSessionTitle)"><BotIcon /></Button>
       <UsagePopover :active-provider="providerId" />
       <ThemeToggle :is-dark="isDark" @toggle="handleToggleTheme" />
       <Button
@@ -672,7 +675,12 @@ onUnmounted(() => {
         @toggle-theme="handleToggleTheme"
         @open-search="emit('openSearch')"
         @export-markdown="handleExportMarkdown"
-      />
+      >
+        <template #agents>
+          <Button v-if="proposalWorkspace && currentSession" variant="ghost" size="icon-sm" :aria-label="t('sessionAgents.title')" :title="t('sessionAgents.title')"
+            @click="editParentAgents(currentSession.workspaceId, currentSession.sessionId, activeSessionTitle)"><BotIcon /></Button>
+        </template>
+      </ChatHeader>
 
       <!-- No tab strip any more: the panel is one pane, so the `v-else` children
            are the flex items themselves and the ScrollArea keeps filling the

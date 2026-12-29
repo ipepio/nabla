@@ -20,7 +20,9 @@
 // read-only view, never a chat.
 import { defineAsyncComponent, onMounted, onUnmounted, ref } from "vue";
 import { eligibleSource } from "@/components/forks/identity";
+import { editParentAgents } from '@/components/session-agents/launch';
 import {
+  BotIcon,
   ChevronRightIcon,
   GitBranchIcon,
   MessageSquareIcon,
@@ -238,7 +240,7 @@ function closeRowMenu(): void {
 
 function clampMenuPos(clientX: number, clientY: number): { x: number; y: number } {
   const menuW = 256;
-  const menuH = 184;
+  const menuH = 220;
   return {
     x: Math.min(clientX, Math.max(8, window.innerWidth - menuW - 8)),
     y: Math.min(clientY, Math.max(8, window.innerHeight - menuH - 8)),
@@ -434,6 +436,10 @@ onUnmounted(() => {
             <DropdownMenuItem @select="requestRename(session)">
               <PencilIcon />
               {{ t("session.rename") }}
+            </DropdownMenuItem>
+            <DropdownMenuItem v-if="eligibleSource(session)" @select="editParentAgents(session.workspaceId, session.id, session.title)">
+              <BotIcon />
+              {{ t('sessionAgents.title') }}
             </DropdownMenuItem>
             <DropdownMenuItem v-if="eligibleSource(session)" @select="forkSource = session">
               <GitBranchIcon />
@@ -647,6 +653,15 @@ onUnmounted(() => {
           >
             <PencilIcon class="size-3.5 text-muted-foreground" />
             {{ t("session.rename") }}
+          </button>
+          <button
+            v-if="eligibleSource(rowMenu.session)"
+            type="button" role="menuitem"
+            class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+            @click="editParentAgents(rowMenu.session.workspaceId, rowMenu.session.id, rowMenu.session.title); closeRowMenu()"
+          >
+            <BotIcon class="size-3.5 text-muted-foreground" />
+            {{ t('sessionAgents.title') }}
           </button>
           <button
             v-if="eligibleSource(rowMenu.session)"

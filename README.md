@@ -83,6 +83,7 @@ path in `settings.json`:
 | `nabla.db` | SQLite index of workspaces and sessions (metadata only) |
 | `sessions/*.jsonl` | the transcripts, written by Pi. These are the source of truth |
 | `agents.json` | subagent profiles (written when you configure one; until then the built-in templates apply) |
+| `session-agents/` | optional per-chat restrictions and model/effort choices, never transcripts |
 | `permissions.json` | the current permission mode, as a projection |
 
 Conversation content lives only in Pi's JSONL files; the database is a rebuildable
@@ -154,8 +155,15 @@ The two features ship off because both leave your machine:
   enabled (`agents.json` stays empty; nothing is created on your behalf). The
   moment you save a profile of your own the list becomes authoritative, so a
   profile you turn off stays off and the templates never reappear beside it. The
-  same templates are offered as disabled starting points for editing. Changes
-  apply to the **next** session, not the running one.
+  same templates are offered as disabled starting points for editing. Reopen
+  sessions started without delegation after first enabling the global switch.
+  In a desktop chat, choose **Subagents for this session** in its header or
+  sidebar menu. Choose **Disabled**, or **Customize** to exclude profiles and
+  change individual Pi models and reasoning levels. Saving **Use global settings**
+  removes the overrides. Changes affect future delegations, not running children;
+  the global master switch, role permissions and tool allowlists still apply.
+  Autonomous children cannot answer approval prompts, so a shell is available
+  only to profiles that explicitly list it and only in `yolo` mode.
 
 The permission chip in the composer is the other switch worth knowing: `read` blocks
 shell and file edits, `write` allows edits and asks before commands, and `yolo`

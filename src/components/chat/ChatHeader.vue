@@ -124,6 +124,7 @@ const emit = defineEmits<{
       {{ contextLabel }}
     </span>
 
+    <slot name="agents" />
     <UsagePopover :active-provider="activeProvider" />
 
     <div

@@ -9,6 +9,7 @@ import { PanelRightCloseIcon, RotateCcwIcon } from "@lucide/vue";
 import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatPanel from "./components/ChatPanel.vue";
+import { editingParent } from './components/session-agents/launch';
 import { REMOTE_DRAWER, useRemoteDrawer } from './components/remote/desktop-drawer';
 import WhatsNewDialog from "./components/WhatsNewDialog.vue";
 import ResizableAside from "./components/ResizableAside.vue";
@@ -71,6 +72,7 @@ const CommandPalette = defineAsyncComponent(
   () => import("./components/CommandPalette.vue"),
 );
 
+const SessionAgentsDialog = defineAsyncComponent(() => import('./components/session-agents/SessionAgentsDialog.vue'));
 const RemoteConversation = defineAsyncComponent(() => import('./components/remote/RemoteConversation.vue'));
 const remote = useRemoteDrawer();
 provide(REMOTE_DRAWER, remote);
@@ -510,7 +512,7 @@ function onZoomKeydown(event: KeyboardEvent): void {
       event.preventDefault();
       // The manager can be inspecting another computer. Never create a
       // session in the local or remote conversation hidden behind it.
-      if (!remote.remoteOpen.value) void sidebarRef.value?.handleNewSession();
+      if (!remote.remoteOpen.value && !editingParent.value) void sidebarRef.value?.handleNewSession();
       return;
     }
     if (event.key === ".") {
@@ -600,6 +602,7 @@ onBeforeUnmount(() => {
       @session-deleted="toolsOpenBySession.delete($event)"
     />
 
+    <SessionAgentsDialog v-if="editingParent" :key="editingParent.sessionId" :target="editingParent" @close="editingParent = null" />
     <RequestCenter v-if="inboxOpen" :items="pendingRequests" :busy="inboxBusy" :error="inboxError"
       @close="showInbox(false)" @review="void review($event)" />
     <SidebarInset class="h-svh min-h-0 flex-1 overflow-hidden">
