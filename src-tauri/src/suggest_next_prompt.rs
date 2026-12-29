@@ -9,8 +9,11 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 /// Upper bound of the previous user turn sent to the helper.
 pub const MAX_USER_CHARS: usize = 4_000;
@@ -87,17 +90,40 @@ pub fn bound_context(user_text: &str, assistant_text: &str) -> Option<BoundedCon
 /// Writes the embedded helper into `dir` idempotently, atomically replacing any
 /// older copy. The source lives in the binary, like the other embedded helpers.
 pub fn materialize_helper(dir: &Path) -> std::io::Result<PathBuf> {
+    materialize_sdk_helper(dir, HELPER_FILE_NAME, HELPER_SOURCE)
+}
+
+/// Shared by the two isolated SDK clients, never resolved from the active workspace.
+pub(crate) fn materialize_sdk_helper(
+    dir: &Path,
+    name: &str,
+    source: &str,
+) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let target = dir.join(HELPER_FILE_NAME);
-    if std::fs::read_to_string(&target).ok().as_deref() == Some(HELPER_SOURCE) {
+    write_resource(
+        dir,
+        "nabla-pi-helper.mjs",
+        include_str!("../../resources/nabla-pi-helper.mjs"),
+    )?;
+    write_resource(dir, name, source)
+}
+
+fn write_resource(dir: &Path, name: &str, source: &str) -> std::io::Result<PathBuf> {
+    let target = dir.join(name);
+    if std::fs::read_to_string(&target).ok().as_deref() == Some(source) {
         return Ok(target);
     }
-    let tmp = dir.join(format!("{HELPER_FILE_NAME}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, HELPER_SOURCE)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, source)?;
     if let Err(err) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         // Another thread or process may have landed the identical file.
-        if std::fs::read_to_string(&target).ok().as_deref() == Some(HELPER_SOURCE) {
+        if std::fs::read_to_string(&target).ok().as_deref() == Some(source) {
             return Ok(target);
         }
         return Err(err);
@@ -188,6 +214,20 @@ pub fn run_helper(
     request: &HelperRequest,
     timeout: Duration,
 ) -> Result<Option<String>, String> {
+    run_sdk_helper(runtime, request, timeout, None).map(|output| parse_helper_output(&output))
+}
+
+/// Shared bounded process owner. Cancellation never touches a conversation child.
+pub(crate) fn run_sdk_helper(
+    runtime: &HelperRuntime,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if cancelled() {
+        return Err("Cancelled".into());
+    }
     let payload = serde_json::to_vec(request).map_err(|err| format!("helper request: {err}"))?;
     let timeout = timeout.max(Duration::from_millis(1));
 
@@ -247,16 +287,16 @@ pub fn run_helper(
         let _ = exit_tx.send(code);
     });
 
-    let (timed_out, exit_code) = match exit_rx.recv_timeout(timeout) {
-        Ok(code) => (false, code),
-        Err(_) => (true, terminate(pid, &exit_rx)),
-    };
+    let (timed_out, exit_code) = wait_for_helper(pid, &exit_rx, timeout, cancel);
     let _ = waiter.join();
 
     let stdout = join_reader(stdout_reader);
     let stderr = join_reader(stderr_reader);
+    if cancelled() {
+        return Err("Cancelled".into());
+    }
     if timed_out {
-        return Err("suggest helper timed out".to_string());
+        return Err("Pi SDK helper timed out".to_string());
     }
     if exit_code != Some(0) {
         let detail = stderr.trim();
@@ -266,7 +306,30 @@ pub fn run_helper(
             format!("suggest helper exited with {exit_code:?}: {detail}")
         });
     }
-    Ok(parse_helper_output(&stdout))
+    Ok(stdout)
+}
+
+fn wait_for_helper(
+    pid: u32,
+    exit: &mpsc::Receiver<Option<i32>>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> (bool, Option<i32>) {
+    let started = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let wait = if cancel.is_some() {
+            remaining.min(Duration::from_millis(100))
+        } else {
+            remaining
+        };
+        match exit.recv_timeout(wait) {
+            Ok(code) => return (false, code),
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if started.elapsed() < timeout && !cancel.is_some_and(|c| c.load(Ordering::Acquire)) => {}
+            Err(_) => return (true, terminate(pid, exit)),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,7 @@
 // One-shot next-prompt suggestion helper. Runs through Nabla's bundled Node
 // with the Pi SDK resolved from the embedded runtime. It never creates an agent
 // session, never supplies tools and never writes conversation history.
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { loadSdk, readInput, resolveModel } from './nabla-pi-helper.mjs';
 
 const MAX_OUTPUT_CHARS = 500;
 const DEFAULT_MAX_TOKENS = 96;
@@ -20,13 +19,6 @@ function emit(suggestion) {
   process.stdout.write(
     JSON.stringify({ suggestion: text === "" ? null : text.slice(0, MAX_OUTPUT_CHARS) }) + "\n",
   );
-}
-
-function readInput() {
-  const raw = readFileSync(0, "utf8");
-  const value = JSON.parse(raw);
-  if (!value || typeof value !== "object") throw new Error("invalid helper input");
-  return value;
 }
 
 function boundedInteger(value, fallback, min, max) {
@@ -52,18 +44,7 @@ async function main() {
   if (!provider || !modelId) throw new Error("missing provider or model id");
   if (userText.trim() === "" && assistantText.trim() === "") return null;
 
-  const entry = process.env.NABLA_PI_CODING_AGENT_ENTRY || "";
-  if (!entry) throw new Error("missing Pi SDK entry");
-  const { ModelRuntime } = await import(pathToFileURL(entry).href);
-  if (typeof ModelRuntime !== "function") throw new Error("Pi SDK missing ModelRuntime");
-
-  const runtime = await ModelRuntime.create({
-    authPath: typeof input.authPath === "string" && input.authPath !== "" ? input.authPath : undefined,
-    modelsPath: typeof input.modelsPath === "string" && input.modelsPath !== "" ? input.modelsPath : undefined,
-    allowModelNetwork: false,
-  });
-  const model = runtime.getModel(provider, modelId);
-  if (!model) throw new Error(`model not found: ${provider}/${modelId}`);
+  const { runtime, model } = await resolveModel(await loadSdk(), { ...input, provider, modelId });
 
   const maxTokens = boundedInteger(input.maxTokens, DEFAULT_MAX_TOKENS, 1, 256);
   const timeoutMs = boundedInteger(input.timeoutMs, DEFAULT_TIMEOUT_MS, 100, 60_000);
