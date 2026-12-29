@@ -52,7 +52,7 @@ test("the CLI writes a validated Markdown release body", () => {
     const body = readFileSync(out, "utf8");
     assert.ok(body.startsWith(`# Nabla ${version}\n`));
     assert.equal(body, releaseNotesMarkdown(notes, 'en'));
-    assert.match(body, /## Workspace Tasks/);
+    assert.ok(body.includes(`## ${notes.sections[0].title.en}`));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

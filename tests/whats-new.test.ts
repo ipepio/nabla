@@ -98,7 +98,7 @@ test("the release version agrees across npm, Tauri, Cargo, AppStream and the bun
   const mobile = JSON.parse(read("mobile/src-tauri/tauri.conf.json"));
   assert.equal(mobile.version, version);
   assert.equal(mobile.identifier, 'com.ipepio.nabla.mobile');
-  assert.ok(Number(mobile.bundle.iOS.bundleVersion) > 4);
+  assert.ok(Number(mobile.bundle.iOS.bundleVersion) > 5);
   for (const manifest of ['mobile/src-tauri/Cargo.toml', 'Cargo.lock']) {
     assert.equal(read(manifest).match(/name = "nabla-mobile"\nversion = "([^"]+)"/)?.[1], version);
   }
@@ -106,7 +106,7 @@ test("the release version agrees across npm, Tauri, Cargo, AppStream and the bun
     assert.equal(read(manifest).match(/name = "nabla"\nversion = "([^"]+)"/)?.[1], version);
   }
   assert.equal(read("src-tauri/linux/com.ipepio.nabla.metainfo.xml").match(/<release version="([^"]+)"/)?.[1], version);
-  const notes = whatsNewToShow(version, "0.4.15");
+  const notes = whatsNewToShow(version, "0.6.0");
   assert.equal(notes?.version, version);
   assert.equal(whatsNewToShow(version, version), null);
   for (const section of notes!.sections) {

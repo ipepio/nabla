@@ -1,0 +1,61 @@
+{
+  "version": "0.7.0",
+  "date": "2026-12-29",
+  "title": { "en": "Nabla 0.7.0", "es": "Nabla 0.7.0" },
+  "summary": {
+    "en": "Continue a conversation with just the context you choose. On desktop, open linked workspaces alongside local ones and customize subagents for a single chat. Linked clients also refresh permissions and history after reconnecting.",
+    "es": "Continúa una conversación solo con el contexto que elijas. En escritorio, abre espacios remotos junto a los locales y personaliza los subagentes de un chat. Los clientes vinculados también actualizan los permisos y el historial al reconectarse."
+  },
+  "sections": [
+    {
+      "id": "continuations",
+      "title": { "en": "Continue with clean context", "es": "Continuar con contexto limpio" },
+      "items": {
+        "en": [
+          "Open a session’s menu, edit the local draft, select the sections to keep and choose a Pi or ACP model. The new chat links back to the original without changing it.",
+          "For an optional AI summary, review the excerpt first. Generate summary sends that text to the selected Pi provider and may incur costs. Remove private details before sending."
+        ],
+        "es": [
+          "Abre el menú de una sesión, edita el borrador local, marca las secciones que quieras conservar y elige un modelo de Pi o ACP. El nuevo chat enlaza con el original sin modificarlo.",
+          "Si prefieres un resumen con IA, revisa antes el extracto. «Generar resumen» envía ese texto al proveedor de Pi elegido y puede tener coste. Elimina los datos privados antes de enviarlo."
+        ]
+      }
+    },
+    {
+      "id": "workstations",
+      "title": { "en": "Remote workspaces in the sidebar", "es": "Espacios remotos en la barra lateral" },
+      "items": {
+        "en": [
+          "In Remote workstations, select a computer and workspace, then choose Show in sidebar. Collapse local workspaces or individual computers independently.",
+          "Open remote sessions in the main chat. The header shows the host and access level. Agents run on that computer, and removing a shortcut does not delete anything there."
+        ],
+        "es": [
+          "En Equipos remotos, elige un ordenador y un espacio y pulsa «Mostrar en la barra lateral». Puedes plegar los espacios locales y cada equipo por separado.",
+          "Abre las sesiones remotas en el chat central. La cabecera indica el equipo y tus permisos. Los agentes se ejecutan en ese ordenador y quitar el acceso de la barra no borra nada allí."
+        ]
+      }
+    },
+    {
+      "id": "subagents",
+      "title": { "en": "Subagents for this session", "es": "Subagentes de esta sesión" },
+      "items": {
+        "en": [
+          "Use the robot icon or the session menu to disable delegation, exclude individual profiles or change their Pi model and reasoning effort. Use global settings removes your overrides.",
+          "Changes apply to new delegations without stopping running children. Global permissions still apply. Autonomous children cannot approve commands, so shell tools require both an explicit profile grant and YOLO mode."
+        ],
+        "es": [
+          "Desde el icono del robot o el menú de la sesión, desactiva la delegación, excluye perfiles o cambia su modelo de Pi y su esfuerzo de razonamiento. «Usar ajustes globales» elimina las excepciones.",
+          "Los cambios se aplican a nuevas delegaciones sin detener las que están en curso. Se respetan los permisos globales. Como los subagentes autónomos no pueden aprobar comandos, para usar la terminal necesitan permiso en el perfil y modo YOLO."
+        ]
+      }
+    },
+    {
+      "id": "navigation",
+      "title": { "en": "Workspace switching", "es": "Cambio de espacio" },
+      "items": {
+        "en": ["Switching to an existing conversation no longer flashes the new-chat welcome screen. A failed session lookup offers a retry instead of presenting an empty workspace."],
+        "es": ["Al cambiar a una conversación existente ya no aparece brevemente la bienvenida de un chat nuevo. Si falla la consulta de sesiones, puedes reintentarla en lugar de ver un espacio vacío."]
+      }
+    }
+  ]
+}

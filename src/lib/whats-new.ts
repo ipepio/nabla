@@ -4,6 +4,7 @@
 import notes415 from "../locales/release-notes/0.4.15.json";
 import notes500 from "../locales/release-notes/0.5.0.json";
 import notes600 from "../locales/release-notes/0.6.0.json";
+import notes700 from "../locales/release-notes/0.7.0.json";
 
 export interface LocalizedText {
   en: string;
@@ -25,7 +26,7 @@ export interface ReleaseNotes {
 }
 
 /** Versions ship their notes in the bundle; add one entry per release. */
-const CATALOGUE: ReleaseNotes[] = [notes600, notes500, notes415];
+const CATALOGUE: ReleaseNotes[] = [notes700, notes600, notes500, notes415];
 
 /** Exported for deterministic tests and so a future release adds one line. */
 export function isSemanticVersion(value: string): boolean {
