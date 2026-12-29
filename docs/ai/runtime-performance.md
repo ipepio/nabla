@@ -14,6 +14,30 @@ The optional `compactionModel` (`provider/model`) reaches Pi through
 and returns to Pi's default session model when it is unavailable or fails. It applies to the
 next compaction in open sessions; ACP sessions manage their own context.
 
+### Continue with clean context (desktop)
+
+Use a session's actions menu or context menu. The local draft combines checkpoint excerpts,
+the first goal and recent conversation text. The model selector applies to the **new** session
+(Pi or ACP). Only **Generate summary** sends the reviewed source excerpt to a Pi model; its
+initial selection is the configured compaction model or the source's Pi model if available.
+No silent fallback. The generated and local drafts remain separate and editable. Secret and
+control filtering is best effort; review both the outgoing excerpt and the final selections.
+Token estimates compare visible active text with selected notes, not provider billing.
+
+The host resolves an indexed chat in the same workspace (never a Task or subagent) and checks
+its file revision on read and creation. The bounded one-shot helper uses Pi's `buildSessionContext`
+for the active branch, checkpoint and edits, then selects text only (≤160 rows, 56 KiB frame).
+It never opens the source with a writable session manager. Optional `generateSummary` uses the
+same isolated Pi SDK runtime as prompt suggestions, without tools. Cancellation targets only
+that helper. A stale snapshot requires a new review, not a merge with unseen messages.
+
+Creation writes a fresh v3 JSONL: `parentSession` for navigation, model, name, and a single
+`nabla.fork.v1` custom message with ≤12,000 UTF-16 units of reviewed notes. No prompt is sent.
+Pi reads this reference natively; ACP includes it in its usual bounded first-turn handoff.
+The header path is an index lookup hint, never a path to open. The row has no subagent parent:
+deleting the source leaves the fork usable. There is no memory write, worktree or model change
+in the original chat.
+
 ### Context safeguards
 
 The host projects three independent Chat switches to the same snapshot. All default to **off**.

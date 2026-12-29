@@ -144,6 +144,7 @@ pub fn run() {
             // as `agent-event` with the camelCase `{ sessionId, event }`
             // envelope the TS contracts mirror (R4).
             app.manage(privilege::chat::Pending::default());
+            app.manage(commands::forks::Jobs::default());
             requests::install(app.handle());
             let handle = app.handle().clone();
             let events = nabla_remote::Events::default();
@@ -510,6 +511,9 @@ pub fn run() {
             // Opt-in AI next-prompt suggestion using the session's Pi model,
             // bounded context/timeout and no tools or history mutation.
             commands::suggest_next_prompt,
+            commands::forks::preview_fork,
+            commands::forks::summarize_fork,
+            commands::forks::cancel_fork,
             commands::forks::create_fork,
             commands::forks::fork_origin,
             commands::session_commands,

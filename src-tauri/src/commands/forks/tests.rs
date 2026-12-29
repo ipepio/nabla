@@ -177,6 +177,25 @@ fn pi_edits_and_branch_switches_cannot_resurrect_the_original_note_for_acp() {
 }
 
 #[test]
+fn stop_before_or_during_a_request_never_targets_a_newer_job() {
+    use std::sync::atomic::Ordering;
+    let jobs = Jobs::default();
+    jobs.cancel("early");
+    assert!(jobs.begin("early").is_err());
+    let first = jobs.begin("first").unwrap();
+    assert!(jobs.begin("second").is_err());
+    jobs.cancel("first");
+    assert!(first.load(Ordering::Acquire));
+    let second = jobs.begin("second").unwrap();
+    jobs.finish("first");
+    jobs.cancel("first");
+    assert!(!second.load(Ordering::Acquire));
+    assert!(jobs.begin("third").is_err());
+    jobs.finish("second");
+    assert!(jobs.begin("third").is_ok());
+}
+
+#[test]
 fn failed_metadata_transaction_rolls_back_both_the_row_and_the_seed_file() {
     let f = Fixture::new();
     let conn = rusqlite::Connection::open(f.dir.home().join("index.db")).unwrap();

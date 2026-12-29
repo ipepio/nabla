@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 use tauri::State;
 
+mod helper;
+pub(crate) use helper::Jobs;
+use helper::{ForkPreview, Helper, SummaryRequest};
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ForkDraft {
@@ -163,6 +167,58 @@ fn require_model(
     } else {
         Err("modelUnavailable".into())
     }
+}
+
+#[tauri::command]
+pub(crate) async fn preview_fork(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    jobs: State<'_, Jobs>,
+    workspace_id: i64,
+    source_id: i64,
+    request_id: String,
+) -> Result<ForkPreview, String> {
+    local(&webview)?;
+    let helper = Helper::new(&state);
+    let cancel = jobs.begin(&request_id)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        helper.preview(workspace_id, source_id, &cancel)
+    })
+    .await;
+    jobs.finish(&request_id);
+    result.map_err(|_| "unavailable")?
+}
+
+#[tauri::command]
+pub(crate) async fn summarize_fork(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    jobs: State<'_, Jobs>,
+    input: SummaryRequest,
+    request_id: String,
+) -> Result<String, String> {
+    local(&webview)?;
+    let cancel = jobs.begin(&request_id)?;
+    let helper = Helper::new(&state);
+    if let Err(error) = require_model(state, &input.provider, &input.model_id, true) {
+        jobs.finish(&request_id);
+        return Err(error);
+    }
+    let result =
+        tauri::async_runtime::spawn_blocking(move || helper.summarize(input, &cancel)).await;
+    jobs.finish(&request_id);
+    result.map_err(|_| "summaryFailed")?
+}
+
+#[tauri::command]
+pub(crate) fn cancel_fork(
+    webview: tauri::Webview,
+    jobs: State<'_, Jobs>,
+    request_id: String,
+) -> Result<(), String> {
+    local(&webview)?;
+    jobs.cancel(&request_id);
+    Ok(())
 }
 
 #[tauri::command]
