@@ -267,3 +267,147 @@ test("absent session file inherits, fallback basename works, unreadable/invalid 
     await session.stop();
   }
 });
+
+test("global master and defaults are the ceiling; all-disabled session never restores defaults", async (t) => {
+  const dir = scratch(t);
+  writeGlobal(dir, [profile("review")], false);
+  const session = mount(dir, join(dir, "s.jsonl"));
+  try {
+    writeSessionOverride(dir, "s.jsonl", {
+      disabled: false,
+      profiles: [override("review", { model: "nan/fast", effort: "high" })],
+    });
+    launches.length = 0;
+    await session.run("run_agent", { agent: "review", task: "x" });
+    assert.equal(launches.length, 0, "master off is an absolute ceiling");
+
+    writeGlobal(dir, [], true);
+    mkdirSync(join(dir, "extensions"), { recursive: true });
+    writeFileSync(
+      join(dir, "extensions", "agent-profile-defaults.json"),
+      readFileSync(
+        join(import.meta.dirname, "..", "src-tauri", "assets", "agent-profile-defaults.json"),
+        "utf8",
+      ),
+    );
+    const allNames = ["explorer", "researcher", "worker", "judge", "judge-2"];
+    writeSessionOverride(dir, "s.jsonl", {
+      disabled: false,
+      profiles: allNames.map((name) => override(name, { disabled: true })),
+    });
+    await session.run("run_agent", { agent: "explorer", task: "x" });
+    await session.run("run_agents", { agents: [{ agent: "judge", task: "x" }] });
+    assert.equal(launches.length, 0, "all disabled does not fall back to defaults");
+
+    writeSessionOverride(dir, "s.jsonl", { disabled: true, profiles: [] });
+    await session.run("run_agent", { agent: "worker", task: "x" });
+    assert.equal(launches.length, 0, "top-level disabled denies defaults too");
+
+    writeSessionOverride(dir, "s.jsonl", { disabled: false, profiles: [] });
+    await session.run("run_agent", { agent: "worker", task: "x" });
+    assert.equal(launches.length, 1, "empty session overrides inherit the defaults");
+  } finally {
+    await session.stop();
+  }
+});
+
+test("live restrictions affect fresh run_agent/run_agents without stopping running children", async (t) => {
+  const dir = scratch(t);
+  writeGlobal(dir, [profile("review"), profile("docs")]);
+  const gate = Promise.withResolvers<void>();
+  (globalThis as any).__nablaPromptGate = gate.promise;
+  (globalThis as any).__nablaAborted = 0;
+  launches.length = 0;
+  const session = mount(dir, join(dir, "live.jsonl"));
+  try {
+    const running = session.run("run_agent", { agent: "review", task: "x" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(launches.length, 1);
+    assert.equal((await session.run("agent_status")).details.children[0].status, "running");
+
+    writeSessionOverride(dir, "live.jsonl", { disabled: true, profiles: [] });
+    const denied = await session.run("run_agent", { agent: "docs", task: "x" });
+    assert.equal(denied.details.status, "failed");
+    const deniedBatch = await session.run("run_agents", {
+      agents: [{ agent: "docs", task: "x" }],
+    });
+    assert.equal(deniedBatch.details.status, "failed");
+    assert.equal(launches.length, 1, "no fresh launch while the session denies delegation");
+    assert.equal((globalThis as any).__nablaAborted, 0, "existing child is not stopped");
+    assert.equal((await session.run("agent_status")).details.children[0].status, "running");
+
+    gate.resolve();
+    await running;
+    delete (globalThis as any).__nablaPromptGate;
+
+    writeSessionOverride(dir, "live.jsonl", {
+      disabled: false,
+      profiles: [override("docs", { model: "nan/slow", effort: "max" })],
+    });
+    const batch = await session.run("run_agents", {
+      agents: [{ agent: "docs", task: "x" }],
+    });
+    assert.deepEqual(
+      batch.details.agents.map((entry: { status: string }) => entry.status),
+      ["done"],
+    );
+    assert.equal(launches.length, 2);
+    assert.equal(launches[1].model, models["nan/slow"]);
+    assert.equal(launches[1].thinkingLevel, "max");
+  } finally {
+    delete (globalThis as any).__nablaPromptGate;
+    await session.stop();
+  }
+});
+
+test("a customized profile cannot acquire shell approval from a non-interactive child", async t => {
+  const dir = scratch(t);
+  writeGlobal(dir, [profile("review", { tools: ["read", "edit", "bash", "powershell"] })]);
+  writeFileSync(join(dir, "permissions.json"), JSON.stringify({mode:"write"}));
+  writeSessionOverride(dir, "write.jsonl", {disabled:false, profiles:[override("review", { effort:"low" })]});
+  const session = mount(dir, join(dir, "write.jsonl"));
+  try {
+    await session.run("run_agent", {agent:"review",task:"inert"});
+    assert.deepEqual(launches.at(-1).tools, ["read", "edit"]);
+  } finally { session.stop(); }
+});
+
+test("session_start/before_agent_start hide and restore only originally active delegation starts", async (t) => {
+  const dir = scratch(t);
+  writeGlobal(dir, [profile("review")]);
+  const original = ["read", "agent_status", "run_agent", "bash", "run_agents"];
+  const session = mount(dir, join(dir, "tools.jsonl"), { active: original });
+  try {
+    writeSessionOverride(dir, "tools.jsonl", { disabled: true, profiles: [] });
+    session.start();
+    assert.deepEqual(session.active, ["read", "agent_status", "bash"]);
+    assert.equal(session.setCalls.length, 1);
+    assert.ok(session.active!.includes("agent_status"), "controls stay visible");
+
+    writeSessionOverride(dir, "tools.jsonl", { disabled: false, profiles: [] });
+    session.before(session.active!.slice());
+    assert.deepEqual(session.active, original, "restore keeps the original order");
+    assert.equal(session.setCalls.length, 2);
+
+    // A session that never allowed run_agent/run_agents cannot get them enabled.
+    const restricted = mount(dir, join(dir, "limited.jsonl"), { active: ["read", "bash"] });
+    writeSessionOverride(dir, "limited.jsonl", { disabled: false, profiles: [] });
+    restricted.start();
+    restricted.before(restricted.active!.slice());
+    assert.deepEqual(restricted.active, ["read", "bash"]);
+    assert.equal(restricted.setCalls.length, 0);
+    await restricted.stop();
+
+    // Fallback when the mock only exposes before_agent_start selectedTools.
+    const fallback = mount(dir, join(dir, "fallback.jsonl"), { toolApi: false });
+    writeSessionOverride(dir, "fallback.jsonl", { disabled: true, profiles: [] });
+    const selected = ["read", "run_agent", "run_agents"];
+    fallback.before(selected);
+    assert.deepEqual(selected, ["read"]);
+    writeSessionOverride(dir, "fallback.jsonl", { disabled: false, profiles: [] });
+    fallback.before(selected);
+    assert.deepEqual(selected, ["read", "run_agent", "run_agents"]);
+  } finally {
+    await session.stop();
+  }
+});

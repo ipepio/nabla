@@ -14,6 +14,12 @@ export const OWN_TOOLS: readonly string[] = [
 ];
 
 /**
+ * The only tools a per-session restriction may hide: delegation starts, never
+ * the controls that inspect or stop children already running.
+ */
+const DELEGATION_START_TOOLS: readonly string[] = ["run_agent", "run_agents"];
+
+/**
  * S5: how many children one session may have running at the same time. The cap
  * is per parent session, not global: a child never delegates, so only the human's
  * chat can saturate it.
@@ -374,6 +380,81 @@ export function noProfilesText(): string {
     "No subagent profile is enabled for this session. Respect the session's " +
     "restrictions and Settings → Subagents. Do not retry through other tools."
   );
+}
+
+/**
+ * Keeps the two delegation-start tools out of the model's active tool list when
+ * this session's restrictions leave nothing to delegate to, and restores them
+ * only if this extension hid them and they were active originally. Never adds a
+ * tool the session did not already allow. Execution-time gating remains in the
+ * tools themselves; this is only the visible capability.
+ */
+export function registerSessionToolVisibility(pi: ExtensionAPI) {
+  let baseline: string[] | undefined;
+  const hiddenByUs = new Set<string>();
+
+  const nextActive = (active: string[], canDelegate: boolean): string[] | undefined => {
+    if (baseline === undefined) baseline = active.slice();
+    const next = active.slice();
+    let changed = false;
+    if (!canDelegate) {
+      for (const tool of DELEGATION_START_TOOLS) {
+        const index = next.indexOf(tool);
+        if (index >= 0) {
+          next.splice(index, 1);
+          hiddenByUs.add(tool);
+          changed = true;
+        }
+      }
+    } else {
+      const restore = DELEGATION_START_TOOLS.filter(
+        (tool) => hiddenByUs.has(tool) && baseline!.includes(tool) && !next.includes(tool),
+      );
+      for (const tool of restore) {
+        const originalIndex = baseline!.indexOf(tool);
+        let insertAt = next.length;
+        for (let index = originalIndex + 1; index < baseline!.length; index += 1) {
+          const following = next.indexOf(baseline![index]);
+          if (following >= 0) {
+            insertAt = following;
+            break;
+          }
+        }
+        next.splice(insertAt, 0, tool);
+        changed = true;
+      }
+      for (const tool of DELEGATION_START_TOOLS) hiddenByUs.delete(tool);
+    }
+    return changed ? next : undefined;
+  };
+
+  const sync = (
+    ctx: ExtensionContext,
+    event?: { systemPromptOptions?: { selectedTools?: string[] } },
+  ) => {
+    const canDelegate = loadProfiles(ctx).profiles.length > 0;
+    const getActiveTools = (pi as { getActiveTools?: () => string[] }).getActiveTools;
+    const setActiveTools = (pi as {
+      setActiveTools?: (names: string[]) => void;
+    }).setActiveTools;
+    if (typeof getActiveTools === "function" && typeof setActiveTools === "function") {
+      const next = nextActive(getActiveTools.call(pi), canDelegate);
+      if (next) setActiveTools.call(pi, next);
+      return;
+    }
+    const selected = event?.systemPromptOptions?.selectedTools;
+    if (Array.isArray(selected)) {
+      const next = nextActive(selected, canDelegate);
+      if (next) selected.splice(0, selected.length, ...next);
+    }
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    sync(ctx);
+  });
+  pi.on("before_agent_start", (event, ctx) => {
+    sync(ctx, event);
+  });
 }
 
 // ── the permission gate, applied to the allowlist (H1.1, H1.2, S5) ──────────

@@ -32,7 +32,8 @@
  * here, when the child's tool list is built: the profile's `tools` is
  * intersected with the human's permission mode, read from the same
  * `<NABLA_DATA_DIR>/permissions.json` projection `nabla-permissions.ts` reads, on
- * every run. In `read` mode the shell and file-writing tools are removed from
+ * every run. The child cannot confirm shell commands, so it only receives a
+ * shell under `yolo`. In `read` mode file-writing tools are also removed from
  * the list, and a tool that is not in the list does not exist for the child
  * (H1.2). The mode is read per child, so switching the chip affects the next
  * delegation without restarting anything.
@@ -55,12 +56,23 @@
  * with anything in it — even a list of profiles the human turned off — is
  * authoritative, and the defaults never reappear beside it.
  *
+ * PER-SESSION RESTRICTIONS are a second, narrower bound on top of that store:
+ * `<NABLA_DATA_DIR>/session-agents/<parent JSONL basename>.json`, or the path
+ * `NABLA_SESSION_AGENTS` when the host provides it. Read on every delegation and
+ * on `session_start`/`before_agent_start`, the file can only disable globally
+ * enabled profiles or replace a non-null model/effort; it never adds a profile or
+ * a tool. Absence inherits the global store; an unreadable or invalid file denies
+ * delegation. When nothing remains, the two delegation-start tools are hidden
+ * from the active tool list (restoring only what this extension hid and the
+ * session originally allowed); the tools also enforce the same gate when called,
+ * and existing children keep running.
+ *
  * WHETHER THIS EXTENSION EXISTS AT ALL is the host's decision, not ours (S3):
  * with the master switch off, or with a non-empty list where nothing is enabled,
  * the spawn never passes this file to `-e`, so `run_agent` does not exist for the
- * model. A session that is already running keeps what it started with — pi loads
- * an extension once and has no way to unload it — so the master switch is re-read
- * by the host at the next spawn and never here.
+ * model. Pi loads an extension only once, so a session started without it
+ * needs a fresh spawn to acquire it. Once loaded, both the global master and
+ * the per-chat restrictions are checked again before each new delegation.
  *
  * NO RECURSION (S5): our own five tool names — `run_agent`, `run_agents` and the
  * three helpers — are removed from every child's list, so a child can never
@@ -93,10 +105,12 @@ import { createRegistry } from "./subagents/registry.ts";
 import { registerSingle } from "./subagents/single.ts";
 import { registerBatch } from "./subagents/batch.ts";
 import { registerControls } from "./subagents/controls.ts";
+import { registerSessionToolVisibility } from "./subagents/profiles.ts";
 
 export default function nablaSubagents(pi: ExtensionAPI) {
   const registry = createRegistry(pi);
   registerSingle(pi, registry);
   registerBatch(pi, registry);
   registerControls(pi, registry);
+  registerSessionToolVisibility(pi);
 }
