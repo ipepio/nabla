@@ -529,6 +529,7 @@
   "chat.error.label": "Error",
   "chat.error.tag": "TURN_FAILED",
   "chat.loadingConversation": "Cargando la conversación…",
+  "chat.workspaceLoadError": "No se pudieron cargar las conversaciones de este espacio de trabajo.",
   "chat.noWorkspace": "ningún espacio",
   "chat.noWorkspaceHint": "No hay ningún espacio seleccionado: añade o elige uno en la barra lateral.",
   "chat.errors.noWorkspace": "Elige un espacio antes de enviar un mensaje.",

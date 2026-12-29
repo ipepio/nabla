@@ -71,6 +71,9 @@ const CommandPalette = defineAsyncComponent(
 );
 
 const sidebarRef = ref<{
+  openingWorkspaceId: number | null;
+  lookupFailed: boolean;
+  retrySessionLookup: () => void;
   openSettings: () => void;
   handleNewSession: () => Promise<void>;
 } | null>(null);
@@ -602,6 +605,9 @@ onBeforeUnmount(() => {
           </div>
           <ChatPanel
             v-show="!board"
+            :opening-workspace-id="sidebarRef?.openingWorkspaceId"
+            :lookup-failed="sidebarRef?.lookupFailed"
+            @retry-session-lookup="sidebarRef?.retrySessionLookup()"
             :workspace="activeWorkspace"
             :tools-open="toolsOpen"
             @toggle-tools="toggleDrawer"

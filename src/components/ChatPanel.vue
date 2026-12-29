@@ -71,6 +71,9 @@ const SubagentView = defineAsyncComponent(
 /** The drawer owns the workspace list; the active one arrives already chosen. */
 const props = defineProps<{
   workspace: WorkspaceInfo | null;
+  /** A row click is resolving the target, not creating a new session. */
+  openingWorkspaceId?: number | null;
+  lookupFailed?: boolean;
   /** Right tools drawer visibility (App.vue owns the state). */
   toolsOpen: boolean;
 }>();
@@ -78,6 +81,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "toggleTools"): void;
   (e: "openSearch"): void;
+  (e: "retrySessionLookup"): void;
 }>();
 
 /**
@@ -139,9 +143,22 @@ const panelError = computed({
   },
 });
 
-watch(pendingDocumentAgentRequest, async (req) => {
+const resolvingSession = computed(() => currentSession.value === null &&
+  props.workspace !== null && props.openingWorkspaceId === props.workspace.id);
+
+// A document action must not edit a hidden new-chat draft during a switch.
+// Defer only within the requested workspace, never to the next one visited.
+let deferredDocument: { id: number; workspaceId: number } | null = null;
+watch([pendingDocumentAgentRequest, resolvingSession, () => props.workspace?.id], async ([req, waiting, workspaceId]) => {
   if (!req) return;
+  const stale = deferredDocument?.id === req.id && deferredDocument.workspaceId !== workspaceId;
+  if (!stale && waiting && workspaceId !== undefined) {
+    deferredDocument = { id: req.id, workspaceId };
+    return;
+  }
+  deferredDocument = null;
   pendingDocumentAgentRequest.value = null;
+  if (stale) return;
   const key = draftKey.value;
   if (req.mode === "insert") {
     const existing = prompt.value.trim();
@@ -209,6 +226,7 @@ const {
 
 /** Compact 3-word session title for the topbar breadcrumb beside the workspace. */
 const sessionHeading = computed<string | null>(() => {
+  if (!currentSession.value) return null;
   const raw =
     activeSessionTitle.value?.trim() ||
     transcript.value.find((m) => m.role === "user")?.text.trim() ||
@@ -236,13 +254,14 @@ const {
   handleSelectModel,
 } = useChatModels(currentSession, panelError, images);
 
-/** S1: no turn has been rendered yet, so the empty state owns the panel. */
+/** S1: reserve the welcome screen for a genuinely empty conversation. */
 const isEmptyState = computed(() => {
   // S3: a session whose history is being read shows the conversation shell, so
   // the panel does not flash the brand empty state on the way in.
-  if (transcriptLoading.value) return false;
+  if (resolvingSession.value || transcriptLoading.value) return false;
   const current = buffer.value;
   if (current === null) return errorText.value === null;
+  if (current.busy || current.compacting || current.questions.length || current.queue.length) return false;
   return (
     current.transcript.length === 0 &&
     current.streamingText === "" &&
@@ -445,6 +464,7 @@ const nativeAcpNextPrompt = computed(() => {
 const nextPrompt = computed(() => aiNextPrompt.value || nativeAcpNextPrompt.value);
 
 async function handleSend() {
+  if (resolvingSession.value) return;
   // S3 (point 6 of the design): while a question holds the composer slot, absent
   // a picker there is no prompt to send — the slot is busy being the answer. A
   // typed question is answered from the same Enter that would otherwise send; the
@@ -501,7 +521,14 @@ onUnmounted(() => {
          opened from the sidebar must show even when the chat behind it has nothing
          painted yet — and it owns its whole surface: no composer, no queue, no
          picker, and no pi spawn path at all. -->
-    <SubagentView v-if="showsSubagentView" @back="handleCloseSubagent" />
+    <div v-if="resolvingSession" role="status" class="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+      <template v-if="lookupFailed">
+        {{ t('chat.workspaceLoadError') }}
+        <Button size="sm" variant="outline" @click="emit('retrySessionLookup')">{{ t('tools.files.retry') }}</Button>
+      </template>
+      <template v-else>{{ t('chat.loadingConversation') }}</template>
+    </div>
+    <SubagentView v-else-if="showsSubagentView" @back="handleCloseSubagent" />
 
     <!-- S1: no conversation yet — brand mark, chips and composer, no header. -->
     <ChatEmptyState

@@ -65,6 +65,7 @@ const UpdateDialog = defineAsyncComponent(
   () => import("@/components/UpdateDialog.vue"),
 );
 import SessionsList from "@/components/sidebar/SessionsList.vue";
+import { createWorkspaceSelection } from "@/components/sidebar/workspace-selection";
 import WorkspaceRow from "@/components/sidebar/WorkspaceRow.vue";
 import {
   applyPinnedOrder,
@@ -238,7 +239,23 @@ const isMac =
   /mac/i.test(navigator.platform || navigator.userAgent);
 const newSessionShortcut = isMac ? "⌘ N" : "Ctrl+N";
 
-defineExpose({ openSettings, handleNewSession });
+const selection = createWorkspaceSelection({
+  current: () => props.activeWorkspaceId,
+  focus: handleSelectWorkspace,
+  rows: sessionsFor,
+  // A pending count can include superseded reads. Give a new selection its
+  // own winning request; the expansion watcher skips it while it is in flight.
+  request: id => { void loadSessions(id); },
+});
+const { openingWorkspaceId, retrySessionLookup } = selection;
+const lookupFailed = computed(() => {
+  const id = openingWorkspaceId.value;
+  return id !== null && !sessionsLoadingFor(id) && sessionsErrors.value[id] !== undefined;
+});
+watch(() => props.activeWorkspaceId, id => {
+  if (id !== openingWorkspaceId.value) selection.cancel();
+});
+defineExpose({ openSettings, handleNewSession, openingWorkspaceId, lookupFailed, retrySessionLookup });
 // S6 (next unit): the ⋯ menu's edit item opens this read-only placeholder.
 const editOpen = ref(false);
 const editingWorkspace = ref<WorkspaceInfo | null>(null);
@@ -321,41 +338,19 @@ async function handleSelectWorkspace(workspace: WorkspaceInfo) {
  * when the workspace has no sessions yet, no session is selected so the chat
  * lands on the New Session screen.
  */
-async function openMostRecentSessionIfAny(workspace: WorkspaceInfo) {
-  const fetched = await loadSessions(workspace.id);
-  // Guard against collapsing, switching workspaces, or selecting a session mid-flight.
-  if (
-    fetched === null ||
-    props.activeWorkspaceId !== workspace.id ||
-    !isExpanded(workspace.id) ||
-    activeSession.value?.workspaceId === workspace.id
-  ) {
-    return;
-  }
-  const list = sessionsFor(workspace.id);
-  if (list.length === 0) return;
-  const target =
-    list.find((session) => liveIds.value.includes(String(session.id))) ??
-    list[0];
-  if (activeSession.value?.sessionId === String(target.id)) return;
-  await selectSession(target);
-}
-
-async function handleActivateWorkspace(workspace: WorkspaceInfo) {
+function handleActivateWorkspace(workspace: WorkspaceInfo) {
   if (consumeSuppressedActivation()) return;
   const switching = workspace.id !== props.activeWorkspaceId;
   if (switching) {
     if (!isExpanded(workspace.id)) {
       expandedIds.value = [...expandedIds.value, workspace.id];
     }
-    await handleSelectWorkspace(workspace);
-    await openMostRecentSessionIfAny(workspace);
+    selection.open(workspace);
     return;
   }
   toggleExpanded(workspace.id);
-  if (isExpanded(workspace.id) && activeSession.value?.workspaceId !== workspace.id) {
-    await openMostRecentSessionIfAny(workspace);
-  }
+  if (isExpanded(workspace.id)) selection.open(workspace);
+  else selection.cancel();
 }
 
 function isExpanded(workspaceId: number): boolean {
@@ -486,9 +481,11 @@ async function loadSessions(workspaceId: number): Promise<SessionSummary[] | nul
       delete settledErrors[workspaceId];
       sessionsErrors.value = settledErrors;
     }
+    if (openingWorkspaceId.value === workspaceId) selection.loaded(workspaceId, sessionsFor(workspaceId));
     return list;
   } catch (cause) {
     if (!isLatestSessionRequest(workspaceId, sequence)) return null;
+    selection.loaded(workspaceId, null);
     if (!isExpanded(workspaceId)) return null;
     sessionsErrors.value = {
       ...sessionsErrors.value,
@@ -516,6 +513,7 @@ function syncSessions(ids: number[], previous: number[] = []) {
   }
   // Collapsed rows drop their cache so a later expand cannot show a stale list.
   const keep = new Set(ids);
+  if (openingWorkspaceId.value !== null && !keep.has(openingWorkspaceId.value)) selection.cancel();
   sessionsByWorkspace.value = Object.fromEntries(
     Object.entries(sessionsByWorkspace.value).filter(([key]) => keep.has(Number(key))),
   );
@@ -575,14 +573,19 @@ watch(sessionGeneration, applySessionRefresh);
 async function handleNewSession() {
   const workspace = workspaces.value.find((w) => w.id === props.activeWorkspaceId);
   if (workspace === undefined || creating.value) return;
+  selection.cancel();
   emit("showChat");
   creating.value = true;
   workspaceError.value = null;
   try {
     // Same usage signal the selection path records; the list itself is not
     // re-sorted under the pointer here, only on the next select or add.
-    await touchWorkspace(workspace.id);
-    await newSession(workspace.id);
+    // Capture the selection at the click, not after a slow usage write. A
+    // later navigation must win even if both destinations have no session.
+    void touchWorkspace(workspace.id).catch(cause => {
+      if (props.activeWorkspaceId === workspace.id) workspaceError.value = commandErrorMessage(cause);
+    });
+    await newSession(workspace.id, () => props.activeWorkspaceId === workspace.id);
     // S5: open the row so the session it just created is visible.
     if (!isExpanded(workspace.id)) {
       expandedIds.value = [...expandedIds.value, workspace.id];
@@ -602,15 +605,9 @@ async function handleNewSession() {
  * transcript from pi's file. Any session that was running before keeps running
  * (S4): this path never stops anything.
  */
-async function handleOpenSession(
-  workspace: WorkspaceInfo,
-  session: SessionSummary,
-) {
+function handleOpenSession(workspace: WorkspaceInfo, session: SessionSummary) {
   emit("showChat");
-  if (workspace.id !== props.activeWorkspaceId) {
-    await handleSelectWorkspace(workspace);
-  }
-  await selectSession(session);
+  selection.open(workspace, session);
 }
 
 /** S3: pin/unpin one row; the refreshed server list is the source of truth. */
@@ -874,20 +871,14 @@ async function handleRenameSession(
  * a child must not be a spawn path. When the parent is not live the view still opens
  * and the back control returns to whatever chat is on screen.
  */
-async function handleOpenSubagent(
+function handleOpenSubagent(
   workspace: WorkspaceInfo,
   opened: { child: SubagentSession; parent: SessionSummary },
 ) {
   const parent = opened.parent;
   const child = opened.child;
-  if (workspace.id !== props.activeWorkspaceId) {
-    const selectedId = activeSession.value?.sessionId;
-    await handleSelectWorkspace(workspace);
-    if (
-      props.activeWorkspaceId !== workspace.id ||
-      activeSession.value?.sessionId !== selectedId
-    ) return;
-  }
+  selection.cancel();
+  if (workspace.id !== props.activeWorkspaceId) void handleSelectWorkspace(workspace);
   const parentId = String(parent.id);
   if (activeSession.value?.sessionId !== parentId && liveIds.value.includes(parentId)) {
     // Selection lands synchronously. Do not wait for transcript loading before
@@ -1159,6 +1150,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  selection.cancel();
   sidebarDisposed = true;
   stopPinnedDrag();
   if (suppressActivateTimer !== null) {
@@ -1411,7 +1403,7 @@ onUnmounted(() => {
               v-if="isExpanded(workspace.id) || taskWaiting?.[workspace.id]"
               type="button"
               class="flex w-full items-center gap-2 rounded-md py-1.5 pr-3 pl-6 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
-              @click="emit('tasks', workspace)"
+              @click="selection.cancel(); emit('tasks', workspace)"
             >
               <CalendarClockIcon class="size-3.5" />
               {{ locale === 'es' ? 'Tareas' : 'Tasks' }}

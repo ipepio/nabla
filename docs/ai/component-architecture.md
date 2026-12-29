@@ -296,6 +296,8 @@ that make it safe to have a live auth window sitting next to the agent's page ar
 
 ## Chat navigation during prompt acceptance
 
+`sidebar/workspace-selection.ts` binds an explicit session or a cached live row in the same Vue tick as the workspace selection. Recording recency (`touch_workspace`) runs independently. Without a known live row, only the newest expanded-workspace index can complete automatic selection. Until then `ChatPanel.vue` shows a loading status instead of a new-session composer. An empty index still opens the welcome screen. The panel never borrows another workspace’s title or buffer.
+
 `ChatPanel.vue` survives session switches. Submission state, late send errors and attachment reads
 belong to the originating draft key, not the panel. `use-prompt-draft.ts` flushes pending keystrokes
 before restoring the destination (including a blank draft); restoration is not an edit. A first send

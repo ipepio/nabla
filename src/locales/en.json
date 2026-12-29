@@ -529,6 +529,7 @@
   "chat.error.label": "Error",
   "chat.error.tag": "TURN_FAILED",
   "chat.loadingConversation": "Loading conversation…",
+  "chat.workspaceLoadError": "Could not load the conversations in this workspace.",
   "chat.noWorkspace": "no workspace",
   "chat.noWorkspaceHint": "No workspace selected — add or pick one in the sidebar.",
   "chat.errors.noWorkspace": "Select a workspace before sending a prompt.",

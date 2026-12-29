@@ -79,6 +79,118 @@ function mountPanel(workspaceId: number) {
   return { panel, props, data, unmount: () => app.unmount() };
 }
 
+test('workspace lookup and running turns never paint the new-session welcome', async t => {
+  store.clearSession();
+  stub.setSessionPreview(null);
+  stub.setSessionTranscript([]);
+  stub.setLiveSessionIds(['88001','88002']);
+  await store.selectSession({id:88001,workspaceId:81,title:'Previous'});
+  const {panel,props,unmount}=mountPanel(81);
+  t.after(unmount);
+  props.workspace.id=82;
+  props.openingWorkspaceId=82;
+  await nextTick();
+  assert.equal(panel.isEmptyState.value,false,'workspace index is still resolving');
+  assert.equal(panel.currentSession.value,null,'do not borrow the previous chat');
+  assert.equal(panel.sessionHeading.value,null);
+  props.openingWorkspaceId=null;
+  assert.equal(panel.isEmptyState.value,true,'an actually empty workspace still offers a new chat');
+  stub.emitAgentEvent('88002',{type:'agent_start'});
+  await store.selectSession({id:88002,workspaceId:82,title:'Live'});
+  assert.equal(panel.agentWorking.value,true);
+  assert.equal(panel.isEmptyState.value,false,'the agent is active before its first text delta');
+  stub.emitAgentEvent('88002',{type:'agent_end',messages:[]});
+});
+
+test('a pending lookup cannot overwrite a draft or send a document to a different workspace', async t => {
+  const {pendingDocumentAgentRequest}=await import('../src/lib/agent-selection.ts');
+  store.clearSession();
+  stub.resetSentPrompts();
+  const {panel,props,unmount}=mountPanel(85);
+  t.after(unmount);
+  props.openingWorkspaceId=85;
+  panel.prompt.value='Personal draft';
+  pendingDocumentAgentRequest.value={id:1,mode:'send',prompt:'Document excerpt'};
+  await nextTick();
+  assert.equal(panel.prompt.value,'Personal draft');
+  props.workspace.id=86;
+  props.openingWorkspaceId=null;
+  await nextTick();
+  assert.deepEqual(stub.sentPrompts(),[]);
+  assert.equal(pendingDocumentAgentRequest.value,null);
+});
+
+test('a clicked chat and a cached live chat bind before slow workspace bookkeeping', async t => {
+  const { createWorkspaceSelection }=await import('../src/components/sidebar/workspace-selection.ts');
+  const {panel,props,unmount}=mountPanel(91);
+  t.after(unmount);
+  const slow=Promise.withResolvers<void>();
+  const live={id:99002,workspaceId:92,title:'Live'};
+  const newer={id:99003,workspaceId:92,title:'Idle'};
+  const other={id:99001,workspaceId:91,title:'Other'};
+  stub.setLiveSessionIds(['99001','99002']);
+  stub.setSessionPreview(null);stub.setSessionTranscript([]);
+  await store.selectSession(other);
+  const loads:number[]=[];
+  const nav=createWorkspaceSelection({
+    current:()=>props.workspace.id,
+    focus:async w=>{props.workspace.id=w.id;await slow.promise;},
+    rows:id=>id===92?[newer,live]:[],
+    request:id=>loads.push(id),
+  });
+  nav.open({id:92},live);
+  assert.equal(panel.currentSession.value?.sessionId,'99002');
+  nav.open({id:91},other);
+  assert.equal(panel.currentSession.value?.sessionId,'99001');
+  nav.open({id:92});
+  assert.equal(panel.currentSession.value?.sessionId,'99002','prefer the cached live row');
+  assert.deepEqual(loads,[]);
+  nav.open({id:93});
+  assert.equal(nav.openingWorkspaceId.value,93);
+  nav.open({id:94});
+  nav.loaded(93,[{id:99005,workspaceId:93}]);
+  assert.equal(nav.openingWorkspaceId.value,94,'stale response cannot clear a newer selection');
+  nav.open({id:91},other);
+  nav.loaded(94,[{id:99006,workspaceId:94}]);
+  slow.resolve();await nextTick();
+  assert.equal(panel.currentSession.value?.sessionId,'99001','late results never steal selection');
+  assert.equal(nav.openingWorkspaceId.value,null);
+  nav.open({id:95});nav.loaded(95,[]);
+  assert.equal(nav.openingWorkspaceId.value,null);
+  assert.equal(panel.isEmptyState.value,true);
+  assert.deepEqual(loads,[93,94,95]);
+});
+
+test('a cold workspace prefers a live session and respects collapse or a later explicit choice', async t => {
+  const {createWorkspaceSelection}=await import('../src/components/sidebar/workspace-selection.ts');
+  const {panel,props,unmount}=mountPanel(101);
+  t.after(unmount);
+  const first={id:10101,workspaceId:101,title:'Source'};
+  const recent={id:10201,workspaceId:102,title:'Newest'};
+  const running={id:10202,workspaceId:102,title:'Active'};
+  stub.setLiveSessionIds(['10101','10202']);
+  stub.setSessionPreview(null);stub.setSessionTranscript([]);
+  await store.selectSession(first);
+  const nav=createWorkspaceSelection({
+    current:()=>props.workspace.id,
+    focus:w=>{props.workspace.id=w.id;}, rows:()=>[], request:()=>{},
+  });
+  nav.open({id:102});
+  nav.cancel();
+  nav.loaded(102,[recent,running]);
+  assert.equal(store.activeSession.value?.sessionId,'10101');
+  nav.open({id:102});
+  nav.loaded(102,null);
+  assert.equal(nav.openingWorkspaceId.value,102, 'a failed index is not an empty workspace');
+  nav.loaded(102,[recent,running]);
+  assert.equal(panel.currentSession.value?.sessionId,'10202');
+  assert.equal(nav.openingWorkspaceId.value,null);
+  nav.open({id:101});
+  nav.open({id:102},running);
+  nav.loaded(101,[first]);
+  assert.equal(panel.currentSession.value?.sessionId,'10202');
+});
+
 test("a pending Pi prompt neither populates nor blocks another chat", async (t) => {
   stub.setLiveSessionIds(["4", "1828"]);
   const first = Promise.withResolvers<void>();
