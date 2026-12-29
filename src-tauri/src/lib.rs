@@ -461,6 +461,8 @@ pub fn run() {
             // can delegate at all.
             commands::get_agents_config,
             commands::save_agents_config,
+            commands::session_agents::get_session_agents,
+            commands::session_agents::save_session_agents,
             // S1/S2 of `permission-modes.md`: the chat header's chip reads and
             // writes the mode, and a write reaches a live session through the
             // projection file the loaded gate reads on every tool call.

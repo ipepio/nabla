@@ -18,6 +18,8 @@ import type {
   AgentDrawerTarget,
   AgentDrawerToolEvent,
   AgentsConfig,
+  SessionAgentOverrides,
+  SessionAgents,
   DocumentRead,
   AppSettings,
   CustomAcpAgentDraft,
@@ -1255,6 +1257,14 @@ export function getAgentsConfig(): Promise<AgentsConfig> {
  */
 export function saveAgentsConfig(config: AgentsConfig): Promise<AgentsConfig> {
   return invoke<AgentsConfig>("save_agents_config", { config });
+}
+
+export function getSessionAgents(workspaceId: number, sessionId: number): Promise<SessionAgents> {
+  return invoke('get_session_agents', { workspaceId, sessionId });
+}
+
+export function saveSessionAgents(workspaceId: number, sessionId: number, overrides: SessionAgentOverrides): Promise<SessionAgents> {
+  return invoke('save_session_agents', { workspaceId, sessionId, overrides });
 }
 
 /**

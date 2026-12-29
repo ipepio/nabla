@@ -792,6 +792,23 @@ export interface AgentsConfig {
   profiles: AgentProfile[];
 }
 
+/** Sparse per-chat restrictions. Only the global file can grant tools or roles. */
+export interface SessionProfileOverride {
+  name: string;
+  disabled: boolean;
+  model: string | null;
+  effort: ThinkingLevel | null;
+}
+export interface SessionAgentOverrides {
+  disabled: boolean;
+  profiles: SessionProfileOverride[];
+}
+export interface SessionAgents {
+  global: AgentsConfig;
+  overrides: SessionAgentOverrides;
+  invalid: boolean;
+}
+
 /**
  * One message of the preview the app keeps for a session: the newest turns as it
  * last streamed them, so opening a session paints before pi boots. Mirrors

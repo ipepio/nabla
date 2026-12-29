@@ -136,6 +136,7 @@ pub(crate) mod requests;
 pub(crate) mod tasks;
 pub(crate) use recall::clear_stale_recall;
 mod providers_api;
+pub(crate) mod session_agents;
 mod session_index;
 mod session_info;
 mod skills;
