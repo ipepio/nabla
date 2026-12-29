@@ -17,7 +17,7 @@ export interface CompactionModelGroup {
 
 /** Compact window label, e.g. `272k` or `1M`; empty when unknown. */
 export function formatContextWindow(tokens: number | null): string {
-  if (tokens === null || tokens <= 0) return "";
+  if (tokens == null || tokens <= 0) return "";
   if (tokens >= 1_000_000) {
     const millions = tokens / 1_000_000;
     return `${Number.isInteger(millions) ? millions : millions.toFixed(1).replace(/\.0$/, "")}M`;
@@ -34,8 +34,12 @@ export function formatContextWindow(tokens: number | null): string {
 export function compactionModelGroups(
   providers: readonly ProviderModels[],
 ): CompactionModelGroup[] {
+  return visibleModelGroups(providers.filter(entry => !entry.provider.startsWith('acp:')));
+}
+
+/** The same enabled, non-hidden catalogue for a destination (Pi or ACP). */
+export function visibleModelGroups(providers: readonly ProviderModels[]): CompactionModelGroup[] {
   return providers
-    .filter((entry) => !entry.provider.startsWith("acp:"))
     .map((entry) => ({
       provider: entry.provider,
       name: entry.name.trim() === "" ? entry.provider : entry.name,

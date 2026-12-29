@@ -306,6 +306,34 @@ export interface SessionSummary {
   parentSessionId: number | null;
 }
 
+/** A local projection of a single, revision-checked Pi/ACP transcript. */
+export interface ForkMessage {
+  role: 'user' | 'assistant' | 'checkpoint';
+  text: string;
+}
+export interface ForkPreview {
+  revision: string;
+  snapshot: { messages: ForkMessage[]; sourceChars: number; truncated: boolean };
+  model: { provider: string; model: string } | null;
+}
+export interface ForkDraft {
+  workspaceId: number;
+  sourceId: number;
+  revision: string;
+  provider: string;
+  modelId: string;
+  title: string;
+  summary: string;
+}
+export interface ForkSummaryRequest extends Omit<ForkDraft, 'title' | 'summary'> {
+  text: string;
+  language: 'es' | 'en';
+}
+export interface ForkOrigin {
+  source: SessionSummary | null;
+  summary: string;
+}
+
 /** Task schedules use local calendar anchors; all run instants are UTC epoch seconds. */
 export interface TaskSchedule {
   kind: "once" | "interval" | "daily" | "weekdays" | "weekly" | "monthly";

@@ -2,6 +2,8 @@
 // one sanitized chat message, parses EN/ES schedules with zone-local next runs,
 // and refuses to invent ambiguous schedules. Always produces `automatic: false`.
 import type { TaskDraft, TaskSchedule, TranscriptMessage } from "@/contracts/types";
+import { isApprovalOrControlMessage, redactSecrets, sanitizeConversationText } from "../../lib/conversation-safety.ts";
+export { isApprovalOrControlMessage, redactSecrets, sanitizeConversationText };
 import {
   DEFAULT_INTERVAL_MINUTES,
   defaultTaskDraft,
@@ -50,22 +52,6 @@ export interface TaskProposalResult {
   secretsRedacted: boolean;
 }
 
-const SECRET_RULES: ReadonlyArray<[RegExp, string]> = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED]"],
-  [/\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED]"],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]"],
-  [/(\b(?:Authorization\s*:\s*)?(?:Bearer|Basic)\s+)((?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,})/gi, "$1[REDACTED]"],
-  [/(\bhttps?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, "$1[REDACTED]@"],
-  [/(\b[A-Z0-9_]*(?:api[_-]?key|secret|token|password|passwd|pwd|private[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?token|cookie)\b\s*[:=]\s*["']?)((?!\[REDACTED\])[^\s"',;}{]{4,})(["']?)/gi, "$1[REDACTED]$3"],
-];
-
-const HIDDEN_BLOCK_RE =
-  /<(thinking|think|reasoning|system|system-reminder|tool_call|tool_use|tool_result|approval|permission)\b[^>]*>[\s\S]*?<\/\1>/gi;
-const CONTROL_LINE_RE =
-  /^\s*(?:\[(?:system|tool|thinking|reasoning|approval|permission|request)\]|(?:system|tool|thinking|approval|permission)\s*:)/i;
-const APPROVAL_JSON_RE = /"(?:extension_ui_request|requestId|confirmed)"\s*:/i;
-const APPROVAL_ONLY_RE =
-  /^(?:approve[ds]?|allow(?:\s+once|\s+this)?|permit(?:ir)?(?:\s+una\s+vez)?|confirm(?:ed|ado)?|den(?:y|ied)|denegado|cancel(?:led|ed|ado)?|grant(?:ed)?|permission\s+granted|ok(?:ay)?(?:,?\s*(?:run|proceed|go\s+ahead|do\s+it|allow))?|yes(?:,?\s*(?:run|proceed|go\s+ahead|allow|approve|confirm))?|s[ií](?:,?\s*(?:ejecuta|contin[uú]a|permite|aprueba|confirma))?|go\s+ahead|proceed|adelante)[.!?\s]*$/i;
 const DEICTIC_ONLY_RE =
   /^(?:please\s+|por\s+favor\s+)?(?:do|run|repeat|schedule|execute|haz|hacer|ejecuta|programa|repite)(?:\s+(?:this|that|it|esto|eso|lo))?[,.\s]*$/i;
 
@@ -106,38 +92,6 @@ const VAGUE_SCHEDULE_RE =
   /\b(?:morning|afternoon|evening|night|later|soon|sometime|periodically|regularly|frequently|every\s+now\s+and\s+then|(?:por|en)\s+la\s+(?:ma[nñ]ana|tarde|noche)|luego|m[aá]s\s+tarde|pronto|peri[oó]dicamente|regularmente|de\s+vez\s+en\s+cuando)\b/i;
 const ISO_DATE_RE = /\b(?:on\s+|el\s+)?(\d{4})-(\d{2})-(\d{2})\b/i;
 const ZONE_TOKEN_RE = /\b(?:(?:in|en)\s+)?(UTC|[A-Z][A-Za-z_]+(?:\/[A-Za-z0-9_+-]+){1,2})\b/g;
-
-/** Redacts common API keys, tokens, credentials and private keys from text. */
-export function redactSecrets(text: string): { text: string; redacted: boolean } {
-  let out = text;
-  let redacted = false;
-  for (const [pattern, replacement] of SECRET_RULES) {
-    const next = out.replace(pattern, replacement);
-    if (next !== out) {
-      redacted = true;
-      out = next;
-    }
-  }
-  return { text: out, redacted };
-}
-
-/** Strips hidden thinking/system/tool blocks and redacts secrets. */
-export function sanitizeConversationText(raw: string): { text: string; redacted: boolean } {
-  const filtered = raw
-    .replace(HIDDEN_BLOCK_RE, "")
-    .split(/\r?\n/)
-    .filter((line) => !CONTROL_LINE_RE.test(line))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return redactSecrets(filtered);
-}
-
-/** Rejects one-time approval, confirmation or UI-request turns. */
-export function isApprovalOrControlMessage(text: string): boolean {
-  const trimmed = text.trim();
-  return trimmed === "" || APPROVAL_JSON_RE.test(trimmed) || APPROVAL_ONLY_RE.test(trimmed);
-}
 
 /** Extracts bounded selectable user/assistant messages (newest first). */
 export function extractSelectableMessages(
