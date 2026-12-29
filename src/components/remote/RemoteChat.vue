@@ -43,8 +43,9 @@ const thread=ref<HTMLElement|null>(null);
 const mobileThread=phone ? useMobileThread(thread,load) : undefined;
 if(mobileThread) watch(draft,mobileThread.fit,{flush:'post'});
 const question=computed(()=>state.value?.questions[0]);
-const busy=computed(()=>phone ? phoneBusy(state.value) : Boolean(state.value?.busy||state.value?.status==='running'||state.value?.status==='spawning'));
-const enabled=computed(()=>props.control && !submitting.value && !!state.value && !error.value && (!phone || fresh.value));
+// RuntimeStatus::Running is also used for metadata calls on idle sessions.
+const busy=computed(()=>phoneBusy(state.value));
+const enabled=computed(()=>props.control && !submitting.value && !!state.value && !error.value && fresh.value);
 watch(()=>question.value?.id,()=>{answer.value='';});
 watch([text,messages,thinking],async()=>{
   const el=thread.value;
@@ -286,7 +287,7 @@ function effort(e:Event){
     <template v-if="control">
       <Button v-if="busy" variant="outline" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.stop',target))"><SquareIcon/>{{t('remote.stop')}}</Button>
       <Button v-else-if="state?.status==='stopped'" variant="outline" :disabled="!enabled" @click="act(()=>remoteCall(peerId,'sessions.open',target))">{{t('remote.open')}}</Button>
-      <QuestionPrompt v-if="question" :key="question.id" v-model="answer" :question="question" :busy="!enabled" :max-width="720" :position="1" :total="1" @answer="reply" @cancel="reply({cancelled:true})" />
+      <QuestionPrompt v-if="question && fresh" :key="question.id" v-model="answer" :question="question" :busy="!enabled" :max-width="720" :position="1" :total="1" @answer="reply" @cancel="reply({cancelled:true})" />
       <form v-else class="flex flex-wrap items-end gap-2 rounded-xl border p-2" @submit.prevent="submit">
         <button v-if="image" class="w-full text-start text-xs" type="button" @click="image=null">{{image.mimeType}} ×</button>
         <label :title="t('remote.image')" class="cursor-pointer rounded-lg p-2 hover:bg-muted focus-within:ring"><PaperclipIcon class="size-5"/><input type="file" class="sr-only" :aria-label="t('remote.image')" accept="image/png,image/jpeg,image/webp,image/gif" @change="pick" /></label>

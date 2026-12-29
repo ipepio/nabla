@@ -39,8 +39,9 @@ registerHooks({
 const {useRemoteChat}=await import('../src/components/remote/use-remote-chat.ts');
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
-test('stale controls stay inert across reconnect and a scope change until the current read completes',async()=>{
-  const props=reactive({mobile:true,online:true,control:true,foreground:1,peerId:'p',target:{workspaceId:1,sessionId:2}});
+for (const mobile of [true,false]) test(`${mobile ? 'mobile' : 'desktop'}: stale controls stay inert across reconnect and a scope change until the current read completes`,async()=>{
+  hold=null;
+  const props=reactive({mobile,online:true,control:true,foreground:1,peerId:'p',target:{workspaceId:1,sessionId:2}});
   const chat=useRemoteChat(props);
   await mount();
   try {
