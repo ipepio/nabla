@@ -41,7 +41,7 @@ export function registerControls(pi: ExtensionAPI, registry: Registry) {
       rememberParent(parent);
       // S3: with nothing enabled there is no profile to list and no run to
       // describe, so the honest answer is the one that points at Settings.
-      const store = loadProfiles();
+      const store = loadProfiles(ctx);
       if (children.length === 0) {
         return {
           content: [

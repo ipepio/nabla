@@ -246,7 +246,7 @@ function planBatch(ctx: ExtensionContext, raw: unknown, registry: Registry) {
     };
   }
 
-  const store = loadProfiles();
+  const store = loadProfiles(ctx);
   if (store.profiles.length === 0) {
     return {
       content: [{ type: "text" as const, text: noProfilesText() }],

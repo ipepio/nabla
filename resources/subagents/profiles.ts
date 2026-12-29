@@ -1,6 +1,6 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { type SessionModel, type AgentProfile, type ProfileStore } from "./types.ts";
 import { dataDir } from "./manifest.ts";
 
@@ -48,6 +48,184 @@ const EFFORTS: readonly string[] = [
  */
 const DEFAULTS_FILE = "agent-profile-defaults.json";
 
+type SessionContext = {
+  sessionManager?: { getSessionFile?: () => string | undefined };
+};
+
+interface SessionProfileOverride {
+  name: string;
+  disabled: boolean;
+  model: string | null;
+  effort: string | null;
+}
+
+interface SessionAgentsConfig {
+  disabled: boolean;
+  profiles: SessionProfileOverride[];
+}
+
+type SessionAgentsRead =
+  | { status: "absent" }
+  | { status: "invalid" }
+  | { status: "valid"; config: SessionAgentsConfig };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(value);
+  return (
+    actual.length === keys.length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+  );
+}
+
+/** One session model override: null inherits, otherwise a real provider/model. */
+function validateSessionModel(
+  value: unknown,
+): { ok: true; value: string | null } | { ok: false } {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== "string") return { ok: false };
+  const model = value.trim();
+  if (model === "" || /\s/.test(model)) return { ok: false };
+  const slash = model.indexOf("/");
+  if (slash <= 0 || slash === model.length - 1) return { ok: false };
+  const provider = model.slice(0, slash);
+  const id = model.slice(slash + 1);
+  if (provider === "" || id === "") return { ok: false };
+  // ACP runtimes are not pi child sessions and can never be a subagent model.
+  if (provider.toLowerCase().startsWith("acp:")) return { ok: false };
+  return { ok: true, value: model };
+}
+
+/** One session effort override: null inherits, otherwise one of pi's levels. */
+function validateSessionEffort(
+  value: unknown,
+): { ok: true; value: string | null } | { ok: false } {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== "string") return { ok: false };
+  const effort = value.trim().toLowerCase();
+  if (!EFFORTS.includes(effort)) return { ok: false };
+  return { ok: true, value: effort };
+}
+
+function parseSessionAgents(parsed: unknown): SessionAgentsConfig | undefined {
+  if (!isRecord(parsed) || !hasExactKeys(parsed, ["disabled", "profiles"])) {
+    return undefined;
+  }
+  if (typeof parsed.disabled !== "boolean" || !Array.isArray(parsed.profiles)) {
+    return undefined;
+  }
+  const profiles: SessionProfileOverride[] = [];
+  const names = new Set<string>();
+  for (const raw of parsed.profiles) {
+    if (
+      !isRecord(raw) ||
+      !hasExactKeys(raw, ["name", "disabled", "model", "effort"])
+    ) {
+      return undefined;
+    }
+    if (
+      typeof raw.name !== "string" ||
+      raw.name.trim() === "" ||
+      typeof raw.disabled !== "boolean"
+    ) {
+      return undefined;
+    }
+    const name = raw.name.trim().toLowerCase();
+    if (names.has(name)) return undefined;
+    names.add(name);
+    const model = validateSessionModel(raw.model);
+    if (!model.ok) return undefined;
+    const effort = validateSessionEffort(raw.effort);
+    if (!effort.ok) return undefined;
+    profiles.push({
+      name: raw.name.trim(),
+      disabled: raw.disabled,
+      model: model.value,
+      effort: effort.value,
+    });
+  }
+  return { disabled: parsed.disabled, profiles };
+}
+
+/**
+ * Reads the optional per-session restriction file. Precedence is the explicit
+ * `NABLA_SESSION_AGENTS` path from the host, then the fallback derived from the
+ * session's own JSONL name (`<data dir>/session-agents/<name>.json`) for tests.
+ * A missing file is inherit; any read error or invalid body denies delegation.
+ */
+function readSessionAgents(ctx: SessionContext | undefined): SessionAgentsRead {
+  let path: string | undefined;
+  const fromEnv = process.env.NABLA_SESSION_AGENTS;
+  if (typeof fromEnv === "string" && fromEnv.trim() !== "") {
+    path = fromEnv;
+  } else {
+    const dir = dataDir();
+    if (!dir) return { status: "absent" };
+    const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+    if (typeof sessionFile !== "string" || sessionFile.trim() === "") {
+      return { status: "absent" };
+    }
+    const name = basename(sessionFile);
+    if (name === "" || name === "." || name === "..") return { status: "absent" };
+    path = join(dir, "session-agents", `${name}.json`);
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as { code?: unknown } | undefined)?.code === "ENOENT") {
+      return { status: "absent" };
+    }
+    return { status: "invalid" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "invalid" };
+  }
+  const config = parseSessionAgents(parsed);
+  return config ? { status: "valid", config } : { status: "invalid" };
+}
+
+/**
+ * Applies the session's restrictions to the globally enabled profiles. The
+ * global store is the absolute ceiling: this can only disable, never add a
+ * profile or a tool, and a non-null model/effort replaces the profile's own
+ * value before the usual run-time resolution. An all-disabled result stays
+ * empty; the built-in defaults are never reintroduced here.
+ */
+function applySessionAgents(
+  profiles: AgentProfile[],
+  session: SessionAgentsRead,
+): AgentProfile[] {
+  if (session.status === "absent") return profiles;
+  if (session.status === "invalid") return [];
+  if (session.config.disabled) return [];
+  const overrides = new Map<string, SessionProfileOverride>();
+  for (const entry of session.config.profiles) {
+    overrides.set(entry.name.trim().toLowerCase(), entry);
+  }
+  const allowed: AgentProfile[] = [];
+  for (const profile of profiles) {
+    const override = overrides.get(profile.name.trim().toLowerCase());
+    if (!override) {
+      allowed.push(profile);
+      continue;
+    }
+    if (override.disabled) continue;
+    allowed.push({
+      ...profile,
+      model: override.model !== null ? override.model : profile.model,
+      effort: override.effort !== null ? override.effort : profile.effort,
+    });
+  }
+  return allowed;
+}
+
 /**
  * Reads `<NABLA_DATA_DIR>/agents.json` — the one file Settings → Subagents writes
  * — and answers the profiles this session may actually use.
@@ -57,8 +235,11 @@ const DEFAULTS_FILE = "agent-profile-defaults.json";
  * body that does not parse is an empty store, never an exception: the tools then
  * answer honestly that there is nothing to delegate to (S3), which is what a
  * fresh install with the master switch off looks like.
+ *
+ * The master switch and the globally enabled profiles are the absolute upper
+ * bound; the optional per-session file can only narrow them further.
  */
-export function loadProfiles(): ProfileStore {
+export function loadProfiles(ctx?: SessionContext): ProfileStore {
   const dir = dataDir();
   if (!dir) return { profiles: [] };
   let raw: string;
@@ -80,26 +261,25 @@ export function loadProfiles(): ProfileStore {
     profiles?: unknown;
   };
   const entries: unknown[] = Array.isArray(config.profiles) ? config.profiles : [];
-  const profiles: AgentProfile[] = [];
-  for (const entry of entries) {
-    const profile = normalizeProfile(entry);
-    // S3: a profile nobody enabled is not offered, and the host already decided
-    // whether this extension exists at all.
-    if (profile && profile.enabled) profiles.push(profile);
-  }
   const defaultModel =
     typeof config.modelDefault === "string" && config.modelDefault.trim() !== ""
       ? config.modelDefault.trim()
       : undefined;
+  // The master switch is the first absolute bound, read fresh on every call.
+  if (config.enabled !== true) return { profiles: [] };
   // S1 of `agent-profiles-defaults.md`: no profile stored AND the master switch on
   // is the built-in templates, enabled. The empty LIST is the whole condition: a
   // list with anything in it is what the human wrote — including a list of
   // profiles they turned off on purpose, which must stay off — so the defaults
   // never inject themselves beside it.
-  if (entries.length === 0 && config.enabled === true) {
-    return { defaultModel, profiles: builtInProfiles(dir) };
-  }
-  return { defaultModel, profiles };
+  const base: AgentProfile[] =
+    entries.length === 0
+      ? builtInProfiles(dir)
+      : entries
+          .map(normalizeProfile)
+          .filter((profile): profile is AgentProfile => Boolean(profile?.enabled));
+  const session = readSessionAgents(ctx);
+  return { defaultModel, profiles: applySessionAgents(base, session) };
 }
 
 /**
@@ -191,9 +371,8 @@ export function describeProfiles(profiles: AgentProfile[]): string {
  */
 export function noProfilesText(): string {
   return (
-    "No subagent profile is enabled, so there is nothing to delegate to. Turn on " +
-    "the profiles you want in Settings → Subagents (and the master switch, if it " +
-    "is off), then try again."
+    "No subagent profile is enabled for this session. Respect the session's " +
+    "restrictions and Settings → Subagents. Do not retry through other tools."
   );
 }
 
@@ -227,7 +406,9 @@ function currentMode(): "read" | "write" | "yolo" {
  * so spawning it would be a lie.
  */
 function childAllowlist(definition: AgentProfile): string[] {
-  const blocked = currentMode() === "read" ? [...SHELL_TOOLS, ...FILE_TOOLS] : [];
+  // An autonomous child cannot ask for the shell approval required in write mode.
+  const mode = currentMode();
+  const blocked = mode === "read" ? [...SHELL_TOOLS, ...FILE_TOOLS] : mode === "write" ? SHELL_TOOLS : [];
   return definition.tools.filter(
     (tool) => !OWN_TOOLS.includes(tool) && !blocked.includes(tool),
   );

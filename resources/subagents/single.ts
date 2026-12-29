@@ -51,7 +51,7 @@ export function registerSingle(pi: ExtensionAPI, registry: Registry) {
       rememberParent(parent);
       // S1/S3: the profile store is Nabla's file, read fresh, and only its
       // enabled profiles count.
-      const store = loadProfiles();
+      const store = loadProfiles(ctx);
       if (store.profiles.length === 0) {
         return {
           content: [{ type: "text" as const, text: noProfilesText() }],
