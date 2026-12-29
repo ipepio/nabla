@@ -62,12 +62,16 @@ pub(super) struct Delegation {
 pub(super) fn delegation_for_spawn(
     data_dir: Option<&Path>,
     materialized: Option<&Path>,
+    transcript: &Path,
 ) -> Delegation {
     let config = crate::agents::config_for_spawn(data_dir);
-    Delegation {
-        extension: materialized.and_then(|path| crate::agents::extension_for_spawn(&config, path)),
-        routing_table: crate::agents::routing_table_enabled(&config),
-    }
+    // Keep the extension loaded under the global gate so a session reset can
+    // restore its own tools on the next turn without restarting the agent.
+    let extension = materialized.and_then(|path| crate::agents::extension_for_spawn(&config, path));
+    let routing_table = extension.is_some() && data_dir
+        .and_then(|dir| crate::agents::session::read(dir, transcript).ok())
+        .is_some_and(|delta| crate::agents::routing_table_enabled(&delta.apply(config)));
+    Delegation { extension, routing_table }
 }
 
 /// Arguments of the pi RPC invocation. Mirror: Stark `process_manager.rs`
@@ -281,6 +285,9 @@ pub(super) fn build_command(
         // live session. Only the DIRECTORY travels: the mode itself never does,
         // because the environment is fixed at spawn time.
         command.env("NABLA_DATA_DIR", dir);
+        if layout.subagents_extension.is_some() && !crate::tasks::is_task_path(session_file) {
+            command.env("NABLA_SESSION_AGENTS", crate::agents::session::path(dir, session_file));
+        }
         // Sudo's own graphical helper needs the local X display on Linux.
         // Do not export DISPLAY, an inherited SUDO_ASKPASS, or a credential
         // to the headless runtime. Only the approved command sets DISPLAY.

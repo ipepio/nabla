@@ -93,6 +93,7 @@ impl ProcessManager {
         let delegation = delegation_for_spawn(
             self.data_dir.as_deref(),
             self.subagents_extension.as_deref(),
+            session_file,
         );
 
         build_command(

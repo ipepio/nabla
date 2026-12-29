@@ -226,7 +226,7 @@ impl AcpSessionHandle {
     }
 
     fn is_delegation_active(&self) -> bool {
-        crate::agents::load(&crate::agents::config_path(&self.data_dir))
+        crate::agents::session::effective(&self.data_dir, &self.transcript_path)
             .map(|cfg| cfg.delegation_active())
             .unwrap_or(false)
     }

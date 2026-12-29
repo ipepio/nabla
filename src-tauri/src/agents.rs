@@ -16,9 +16,8 @@
 // the off state, not an error. The decision is read FRESH AT SPAWN TIME by
 // `process::ProcessManager` (`config_for_spawn`), never cached at boot: turning
 // the switch on affects the next session, and turning it off affects the next
-// session too. A session that is already running keeps what it started with —
-// there is no hot reload, on purpose: the extension is loaded into a pi process
-// with `-e` and pi has no way to unload one.
+// session too. Pi cannot unload a registered extension, but a loaded extension
+// rechecks the master and the narrower session restrictions on every delegation.
 //
 // S1 of `agent-profiles-defaults.md`: **on with an empty profile list is the
 // built-in templates**, not "nothing to offer". The five templates Settings offers
@@ -36,6 +35,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::settings;
+
+pub(crate) mod session;
 
 /// S1 of `agent-profiles-defaults.md`: Nabla's profile store, beside the two files
 /// the app already owns.
@@ -87,7 +88,7 @@ impl AgentsConfig {
     /// "nothing configured yet" looks like, and delegation used to be impossible
     /// there. The moment the store holds anything, that list is what the human
     /// wrote: a profile they turned off stays off, and no default appears beside it.
-    fn stored_or_default(&self) -> &[AgentProfile] {
+    pub(crate) fn stored_or_default(&self) -> &[AgentProfile] {
         if self.enabled && self.profiles.is_empty() {
             default_profiles()
         } else {

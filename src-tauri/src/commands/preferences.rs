@@ -36,6 +36,8 @@ pub fn save_agents_config(
     state: State<'_, AppState>,
     config: crate::agents::AgentsConfig,
 ) -> Result<crate::agents::AgentsConfig, String> {
+    // Serialize global edits with validation of per-chat overrides.
+    let _writer = settings::write_guard();
     let path = agents_path(&state);
     crate::agents::save(&path, &config).map_err(display_err)?;
     crate::agents::load(&path).map_err(display_err)

@@ -532,7 +532,15 @@ pub(super) fn delete_session_core(
         dismiss_subagent_path(data_dir, &row.pi_session_path);
     }
 
-    store.delete_session(session_id).map_err(display_err)
+    // Do not race a settings save that already resolved this row.
+    let _writer = crate::settings::write_guard();
+    let removed = store.delete_session(session_id).map_err(display_err)?;
+    if removed && row.parent_session_id.is_none() {
+        let _ = crate::agents::session::write(
+            data_dir, Path::new(&row.pi_session_path), &Default::default(),
+        );
+    }
+    Ok(removed)
 }
 
 /// Deletes a session from the app entirely (the row's ⋯ menu): the process is
