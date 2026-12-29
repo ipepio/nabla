@@ -114,6 +114,11 @@ pub trait AgentPaths {
         None
     }
 
+    /// Delegation must never inherit the foreground chat's fallback identity.
+    fn delegation_path(&self, _session: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Path to the calling Nabla session's JSONL transcript (for `session_context`).
     fn active_session_path(&self, _session: Option<&str>) -> Option<std::path::PathBuf> {
         None
@@ -476,6 +481,12 @@ impl AgentPaths for EmbedDriver {
     fn config_dir(&self) -> Option<std::path::PathBuf> {
         let state = tauri::Manager::state::<crate::commands::AppState>(&self.app);
         Some(state.config_dir.clone())
+    }
+
+    fn delegation_path(&self, session: &str) -> Option<std::path::PathBuf> {
+        self.resolve_session_row(Some(session))
+            .filter(|row| row.parent_session_id.is_none() && !row.is_task())
+            .map(|row| row.pi_session_path.into())
     }
 
     fn active_session_path(&self, session: Option<&str>) -> Option<std::path::PathBuf> {

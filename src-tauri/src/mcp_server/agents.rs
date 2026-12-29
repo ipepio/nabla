@@ -48,20 +48,28 @@ pub(super) fn session_context_result(
 
 // ── subagent delegation over MCP (`subagent_list` / `subagent_run`) ────────
 
-pub(super) fn subagent_list_result(driver: &dyn AgentPaths, id: &Value) -> Value {
-    let Some(data_dir) = driver.data_dir() else {
-        return tool_result(id, "subagent configuration is unavailable", true);
-    };
-    let config = match crate::agents::load(&crate::agents::config_path(&data_dir)) {
+pub(super) fn delegation_config(
+    driver: &dyn AgentPaths,
+    session: Option<&str>,
+) -> Result<crate::agents::AgentsConfig, String> {
+    let dir = driver.data_dir().ok_or("Missing subagent configuration")?;
+    let path = session
+        .and_then(|id| driver.delegation_path(id))
+        .ok_or("Subagent delegation requires an indexed parent chat")?;
+    crate::agents::session::effective(&dir, &path)
+}
+
+pub(super) fn subagent_list_result(
+    driver: &dyn AgentPaths,
+    session: Option<&str>,
+    id: &Value,
+) -> Value {
+    let config = match delegation_config(driver, session) {
         Ok(cfg) => cfg,
         Err(err) => return tool_result(id, &format!("failed to load agents config: {err}"), true),
     };
     if !config.delegation_active() {
-        return tool_result(
-            id,
-            "Subagent delegation is disabled in Nabla Settings -> Subagents.",
-            false,
-        );
+        return tool_result(id, "Subagent delegation is disabled for this chat.", false);
     }
     let rows: Vec<Value> = config
         .enabled_profiles()
@@ -79,6 +87,72 @@ pub(super) fn subagent_list_result(driver: &dyn AgentPaths, id: &Value) -> Value
     tool_result(id, &text, false)
 }
 
+/// The MCP route launches a print-mode Pi rather than an in-process SDK child.
+/// Validate concrete tool names, not CLI modifiers or recursively loaded MCPs.
+fn child_options(
+    cmd: &mut std::process::Command,
+    profile: &crate::agents::AgentProfile,
+    mode: &str,
+) -> Result<(), &'static str> {
+    let tools: Vec<_> = profile
+        .tools
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| match *name {
+            "read" | "grep" | "find" | "ls" | "web_search" => true,
+            "write" | "edit" => matches!(mode, "write" | "yolo"),
+            // Print-mode children cannot obtain the confirmation write mode needs.
+            "bash" | "powershell" => mode == "yolo",
+            _ => false,
+        })
+        .collect();
+    if tools.is_empty() {
+        return Err("No subagent tools permitted for this profile.");
+    }
+    cmd.args([
+        "--print",
+        "--no-session",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-approve",
+        "--tools",
+    ])
+    .arg(tools.join(","));
+    if let Some(effort) = profile.effort.as_deref() {
+        let level =
+            crate::settings::parse_thinking_level(effort).ok_or("Invalid subagent effort")?;
+        cmd.args(["--thinking", level]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn print_child_uses_profile_effort_and_only_noninteractive_tools_for_the_current_mode() {
+    let profile = crate::agents::AgentProfile {
+        effort: Some("high".into()),
+        tools: ["read", "edit", "bash", "run_agent", "mcp__test__tool"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..Default::default()
+    };
+    for (mode, expected) in [
+        ("read", "read"),
+        ("write", "read,edit"),
+        ("yolo", "read,edit,bash"),
+    ] {
+        let mut cmd = std::process::Command::new("inert");
+        child_options(&mut cmd, &profile, mode).unwrap();
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|a| a == ["--tools", expected]));
+        assert!(args.windows(2).any(|a| a == ["--thinking", "high"]));
+        assert!(args.contains(&"--no-mcp"));
+    }
+}
+
 pub(super) fn subagent_run_result(
     driver: &dyn AgentPaths,
     session: Option<&str>,
@@ -94,20 +168,16 @@ pub(super) fn subagent_run_result(
     let Some(task) = argument(arguments, "task") else {
         return error(id, -32602, "subagent_run needs a `task` argument");
     };
-    let config = match crate::agents::load(&crate::agents::config_path(&data_dir)) {
+    let config = match delegation_config(driver, session) {
         Ok(cfg) => cfg,
         Err(err) => return tool_result(id, &format!("failed to load agents config: {err}"), true),
     };
     if !config.delegation_active() {
-        return tool_result(
-            id,
-            "Subagent delegation is disabled in Nabla Settings -> Subagents.",
-            true,
-        );
+        return tool_result(id, "Subagent delegation is disabled for this chat.", true);
     }
     let Some(profile) = config
         .enabled_profiles()
-        .find(|p| p.name.eq_ignore_ascii_case(agent_name))
+        .find(|p| p.name.trim().to_lowercase() == agent_name.trim().to_lowercase())
         .cloned()
     else {
         let names: Vec<String> = config.enabled_profiles().map(|p| p.name.clone()).collect();
@@ -130,10 +200,15 @@ pub(super) fn subagent_run_result(
     if let Some(agent_dir) = crate::pi_runtime::agent_dir() {
         cmd.env("PI_CODING_AGENT_DIR", agent_dir);
     }
-    // Keeps the MCP registration's `X-Nabla-Session` header resolvable in this
-    // short-lived child; an unattributed call falls back to `cli`.
-    cmd.env("NABLA_SESSION_ID", session.unwrap_or("cli"));
-    cmd.arg("--print").arg("--no-session");
+    let mode = driver
+        .config_dir()
+        .and_then(|root| crate::commands::effective_permission_mode(&root, &data_dir).ok());
+    let Some(mode) = mode else {
+        return tool_result(id, "Cannot confirm the current permission mode.", true);
+    };
+    if let Err(reason) = child_options(&mut cmd, &profile, &mode) {
+        return tool_result(id, reason, true);
+    }
     if !profile.instructions.trim().is_empty() {
         cmd.arg("--system-prompt").arg(&profile.instructions);
     }
@@ -152,7 +227,7 @@ pub(super) fn subagent_run_result(
             cmd.current_dir(path);
         }
     }
-    cmd.arg(task);
+    cmd.arg("--").arg(task);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]

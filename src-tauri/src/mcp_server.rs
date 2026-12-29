@@ -178,7 +178,7 @@ pub fn dispatch_for(
             }))
         }
         "ping" => Some(json!({})),
-        "tools/list" => Some(json!({ "tools": visible_tool_catalog(driver) })),
+        "tools/list" => Some(json!({ "tools": visible_tool_catalog(driver, session.map(crate::privilege::origin::label)) })),
         "tools/call" => return Some(call_tool(driver, search, &id, &params, session)),
         _ => None,
     };
@@ -189,18 +189,10 @@ pub fn dispatch_for(
     }
 }
 
-fn should_expose_subagent_tools(driver: &dyn AgentPaths) -> bool {
-    let Some(data_dir) = driver.data_dir() else {
-        // Test drivers without a data directory expose the static catalog.
-        return true;
-    };
-    crate::agents::load(&crate::agents::config_path(&data_dir))
-        .map(|cfg| cfg.delegation_active())
-        .unwrap_or(false)
-}
-
-fn visible_tool_catalog(driver: &dyn AgentPaths) -> Vec<Value> {
-    let expose_subagents = should_expose_subagent_tools(driver);
+fn visible_tool_catalog(driver: &dyn AgentPaths, session: Option<&str>) -> Vec<Value> {
+    // Drivers without a data directory expose the static test catalog.
+    let expose_subagents = driver.data_dir().is_none() || agents::delegation_config(driver, session)
+        .is_ok_and(|config| config.delegation_active());
     tool_catalog()
         .into_iter()
         .filter(|tool| {
@@ -297,7 +289,7 @@ fn call_tool(
         }
         OPEN_TOOL => open_tool_result(driver, session, id, &arguments),
         SESSION_CONTEXT => session_context_result(driver, session, id, &arguments),
-        SUBAGENT_LIST => subagent_list_result(driver, id),
+        SUBAGENT_LIST => subagent_list_result(driver, session, id),
         SUBAGENT_RUN => subagent_run_result(driver, session, id, &arguments),
         WORKTREE_LIST => worktree_list_result(id, &arguments),
         WORKTREE_CREATE => worktree_create_result(driver, id, &arguments),

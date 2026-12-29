@@ -156,6 +156,9 @@ fn tools_list_hides_subagent_tools_when_delegation_is_disabled() {
     impl WorkspaceAccess for DataDirDriver {}
     impl ToolHost for DataDirDriver {}
     impl AgentPaths for DataDirDriver {
+        fn delegation_path(&self, session: &str) -> Option<std::path::PathBuf> {
+            matches!(session, "41" | "42").then(|| self.0.join(format!("{session}.jsonl")))
+        }
         fn data_dir(&self) -> Option<std::path::PathBuf> {
             Some(self.0.clone())
         }
@@ -185,7 +188,8 @@ fn tools_list_hides_subagent_tools_when_delegation_is_disabled() {
     }
     crate::agents::save(&crate::agents::config_path(&dir), &cfg).unwrap();
 
-    let answer_on = dispatch(&driver, &request("tools/list", json!({}))).expect("answer");
+    let list = request("tools/list", json!({}));
+    let answer_on = dispatch_for_session(&driver, &list, Some("42")).expect("answer");
     let names_on: Vec<&str> = answer_on["result"]["tools"]
         .as_array()
         .unwrap()
@@ -194,6 +198,20 @@ fn tools_list_hides_subagent_tools_when_delegation_is_disabled() {
         .collect();
     assert!(names_on.contains(&"subagent_list"));
     assert!(names_on.contains(&"subagent_run"));
+    let off = crate::agents::session::Overrides {disabled:true, ..Default::default()};
+    crate::agents::session::write(&dir, &dir.join("41.jsonl"), &off).unwrap();
+    let attributed = crate::privilege::origin::issue("41");
+    for id in [Some(attributed.as_str()), Some("unknown"), None] {
+        let tools = dispatch_for_session(&driver, &list, id).unwrap();
+        assert!(!tools["result"]["tools"].as_array().unwrap().iter().any(|t|t["name"]=="subagent_run"));
+        let run = request("tools/call", json!({"name":"subagent_run","arguments":{"agent":"not-a-profile","task":"inert"}}));
+        let result=dispatch_for_session(&driver,&run,id).unwrap();
+        assert_eq!(result["result"]["isError"],true);
+        assert!(!result.to_string().contains("Enabled profiles:"));
+    }
+    let profiles=request("tools/call",json!({"name":"subagent_list","arguments":{}}));
+    assert!(!dispatch_for_session(&driver,&profiles,Some("41")).unwrap().to_string().contains("explorer"));
+    assert!(dispatch_for_session(&driver,&profiles,Some("42")).unwrap().to_string().contains("explorer"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
