@@ -68,6 +68,10 @@ import type {
   VoiceSynthesizeResult,
   VoiceTranscribeResult,
   SessionSummary,
+  ForkDraft,
+  ForkPreview,
+  ForkOrigin,
+  ForkSummaryRequest,
   ShellOutputEvent,
   ShellSession,
   TerminalTargetRequest,
@@ -217,6 +221,22 @@ export function listModels(): Promise<ModelInfo[]> {
 
 export function listSessions(workspaceId: number): Promise<SessionSummary[]> {
   return invoke<SessionSummary[]>("list_sessions", { workspaceId });
+}
+
+export function previewFork(workspaceId: number, sourceId: number, requestId: string) {
+  return invoke<ForkPreview>('preview_fork', { workspaceId, sourceId, requestId });
+}
+export function summarizeFork(input: ForkSummaryRequest, requestId: string) {
+  return invoke<string>('summarize_fork', { input, requestId });
+}
+export function cancelFork(requestId: string) {
+  return invoke<void>('cancel_fork', { requestId });
+}
+export function createFork(draft: ForkDraft) {
+  return invoke<SessionSummary>('create_fork', { draft });
+}
+export function forkOrigin(workspaceId: number, sessionId: number) {
+  return invoke<ForkOrigin>('fork_origin', { workspaceId, sessionId });
 }
 
 export function getSettings(): Promise<AppSettings> {
