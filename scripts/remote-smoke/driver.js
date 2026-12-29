@@ -195,8 +195,13 @@ export async function run(root, exchange) {
     return;
   }
   const target=await shared('target');
+  await click('Show in sidebar');
+  await wait('pinned session',()=>document.querySelector('[data-remote-workspace]')?.textContent.includes('test turn'));
+  document.querySelector('[role="dialog"] [data-slot="dialog-close"]').click();
+  await wait('manager closed',()=>!document.querySelector('[role="dialog"]'));
+  await click('Local workspaces');
   await click('test turn');
-  await wait('recovered history',()=>document.body.textContent.includes('completed while disconnected'));
+  await wait('recovered history',()=>document.querySelector('[data-remote-conversation]')?.textContent.includes('completed while disconnected'));
   const page=await remoteCall(id,'sessions.historyPage',{target,before:null});
   assert(page.messages.length===2 && page.messages[1].text==='completed while disconnected','lost or duplicated messages');
   assert(!(await liveSessionIds()).length,'client spawned agent');

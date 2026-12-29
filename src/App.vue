@@ -9,6 +9,7 @@ import { PanelRightCloseIcon, RotateCcwIcon } from "@lucide/vue";
 import AppContextMenu from "./components/AppContextMenu.vue";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatPanel from "./components/ChatPanel.vue";
+import { REMOTE_DRAWER, useRemoteDrawer } from './components/remote/desktop-drawer';
 import WhatsNewDialog from "./components/WhatsNewDialog.vue";
 import ResizableAside from "./components/ResizableAside.vue";
 import ToolTabs from "./components/tools/ToolTabs.vue";
@@ -70,6 +71,11 @@ const CommandPalette = defineAsyncComponent(
   () => import("./components/CommandPalette.vue"),
 );
 
+const RemoteConversation = defineAsyncComponent(() => import('./components/remote/RemoteConversation.vue'));
+const remote = useRemoteDrawer();
+provide(REMOTE_DRAWER, remote);
+const remoteActive = remote.active;
+
 const sidebarRef = ref<{
   openingWorkspaceId: number | null;
   lookupFailed: boolean;
@@ -88,6 +94,8 @@ function openPalette(): void {
 }
 
 function handlePaletteSelectWorkspace(workspace: WorkspaceInfo): void {
+  remote.leave();
+  showTasks(null);
   activeWorkspace.value = workspace;
 }
 
@@ -95,6 +103,8 @@ async function handlePaletteSelectSession(payload: {
   workspace: WorkspaceInfo;
   session: SessionSummary;
 }): Promise<void> {
+  remote.leave();
+  showTasks(null);
   activeWorkspace.value = payload.workspace;
   await selectSession(payload.session);
 }
@@ -103,12 +113,14 @@ const activeWorkspace = ref<WorkspaceInfo | null>(null);
 const TaskWorkspace = defineAsyncComponent(() => import("./components/tasks/TaskWorkspace.vue"));
 const { board, current: taskRun, waiting, error: taskError, open: showTasks, enter, finish } =
   useTaskNavigation(activeWorkspace);
+watch(remoteActive, selected => { if (selected) showTasks(null); });
 const RequestCenter = defineAsyncComponent(() => import("./components/requests/RequestCenter.vue"));
 const { open: inboxOpen, items: pendingRequests, show: showInbox, busy: inboxBusy,
   error: inboxError, review } = useRequestInbox(workspace => {
   paletteOpen.value = false;
   // Reveal the question without marking unread release notes as seen.
   whatsNewOpen.value = false;
+  remote.leave();
   showTasks(null);
   activeWorkspace.value = workspace;
 });
@@ -133,7 +145,9 @@ const drawerSessionId = computed(() => {
     : null;
 });
 const toolsOpen = computed<boolean>({
-  get: () =>
+  // Park the local dock, including native browser views. A remote chat never
+  // borrows a local session id or its terminals, files and document actions.
+  get: () => !remoteActive.value &&
     toolsDrawerVisible(
       toolsOpenBySession,
       drawerSessionId.value,
@@ -162,7 +176,7 @@ type DrawerTarget = AgentDrawerTarget;
 
 /** Whether an agent event addresses the drawer currently on screen. */
 function isActiveDrawerTarget(target: DrawerTarget): boolean {
-  return target.sessionId === null || target.sessionId === drawerSessionId.value;
+  return !remoteActive.value && (target.sessionId === null || target.sessionId === drawerSessionId.value);
 }
 
 // The dock follows the selected chat's own drawer. Applying it here (not only
@@ -196,7 +210,7 @@ provide('artifactRoot', workspaceRoot);
  * boundary, not a formatting one.
  */
 function openArtifact(root: string, rel: string) {
-  if (!showChatPreviews.value) return;
+  if (remoteActive.value || !showChatPreviews.value) return;
   if (root === "" || root !== workspaceRoot.value) return;
   if (rel.includes("\\")) return;
   const segments = rel.split("/");
@@ -229,6 +243,7 @@ provide('openArtifact', openArtifact);
  * that was active (`dock.ts`).
  */
 function toggleDrawer(): void {
+  if (remoteActive.value) return;
   toolsOpen.value = !toolsOpen.value;
   if (toolsOpen.value) {
     openDrawer(activeWorkspace.value, enabledTools.value, drawerSessionId.value);
@@ -342,7 +357,7 @@ async function openPathInFilesDrawer(
   candidate: string,
   rootOverride?: string | null,
 ): Promise<void> {
-  if (!isToolEnabled("files")) return;
+  if (remoteActive.value || !isToolEnabled("files")) return;
   const workspaceId = activeWorkspace.value?.id;
   const sessionId = drawerSessionId.value;
   const rootPath = rootOverride || activeWorkspace.value?.path || "";
@@ -442,7 +457,7 @@ async function routeTerminal(request: TerminalTargetRequest): Promise<void> {
 
 /** Creates a transparent scratch `.md` doc and opens it in the right drawer. */
 async function handleNewDocument(): Promise<void> {
-  if (!isToolEnabled("document")) return;
+  if (remoteActive.value || !isToolEnabled("document")) return;
   try {
     const tempPath = await docCreateTemp();
     await openDocumentPane(tempPath);
@@ -493,7 +508,9 @@ function onZoomKeydown(event: KeyboardEvent): void {
     }
     if (key === "n" && !event.shiftKey) {
       event.preventDefault();
-      void sidebarRef.value?.handleNewSession();
+      // The manager can be inspecting another computer. Never create a
+      // session in the local or remote conversation hidden behind it.
+      if (!remote.remoteOpen.value) void sidebarRef.value?.handleNewSession();
       return;
     }
     if (event.key === ".") {
@@ -577,8 +594,8 @@ onBeforeUnmount(() => {
       :task-waiting="waiting"
       :pending-count="pendingRequests.length"
       @requests="showInbox()"
-      @tasks="showTasks"
-      @show-chat="showTasks(null)"
+      @tasks="remote.leave(); showTasks($event)"
+      @show-chat="remote.leave(); showTasks(null)"
       @select="activeWorkspace = $event; showTasks(null)"
       @session-deleted="toolsOpenBySession.delete($event)"
     />
@@ -592,10 +609,11 @@ onBeforeUnmount(() => {
       -->
       <div class="flex min-h-0 flex-1 flex-row">
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-          <p v-if="taskError" class="p-2 text-sm text-destructive" role="alert">{{ taskError }}</p>
-          <TaskWorkspace v-if="board" :key="board.id" :workspace="board"
+          <RemoteConversation v-if="remoteActive" />
+          <p v-if="taskError && !remoteActive" class="p-2 text-sm text-destructive" role="alert">{{ taskError }}</p>
+          <TaskWorkspace v-if="board && !remoteActive" :key="board.id" :workspace="board"
             @close="showTasks(null)" @enter="void enter($event)" @select="activeWorkspace = $event" />
-          <div v-if="taskRun && !board" class="flex items-center gap-2 border-b px-3 py-1.5 text-xs">
+          <div v-if="taskRun && !board && !remoteActive" class="flex items-center gap-2 border-b px-3 py-1.5 text-xs">
             <span class="min-w-0 flex-1 truncate">{{ taskRun.task.draft.name }}</span>
             <Button size="xs" variant="ghost" @click="showTasks(activeWorkspace)">Tasks</Button>
             <Button size="xs" variant="outline" @click="void finish(true)">{{ locale === 'es' ? 'Cancelar' : 'Cancel' }}</Button>
@@ -604,7 +622,7 @@ onBeforeUnmount(() => {
             </Button>
           </div>
           <ChatPanel
-            v-show="!board"
+            v-show="!board && !remoteActive"
             :opening-workspace-id="sidebarRef?.openingWorkspaceId"
             :lookup-failed="sidebarRef?.lookupFailed"
             @retry-session-lookup="sidebarRef?.retrySessionLookup()"

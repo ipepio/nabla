@@ -10,11 +10,13 @@
 // active session lives in the shared `src/lib/session-store.ts` (task N1).
 // Preferences live in `components/settings/SettingsDialog.vue`, which the footer's
 // gear button opens; the drawer only keeps the open flag.
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, inject, onMounted, onUnmounted, ref, watch } from "vue";
+import { REMOTE_DRAWER } from './remote/desktop-drawer';
 import {
   ArrowDownToLineIcon,
   CheckIcon,
   CirclePlusIcon,
+  ChevronRightIcon,
   FolderPlusIcon,
   PanelLeftIcon,
   RefreshCwIcon,
@@ -52,7 +54,9 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 const RemotePanel = defineAsyncComponent(() => import('@/components/remote/RemotePanel.vue'));
-const remoteOpen = ref(false);
+const RemoteWorkspaceGroups = defineAsyncComponent(() => import('@/components/remote/RemoteWorkspaceGroups.vue'));
+const remote = inject(REMOTE_DRAWER)!;
+const { remoteOpen, localsOpen, pins: remotePins, current: remoteSpace } = remote;
 // Escape inside a question belongs to its own picker (back from a draft,
 // or cancel the question), not to the containing dialog.
 function keepQuestionOpen(event: KeyboardEvent) {
@@ -248,6 +252,7 @@ const selection = createWorkspaceSelection({
   request: id => { void loadSessions(id); },
 });
 const { openingWorkspaceId, retrySessionLookup } = selection;
+watch(remote.active, selected => { if (selected) selection.cancel(); });
 const lookupFailed = computed(() => {
   const id = openingWorkspaceId.value;
   return id !== null && !sessionsLoadingFor(id) && sessionsErrors.value[id] !== undefined;
@@ -340,7 +345,8 @@ async function handleSelectWorkspace(workspace: WorkspaceInfo) {
  */
 function handleActivateWorkspace(workspace: WorkspaceInfo) {
   if (consumeSuppressedActivation()) return;
-  const switching = workspace.id !== props.activeWorkspaceId;
+  const switching = !!remoteSpace.value || workspace.id !== props.activeWorkspaceId;
+  emit('showChat');
   if (switching) {
     if (!isExpanded(workspace.id)) {
       expandedIds.value = [...expandedIds.value, workspace.id];
@@ -531,8 +537,9 @@ watch(expandedIds, syncSessions);
  * A hidden document is paused: the human cannot see the list, and coming back
  * refreshes once immediately instead of replaying the missed ticks.
  */
+watch(localsOpen, open => { if (open) pollExpandedSessions(); });
 function pollExpandedSessions() {
-  if (document.visibilityState !== "visible") return;
+  if (!localsOpen.value || document.visibilityState !== "visible") return;
   for (const workspaceId of expandedIds.value) {
     // Nothing is open for this workspace when a fetch is already running; a
     // second request would only queue a redundant answer behind the first.
@@ -571,8 +578,10 @@ watch(sessionGeneration, applySessionRefresh);
 
 /** S2: creates a session for the selected workspace — the one creation path. */
 async function handleNewSession() {
+  if (remoteSpace.value) return remote.start(remoteSpace.value);
   const workspace = workspaces.value.find((w) => w.id === props.activeWorkspaceId);
   if (workspace === undefined || creating.value) return;
+  localsOpen.value = true;
   selection.cancel();
   emit("showChat");
   creating.value = true;
@@ -585,7 +594,7 @@ async function handleNewSession() {
     void touchWorkspace(workspace.id).catch(cause => {
       if (props.activeWorkspaceId === workspace.id) workspaceError.value = commandErrorMessage(cause);
     });
-    await newSession(workspace.id, () => props.activeWorkspaceId === workspace.id);
+    await newSession(workspace.id, () => !remoteSpace.value && props.activeWorkspaceId === workspace.id);
     // S5: open the row so the session it just created is visible.
     if (!isExpanded(workspace.id)) {
       expandedIds.value = [...expandedIds.value, workspace.id];
@@ -877,6 +886,7 @@ function handleOpenSubagent(
 ) {
   const parent = opened.parent;
   const child = opened.child;
+  emit('showChat');
   selection.cancel();
   if (workspace.id !== props.activeWorkspaceId) void handleSelectWorkspace(workspace);
   const parentId = String(parent.id);
@@ -920,6 +930,8 @@ async function addWorkspaceAndSelect(path: string, name: string | null) {
     const created = await addWorkspace(path, name);
     await refreshWorkspaces();
     const added = workspaces.value.find((w) => w.id === created.id) ?? created;
+    localsOpen.value = true;
+    emit('showChat');
     emit("select", added);
   } catch (cause) {
     workspaceError.value = addErrorMessage(cause);
@@ -976,6 +988,7 @@ async function handleOpenWorktreeWorkspace(payload: {
   const found =
     workspaces.value.find((w) => w.id === payload.workspace.id) ??
     payload.workspace;
+  emit('showChat');
   emit("select", found);
   if (!expandedIds.value.includes(found.id)) {
     expandedIds.value = [...expandedIds.value, found.id];
@@ -1264,15 +1277,16 @@ onUnmounted(() => {
       <Button
         variant="secondary"
         class="h-9 w-full min-w-0 justify-start gap-2 rounded-lg border border-border bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:border-primary/40 hover:bg-accent group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:self-center group-data-[collapsible=icon]:p-0"
-        :disabled="activeWorkspaceId === null || creating"
-        :aria-label="t('sidebar.newSession')"
+        :disabled="remoteSpace ? !remote.control(remoteSpace) || !!remote.starting.value : activeWorkspaceId === null || creating"
+        :aria-label="remoteSpace ? t('remote.drawer.new', { name: remoteSpace.name }) : t('sidebar.newSession')"
         @click="handleNewSession"
       >
         <CirclePlusIcon class="size-4 shrink-0 text-primary" aria-hidden="true" />
         <span class="min-w-0 truncate group-data-[collapsible=icon]:hidden">
-          {{ t("sidebar.newSession") }}
+          {{ t(remoteSpace ? 'remote.drawer.newShort' : 'sidebar.newSession') }}
         </span>
         <kbd
+          v-if="!remoteSpace"
           class="ms-auto shrink-0 rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
         >
           {{ newSessionShortcut }}
@@ -1294,9 +1308,11 @@ onUnmounted(() => {
       <div
         class="flex min-w-0 items-center justify-between gap-1 px-1.5 pt-2 pb-1.5 group-data-[collapsible=icon]:hidden"
       >
-        <span class="min-w-0 truncate text-[10px] font-bold tracking-widest text-muted-foreground uppercase">
-          {{ t("sidebar.workspaces") }}
-        </span>
+        <button type="button" class="flex min-w-0 items-center gap-1 py-1 text-[10px] font-bold tracking-widest text-muted-foreground uppercase hover:text-foreground"
+          :aria-expanded="localsOpen" @click="localsOpen = !localsOpen">
+          <ChevronRightIcon class="size-3 shrink-0" :class="{ 'rotate-90': localsOpen }" />
+          <span class="truncate">{{ t(remotePins.length ? 'remote.drawer.local' : 'sidebar.workspaces') }}</span>
+        </button>
         <div class="flex shrink-0 items-center gap-0.5">
           <!-- Search: toggles the field below instead of it always taking room. -->
           <Button
@@ -1306,7 +1322,7 @@ onUnmounted(() => {
             :aria-label="t('sidebar.search')"
             :aria-pressed="searchOpen"
             :aria-expanded="searchOpen"
-            @click="searchOpen = !searchOpen"
+            @click="searchOpen = !searchOpen || !localsOpen; localsOpen = true"
           >
             <SearchIcon />
           </Button>
@@ -1318,7 +1334,7 @@ onUnmounted(() => {
             :class="editMode ? 'text-foreground' : 'text-muted-foreground'"
             :aria-label="t('sidebar.editMode')"
             :aria-pressed="editMode"
-            @click="editMode = !editMode"
+            @click="editMode = !editMode || !localsOpen; localsOpen = true"
           >
             <SlidersHorizontalIcon />
           </Button>
@@ -1336,7 +1352,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div v-if="searchOpen" class="px-2 pb-1 group-data-[collapsible=icon]:hidden">
+      <div v-if="searchOpen && localsOpen" class="px-2 pb-1 group-data-[collapsible=icon]:hidden">
         <div class="relative">
           <SearchIcon
             aria-hidden="true"
@@ -1353,7 +1369,7 @@ onUnmounted(() => {
 
       <!-- S5: the collapsible list. The divider that used to sit here was
            removed: the section header already separates the groups. -->
-      <div class="flex min-h-0 flex-col gap-1 px-0.5 pb-1">
+      <div v-show="localsOpen" class="flex shrink-0 flex-col gap-1 px-0.5 pb-1">
         <p
           v-if="workspaces.length === 0 && !workspacesLoading"
           class="px-2 py-1 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden"
@@ -1375,13 +1391,13 @@ onUnmounted(() => {
             :data-workspace-id="workspace.id"
             class="overflow-hidden rounded-lg border border-sidebar-border bg-card/60 transition-colors group-data-[collapsible=icon]:border-transparent group-data-[collapsible=icon]:bg-transparent"
             :class="[
-              workspace.id === activeWorkspaceId ? 'border-border bg-card' : '',
+              !remoteSpace && workspace.id === activeWorkspaceId ? 'border-border bg-card' : '',
               draggingWorkspaceId === workspace.id ? 'opacity-60' : '',
             ]"
           >
             <WorkspaceRow
               :workspace="workspace"
-              :active="workspace.id === activeWorkspaceId"
+              :active="!remoteSpace && workspace.id === activeWorkspaceId"
               :expanded="isExpanded(workspace.id)"
               :edit-mode="editMode"
               :pin-pending="pinPendingId === workspace.id"
@@ -1414,7 +1430,7 @@ onUnmounted(() => {
               :sessions="sessionsFor(workspace.id)"
               :loading="sessionsLoadingFor(workspace.id)"
               :error="sessionsErrors[workspace.id] ?? null"
-              :active-session-id="activeSession?.sessionId ?? null"
+              :active-session-id="remoteSpace ? null : activeSession?.sessionId ?? null"
               :live-session-ids="liveIds"
               :busy-session-ids="busyIds"
               :open-subagent-id="openSubagentId"
@@ -1430,6 +1446,7 @@ onUnmounted(() => {
         </SidebarMenu>
       </div>
 
+      <RemoteWorkspaceGroups v-if="remotePins.length" />
       <Alert v-if="workspaceError" variant="destructive" class="mx-2 mb-2">
         <AlertDescription>{{ workspaceError }}</AlertDescription>
       </Alert>

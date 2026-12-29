@@ -1,6 +1,8 @@
 <script setup lang="ts">
 // Keep remote rows out of local selection, history, mcp, native file links and process lifecycle.
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue';
+import { PinIcon, PinOffIcon } from '@lucide/vue';
+import { REMOTE_DRAWER, spaceKey } from './desktop-drawer';
 import { ArrowLeftIcon, SettingsIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, CircleAlertIcon, Loader2Icon, MessageSquareIcon, PlusIcon, RefreshCwIcon } from '@lucide/vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -23,7 +25,8 @@ import { useMobileLocation, useMobileAttention } from './use-mobile-location';
 const props=defineProps<{ mobile?: boolean }>();
 // Mobile shell only: the header's settings button. Desktop never listens.
 const emit=defineEmits<{settings:[]}>();
-const {status,failed,refresh,foreground}=useRemotePeers();
+const drawer = props.mobile ? null : inject(REMOTE_DRAWER, null);
+const {status,failed,refresh,foreground}=drawer?.registry ?? useRemotePeers();
 const peers=computed(()=>status.value?.config.outboundPeers??[]);
 const selected=ref('');
 const peer=computed(()=>peers.value.find(p=>p.peerId===selected.value));
@@ -33,6 +36,12 @@ const control=computed(()=>online.value && peer.value?.scope==='control');
 const workspaces=ref<RemoteMethods['workspaces.list'][1]>([]);
 const sessions=ref<RemoteMethods['sessions.list'][1]>([]);
 const workspace=ref<number|null>(null);
+const chosen = computed(() => workspaces.value.find(w => w.id === workspace.value));
+const shortcutPin = computed(() => chosen.value && drawer?.find(selected.value, chosen.value.id));
+function enterDesktop(row: RemoteMethods['sessions.list'][1][number]) {
+  if (drawer && shortcutPin.value) drawer.open(shortcutPin.value, row);
+  else if (workspace.value) target.value = { workspaceId: workspace.value, sessionId: row.id };
+}
 const target=ref<RemoteTarget|null>(null);
 const error=ref(false);
 const loading=ref(false);
@@ -120,6 +129,7 @@ async function load() {
     modelSwitch.value=info.modelSwitch!==false;
     if(!hasTasks.value) showTasks.value=false;
     workspaces.value=list;
+    drawer?.reconcile(id, list);
     const ws=workspace.value;
     if(ws===null || !list.some(w=>w.id===ws)) {
       const hint=location?.last.value;
@@ -145,6 +155,13 @@ onBeforeUnmount(()=>{generation++;});
 async function start() {
   const ws=workspace.value;
   if(ws===null || !control.value || creating.value)return;
+  if (drawer && (loading.value || error.value)) return;
+  if (drawer && shortcutPin.value) {
+    const pin = shortcutPin.value;
+    const ticket = generation;
+    return drawer.start(pin, () => drawer.remoteOpen.value && ticket === generation &&
+      pin === shortcutPin.value && !showTasks.value);
+  }
   const id=selected.value;
   creating.value=true;
   try {
@@ -298,7 +315,7 @@ defineExpose({status,failed,show,refreshPhone});
       </select>
       <Button variant="ghost" size="icon" :aria-label="t('remote.reload')" @click="refresh();load()"><RefreshCwIcon/></Button>
     </div>
-    <p v-if="error||failed" role="alert" class="text-destructive">{{t('remote.failed')}}</p>
+    <p v-if="error || failed || (shortcutPin && drawer?.startError.value === spaceKey(shortcutPin))" role="alert" class="text-destructive">{{t('remote.failed')}}</p>
     <p v-if="peer && target" class="truncate text-xs text-muted-foreground">{{workspaces.find(w=>w.id===target?.workspaceId)?.name}} · {{sessions.find(s=>s.id===target?.sessionId)?.title || `#${target.sessionId}`}}</p>
     <p v-if="!status && !failed">{{t('remote.loading')}}</p>
     <div v-if="!peer && status" class="flex-1 space-y-4 overflow-y-auto">
@@ -316,7 +333,12 @@ defineExpose({status,failed,show,refreshPhone});
           <select v-model="workspace" :disabled="!online" aria-label="Workspace" class="h-10 min-w-0 flex-1 rounded-lg border bg-background px-2 text-base">
             <option v-for="w in workspaces" :key="w.id" :value="w.id">{{w.name}} · {{w.id}}</option>
           </select>
-          <Button v-if="control && !showTasks" :disabled="creating || !workspace" @click="start"><PlusIcon/>{{t('remote.new')}}</Button>
+          <Button v-if="drawer && chosen" variant="outline" :disabled="!online || loading || error || creating" :aria-pressed="!!shortcutPin"
+            @click="drawer.toggle(selected, chosen)">
+            <PinOffIcon v-if="shortcutPin" /><PinIcon v-else />
+            {{ t(shortcutPin ? 'remote.drawer.hide' : 'remote.drawer.add') }}
+          </Button>
+          <Button v-if="control && !showTasks" :disabled="creating || loading || error || !workspace || !!drawer?.starting.value" @click="start"><PlusIcon/>{{t('remote.new')}}</Button>
         </div>
         <div v-if="hasTasks && workspace" class="flex gap-1 rounded-xl bg-muted p-1">
           <Button class="flex-1" :variant="showTasks?'ghost':'secondary'" :aria-pressed="!showTasks" @click="showTasks=false">{{t('remote.back')}}</Button>
@@ -326,7 +348,7 @@ defineExpose({status,failed,show,refreshPhone});
         <p v-else-if="loading" role="status">{{t('remote.loading')}}</p>
         <p v-else-if="!sessions.length && online" class="mt-8 text-center text-muted-foreground">{{t('remote.noSessions')}}</p>
         <div v-else class="min-h-0 flex-1 overflow-y-auto">
-          <button v-for="row in sessions" :key="row.id" :disabled="!online" class="flex min-h-12 w-full items-center gap-3 border-b px-2 py-3 text-start hover:bg-accent disabled:opacity-60" @click="workspace && (target={workspaceId:workspace,sessionId:row.id})">
+          <button v-for="row in sessions" :key="row.id" :disabled="!online" class="flex min-h-12 w-full items-center gap-3 border-b px-2 py-3 text-start hover:bg-accent disabled:opacity-60" @click="enterDesktop(row)">
             <span class="size-2 shrink-0 rounded-full" :class="row.live && online?'bg-success':'bg-muted'" />
             <span class="min-w-0 truncate">{{row.title||`#${row.id}`}}</span>
           </button>

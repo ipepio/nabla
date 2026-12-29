@@ -265,6 +265,22 @@ than the child's parent — in the same workspace or another — closes the chil
 child of a stopped parent still does not select or start that parent.
 Pinned by `tests/subagent-selection.test.ts`.
 
+## Desktop remote workspaces
+
+`App.vue` provides one `REMOTE_DRAWER` per desktop shell. The local workspace list folds
+independently of the groups below it. A shortcut records only a pairing identity, workspace
+ID and display name in the webview layout. A successful host list refreshes names and removes
+missing shortcuts; disconnection alone does neither. Unlinking also forgets the peer's drafts.
+Only expanded, connected rows poll session lists. The manager and the sidebar share a status
+loop that sleeps when neither the manager nor a shortcut is present.
+
+`RemoteConversation` mounts the existing peer-scoped `RemoteChat` in the center. Local chat
+and dock state stay mounted but hidden, including native browser views. Remote control is
+based on current connection and scope, and resumes only with a fresh host snapshot. The new
+session shortcut targets the current workstation and is suppressed inside the manager. Late
+creation replies never override a subsequent selection. No host paths or process handles are
+passed to a local session command.
+
 ## The Browser pane — one pane, N tabs
 
 A page that opens a popup gets a tab **inside the Browser pane** — not a drawer tab and not a window of
