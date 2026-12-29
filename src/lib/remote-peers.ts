@@ -1,9 +1,9 @@
 // Poll the small local connection registry only while a related surface is on screen.
-import { onMounted, onBeforeUnmount, shallowRef, ref } from 'vue';
+import { onMounted, onBeforeUnmount, shallowRef, ref, watch } from 'vue';
 import { remoteResume, remoteStatus } from '../contracts/commands';
 import type { RemoteStatus } from '../contracts/types';
 
-export function useRemotePeers() {
+export function useRemotePeers(enabled: () => boolean = () => true) {
   const status = shallowRef<RemoteStatus|null>(null);
   const failed = ref(false);
   const foreground = ref(0);
@@ -12,7 +12,7 @@ export function useRemotePeers() {
   let disposed = false;
   async function refresh() {
     clearTimeout(timer);
-    if (disposed || document.hidden) return;
+    if (disposed || !enabled() || document.hidden) return;
     const ticket=++revision;
     try {
       const next = await remoteStatus();
@@ -25,7 +25,12 @@ export function useRemotePeers() {
       if (ticket === revision && !disposed) timer=setTimeout(refresh, 1500);
     }
   }
+  watch(enabled, active => {
+    if (active) void refresh();
+    else { clearTimeout(timer); revision++; status.value=null; failed.value=false; }
+  });
   function resume() {
+    if(!enabled()) return;
     if(document.hidden) { clearTimeout(timer); revision++; failed.value=true; return; }
     foreground.value++;
     void remoteResume().catch(()=>{failed.value=true;}).finally(refresh);
