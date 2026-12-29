@@ -510,6 +510,8 @@ pub fn run() {
             // Opt-in AI next-prompt suggestion using the session's Pi model,
             // bounded context/timeout and no tools or history mutation.
             commands::suggest_next_prompt,
+            commands::forks::create_fork,
+            commands::forks::fork_origin,
             commands::session_commands,
             // The `/` list before a session exists: a short-lived pi that answers
             // `get_commands` and is killed, so no snapshot has to be stored.

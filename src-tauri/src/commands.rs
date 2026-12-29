@@ -119,6 +119,7 @@ mod composer;
 mod desktop;
 mod documents;
 mod files;
+pub(crate) mod forks;
 mod lifecycle;
 mod mcp_config;
 mod memory;
