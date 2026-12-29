@@ -8,6 +8,8 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod forks;
+
 // Payloads cross the Tauri bridge as camelCase JSON: the same convention
 // settings.json uses (see L3). The TS contracts mirror these shapes (S4).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

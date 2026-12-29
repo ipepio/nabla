@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+pub(crate) mod fork;
+
 /// One normalized conversation turn read from a Nabla session JSONL file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -552,6 +554,7 @@ pub fn read_session_messages(path: &Path) -> Vec<SessionTurn> {
         return Vec::new();
     };
     let mut turns = Vec::new();
+    let mut reference = fork::Reference::default();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -560,6 +563,8 @@ pub fn read_session_messages(path: &Path) -> Vec<SessionTurn> {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+
+        reference.observe(&val);
 
         // Pi v3 entry: `{ type: "message", timestamp, message: { role, content } }`
         let (msg_obj, ts) = if val.get("type").and_then(Value::as_str) == Some("message") {
@@ -608,6 +613,7 @@ pub fn read_session_messages(path: &Path) -> Vec<SessionTurn> {
             timestamp: ts,
         });
     }
+    reference.prepend(&mut turns);
     turns
 }
 
@@ -763,7 +769,11 @@ pub fn format_handoff_context(turns: &[SessionTurn], max_turns: usize, max_chars
     let mut used = 0usize;
 
     for turn in turns[start..].iter().rev() {
-        let label = if turn.role == "user" { "User" } else { "Assistant" };
+        let label = match turn.role.as_str() {
+            "user" => "User",
+            "context" => "Reference",
+            _ => "Assistant",
+        };
         let entry = format!("[#{}] {}: {}", turn.index, label, turn.text);
         let entry_len = entry.len() + 1;
         if used + entry_len > max_chars && !lines.is_empty() {
