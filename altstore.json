@@ -1,17 +1,27 @@
 {
   "name": "Nabla",
   "website": "https://github.com/ipepio/nabla",
-  "iconURL": "https://raw.githubusercontent.com/ipepio/nabla/v0.6.0/src-tauri/icons/icon.png",
+  "iconURL": "https://raw.githubusercontent.com/ipepio/nabla/v0.7.0/src-tauri/icons/icon.png",
   "apps": [
     {
       "name": "Nabla Mobile",
       "bundleIdentifier": "com.ipepio.nabla.mobile",
       "developerName": "ipepio",
-      "iconURL": "https://raw.githubusercontent.com/ipepio/nabla/v0.6.0/src-tauri/icons/icon.png",
+      "iconURL": "https://raw.githubusercontent.com/ipepio/nabla/v0.7.0/src-tauri/icons/icon.png",
       "category": "developer",
       "subtitle": "Use Nabla on your iPhone.",
       "localizedDescription": "Pair your iPhone with Nabla on your computer. Follow chats, manage tasks and answer requests remotely. Optional speech models run on your phone. Agents and credentials stay on the workstation.",
       "versions": [
+        {
+          "version": "0.7.0",
+          "buildVersion": "6",
+          "date": "2026-12-29T12:38:42Z",
+          "localizedDescription": "Continue a conversation with just the context you choose. On desktop, open linked workspaces alongside local ones and customize subagents for a single chat. Linked clients also refresh permissions and history after reconnecting.",
+          "downloadURL": "https://github.com/ipepio/nabla/releases/download/v0.7.0/Nabla_Mobile_0.7.0_aarch64.ipa",
+          "size": 18710319,
+          "minOSVersion": "16.0",
+          "sha256": "db87209c79cfeaf777859afc8d5180124b06eebef3bc8b2324ea868ef37c7a81"
+        },
         {
           "version": "0.6.0",
           "buildVersion": "5",
