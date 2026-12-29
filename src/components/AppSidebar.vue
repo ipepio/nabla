@@ -1420,6 +1420,7 @@ onUnmounted(() => {
               :open-subagent-id="openSubagentId"
               :action-error="sessionActionErrorFor(workspace.id)"
               @select="handleOpenSession(workspace, $event)"
+              @forked="handleOpenSession(workspace, $event); loadSessions(workspace.id)"
               @pause="handlePauseSession(workspace, $event)"
               @rename="handleRenameSession(workspace, $event)"
               @delete="handleDeleteSession(workspace, $event)"

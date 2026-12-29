@@ -18,7 +18,8 @@
 // store — which `AppSidebar` fills and which owns the interval that keeps a running
 // child's state fresh. Clicking one is emitted like every other row: it opens the
 // read-only view, never a chat.
-import { onMounted, onUnmounted, ref } from "vue";
+import { defineAsyncComponent, onMounted, onUnmounted, ref } from "vue";
+import { eligibleSource } from "@/components/forks/identity";
 import {
   ChevronRightIcon,
   GitBranchIcon,
@@ -90,6 +91,7 @@ defineProps<{
 
 const emit = defineEmits<{
   (e: "select", session: SessionSummary): void;
+  (e: "forked", session: SessionSummary): void;
   /** Stop the agent but keep the row, its transcript and its index entry. */
   (e: "pause", session: SessionSummary): void;
   /** Rename the session's title in the index. */
@@ -102,6 +104,8 @@ const emit = defineEmits<{
 
 /** The session the confirmation dialog is about, `null` when it is closed. */
 const pendingDelete = ref<SessionSummary | null>(null);
+const ForkDialog = defineAsyncComponent(() => import("@/components/forks/ForkDialog.vue"));
+const forkSource = ref<SessionSummary | null>(null);
 const deleteOpen = ref(false);
 const pendingRename = ref<SessionSummary | null>(null);
 const renameDraft = ref("");
@@ -233,8 +237,8 @@ function closeRowMenu(): void {
 }
 
 function clampMenuPos(clientX: number, clientY: number): { x: number; y: number } {
-  const menuW = 220;
-  const menuH = 160;
+  const menuW = 256;
+  const menuH = 184;
   return {
     x: Math.min(clientX, Math.max(8, window.innerWidth - menuW - 8)),
     y: Math.min(clientY, Math.max(8, window.innerHeight - menuH - 8)),
@@ -426,10 +430,14 @@ onUnmounted(() => {
               <MoreHorizontalIcon />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" class="w-44">
+          <DropdownMenuContent align="end" class="w-64">
             <DropdownMenuItem @select="requestRename(session)">
               <PencilIcon />
               {{ t("session.rename") }}
+            </DropdownMenuItem>
+            <DropdownMenuItem v-if="eligibleSource(session)" @select="forkSource = session">
+              <GitBranchIcon />
+              {{ t("fork.action") }}
             </DropdownMenuItem>
             <!-- Pause keeps the row, its transcript and its index entry: it only
                  stops the process, so it is offered only when one is live. -->
@@ -614,11 +622,18 @@ onUnmounted(() => {
 
     <!-- One dialog for the whole list: the trigger only says which row it is
          about, so the list never renders one dialog per session. -->
+    <ForkDialog
+      v-if="forkSource"
+      :key="forkSource.id"
+      :source="forkSource"
+      @close="forkSource = null"
+      @created="forkSource = null; emit('forked', $event)"
+    />
     <Teleport to="body">
       <div
         v-if="rowMenu"
         role="menu"
-        class="fixed z-50 w-56 overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-xl"
+        class="fixed z-50 w-64 overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-xl"
         :style="{ left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }"
         @pointerdown.stop
         @contextmenu.prevent
@@ -632,6 +647,16 @@ onUnmounted(() => {
           >
             <PencilIcon class="size-3.5 text-muted-foreground" />
             {{ t("session.rename") }}
+          </button>
+          <button
+            v-if="eligibleSource(rowMenu.session)"
+            type="button"
+            role="menuitem"
+            class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+            @click="forkSource = rowMenu.session; closeRowMenu()"
+          >
+            <GitBranchIcon class="size-3.5 text-muted-foreground" />
+            {{ t("fork.action") }}
           </button>
           <button
             v-if="isRunning(rowMenu.session, liveSessionIds)"

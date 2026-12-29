@@ -11,6 +11,7 @@ import {
 } from "vue";
 import { PanelRightOpenIcon, XIcon } from "@lucide/vue";
 import ChatEmptyState from "@/components/chat/ChatEmptyState.vue";
+import { isFork } from "@/components/forks/identity";
 import LiveActivityBar from "@/components/chat/LiveActivityBar.vue";
 import CompactionNotice from "@/components/chat/CompactionNotice.vue";
 import ThemeToggle from "@/components/chat/ThemeToggle.vue";
@@ -64,6 +65,7 @@ import { useTurnActivity } from "@/components/chat/use-turn-activity";
 import { useChatQuestions } from "@/components/chat/use-chat-questions";
 import { useChatStatus } from "@/components/chat/use-chat-status";
 
+const ForkReference = defineAsyncComponent(() => import("@/components/forks/ForkReference.vue"));
 const SubagentView = defineAsyncComponent(
   () => import("@/components/chat/SubagentView.vue"),
 );
@@ -259,6 +261,8 @@ const isEmptyState = computed(() => {
   // S3: a session whose history is being read shows the conversation shell, so
   // the panel does not flash the brand empty state on the way in.
   if (resolvingSession.value || transcriptLoading.value) return false;
+  // Fork notes are not synthetic user turns, but they are conversation content.
+  if (isFork(currentSession.value?.piSessionPath)) return false;
   const current = buffer.value;
   if (current === null) return errorText.value === null;
   if (current.busy || current.compacting || current.questions.length || current.queue.length) return false;
@@ -683,6 +687,11 @@ onUnmounted(() => {
           class="mx-auto flex w-full flex-col gap-5 px-6 py-6"
           :style="{ maxWidth: `${CONVERSATION_TRANSCRIPT_MAX_WIDTH}px` }"
         >
+          <ForkReference
+            v-if="currentSession && isFork(currentSession.piSessionPath)"
+            :key="currentSession.sessionId"
+            :session="currentSession"
+          />
           <Alert
             v-if="statusAlert"
             :variant="statusAlert.type === 'error' ? 'destructive' : 'default'"
